@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "qfn_mmq.h"
+#include "src/core/platform/tuning.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 
@@ -2328,6 +2329,18 @@ bool Executor::PleFetch(Session& session, std::span<const std::int32_t> tokens,
 }
 
 bool Executor::WaitPle(std::string* error_msg) const {
+  // Tuning::flush_before_wait: HIP on Windows batches launches until a
+  // flush. Without one, the layers queued before this wait (the decode
+  // prefix graph, eager prefill layers) would only start at the next
+  // synchronization, leaving the GPU idle for the whole n-gram wait.
+  // hipStreamQuery submits them without blocking; it is illegal while a
+  // graph is being captured (it would invalidate it).
+  hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+  if (platform::PlatformTuning().flush_before_wait &&
+      hipStreamIsCapturing(stream_, &capture) == hipSuccess &&
+      capture == hipStreamCaptureStatusNone) {
+    (void)hipStreamQuery(stream_);
+  }
   bool ok = ple_pending_;
   if (ok && prefetch_.claimed != 0) {
     FinishPrefetch();
