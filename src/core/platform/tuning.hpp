@@ -22,6 +22,9 @@
 namespace gufo::platform {
 
 struct Tuning {
+  /// Small host<->device and device<->device copies as kernels instead of
+  /// hipMemcpyAsync (a copy-engine hand-off per graph node on Windows).
+  bool copy_kernels;
   /// Submit queued launches (hipStreamQuery) before blocking on n-gram rows:
   /// HIP on Windows batches launches until a flush.
   bool flush_before_wait;
@@ -47,6 +50,7 @@ struct TuningField {
 };
 
 inline constexpr TuningField kTuningFields[] = {
+    {"copy_kernels", &Tuning::copy_kernels},
     {"flush_before_wait", &Tuning::flush_before_wait},
     {"recorded_rollback", &Tuning::recorded_rollback},
     {"hot_first_upload", &Tuning::hot_first_upload},

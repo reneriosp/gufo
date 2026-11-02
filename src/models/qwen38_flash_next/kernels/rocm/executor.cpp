@@ -159,6 +159,36 @@ void PopulateSnapshotPrefix(std::uint8_t* data, std::uint64_t bytes,
 }  // namespace
 
 namespace {
+/// Copy between device memory and pinned host memory (hipHostMalloc). With
+/// Tuning::copy_kernels a kernel reads or writes the pinned pages directly (a
+/// hipMemcpyAsync hand-off to the copy engine costs ~30 us per graph node on
+/// Windows, per jaacMusic/gufo-win); otherwise hipMemcpyAsync. Only for
+/// pinned host memory: a kernel cannot touch pageable pages.
+bool CopyPinned(const void* src, void* dst, std::size_t bytes,
+                hipMemcpyKind kind, hipStream_t stream, const char* what,
+                std::string* error_msg) {
+  if (platform::PlatformTuning().copy_kernels) {
+    CopyMapped(src, dst, bytes, stream);
+    return Check(hipGetLastError(), what, error_msg);
+  }
+  return Check(hipMemcpyAsync(dst, src, bytes, kind, stream), what, error_msg);
+}
+
+/// Device-to-device float copy: with Tuning::copy_kernels a kernel on the
+/// compute queue (no cross-engine wait), otherwise hipMemcpyAsync.
+bool CopyFloats(const float* src, float* dst, std::size_t count,
+                hipStream_t stream, const char* what, std::string* error_msg) {
+  if (platform::PlatformTuning().copy_kernels) {
+    CopyDevice(src, dst, count, stream);
+    return Check(hipGetLastError(), what, error_msg);
+  }
+  return Check(hipMemcpyAsync(dst, src, count * sizeof(float),
+                              hipMemcpyDeviceToDevice, stream),
+               what, error_msg);
+}
+}  // namespace
+
+namespace {
 constexpr std::uint64_t kSnapshotReuseBytes = 8ULL << 20;
 // Device memory kept free beyond the executor's own lazy scratch, for the
 // runtime and driver. Snapshot storage never grows into it.
@@ -3061,10 +3091,9 @@ bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
     if (draft != nullptr)
       RemapDraftIds(reinterpret_cast<std::uint32_t*>(s_.mtp_token), 1, prefix,
                     draft->mtp_.draft_ids, kMtpDraftExtraRows, stream_);
-    if (!Check(hipMemcpyAsync(mtp_token_host_, s_.mtp_token,
-                              2 * sizeof(std::int32_t), hipMemcpyDeviceToHost,
-                              stream_),
-               "draft token download", error_msg)) {
+    if (!CopyPinned(s_.mtp_token, mtp_token_host_, 2 * sizeof(std::int32_t),
+                    hipMemcpyDeviceToHost, stream_, "draft token download",
+                    error_msg)) {
       return false;
     }
   }
@@ -3073,9 +3102,9 @@ bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
                   kMtpCandidates * sizeof(std::uint32_t));
     const auto bytes =
         offsetof(MtpCandidateLogits, logits) + count * sizeof(float);
-    if (!Check(hipMemcpyAsync(mtp_candidates_host_, s_.mtp_ids, bytes,
-                              hipMemcpyDeviceToHost, stream_),
-               "draft candidates download", error_msg)) {
+    if (!CopyPinned(s_.mtp_ids, mtp_candidates_host_, bytes,
+                    hipMemcpyDeviceToHost, stream_, "draft candidates download",
+                    error_msg)) {
       return false;
     }
   }
@@ -3337,13 +3366,12 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            bool embeddings_ready) const {
   const Config& c = config();
   if (first_layer == 0) {
-    if (!Check(hipMemcpyAsync(session.control_, control_host_,
-                              sizeof(Session::Control), hipMemcpyHostToDevice,
-                              stream_),
-               "control upload", error_msg) ||
-        !Check(hipMemcpyAsync(s_.tokens, tokens_host_, n * sizeof(std::int32_t),
-                              hipMemcpyHostToDevice, stream_),
-               "token upload", error_msg)) {
+    if (!CopyPinned(control_host_, session.control_, sizeof(Session::Control),
+                    hipMemcpyHostToDevice, stream_, "control upload",
+                    error_msg) ||
+        !CopyPinned(tokens_host_, s_.tokens, n * sizeof(std::int32_t),
+                    hipMemcpyHostToDevice, stream_, "token upload",
+                    error_msg)) {
       return false;
     }
     EmbedTokens(model_->token_embd().data, SmallType(model_->token_embd().type),
@@ -3480,12 +3508,10 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       checkpoint && checkpoint->tokens < n ? n - checkpoint->tokens : n,
       options_.max_speculative);
   if (session.mtp_enabled_ &&
-      !Check(hipMemcpyAsync(
-                 session.mtp_.target_hidden,
-                 s_.res + static_cast<std::size_t>(n - kept) * c.HcDim(),
-                 static_cast<std::size_t>(kept) * c.HcDim() * sizeof(float),
-                 hipMemcpyDeviceToDevice, stream_),
-             "hidden keep", error_msg)) {
+      !CopyFloats(s_.res + static_cast<std::size_t>(n - kept) * c.HcDim(),
+                  session.mtp_.target_hidden,
+                  static_cast<std::size_t>(kept) * c.HcDim(), stream_,
+                  "hidden keep", error_msg)) {
     return false;
   }
   if (n_logits > 0) {
@@ -3499,11 +3525,11 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       return false;
     }
     if (download_logits &&
-        !Check(hipMemcpyAsync(logits_host_, s_.logits,
-                              static_cast<std::size_t>(n_logits) *
-                                  c.vocab_size * sizeof(float),
-                              hipMemcpyDeviceToHost, stream_),
-               "logits download", error_msg)) {
+        !CopyPinned(s_.logits, logits_host_,
+                    static_cast<std::size_t>(n_logits) * c.vocab_size *
+                        sizeof(float),
+                    hipMemcpyDeviceToHost, stream_, "logits download",
+                    error_msg)) {
       return false;
     }
   }
@@ -3526,12 +3552,11 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
   }
   session.spec_tokens_ = 0;
   if (logits != nullptr &&
-      !Check(hipMemcpyAsync(
-                 logits_host_,
-                 VerificationLogits() +
-                     static_cast<std::size_t>(keep - 1) * c.vocab_size,
-                 c.vocab_size * sizeof(float), hipMemcpyDeviceToHost, stream_),
-             "frontier download", error_msg)) {
+      !CopyPinned(VerificationLogits() +
+                      static_cast<std::size_t>(keep - 1) * c.vocab_size,
+                  logits_host_, c.vocab_size * sizeof(float),
+                  hipMemcpyDeviceToHost, stream_, "frontier download",
+                  error_msg)) {
     return false;
   }
   if (keep == n && logits == nullptr) {
@@ -3549,10 +3574,8 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
         RestoreGdnState(l.state, l.state_snapshots, keep, c.ssm_num_k_heads,
                         c.ssm_num_v_heads, stream_);
         if (!Check(hipGetLastError(), "state rollback", error_msg) ||
-            !Check(hipMemcpyAsync(l.conv_state, l.conv_snapshots.rows[slot],
-                                  conv_elems * sizeof(float),
-                                  hipMemcpyDeviceToDevice, stream_),
-                   "conv rollback", error_msg)) {
+            !CopyFloats(l.conv_snapshots.rows[slot], l.conv_state, conv_elems,
+                        stream_, "conv rollback", error_msg)) {
           return false;
         }
       }
@@ -3561,11 +3584,9 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
       }
       const std::size_t hist =
           static_cast<std::size_t>(c.PleConvHistory()) * c.HcDim();
-      return Check(hipMemcpyAsync(session.ple_history_,
-                                  session.ple_snapshots_.rows[slot],
-                                  hist * sizeof(float),
-                                  hipMemcpyDeviceToDevice, stream_),
-                   "PLE rollback", error_msg);
+      return CopyFloats(session.ple_snapshots_.rows[slot],
+                        session.ple_history_, hist, stream_, "PLE rollback",
+                        error_msg);
     };
     // Tuning::recorded_rollback: ~2 operations per recurrent layer issued
     // one by one cost ~9 ms on Windows (jaacMusic/gufo-win), so they replay
@@ -4564,13 +4585,11 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
                                 stream_),
                  "MTP trace download", error_msg);
   };
-  if (!Check(hipMemcpyAsync(session.control_, control_host_,
-                            sizeof(Session::Control), hipMemcpyHostToDevice,
-                            stream_),
-             "control upload", error_msg) ||
-      !Check(hipMemcpyAsync(s_.tokens, tokens_host_, n * sizeof(std::int32_t),
-                            hipMemcpyHostToDevice, stream_),
-             "token upload", error_msg)) {
+  if (!CopyPinned(control_host_, session.control_, sizeof(Session::Control),
+                  hipMemcpyHostToDevice, stream_, "control upload",
+                  error_msg) ||
+      !CopyPinned(tokens_host_, s_.tokens, n * sizeof(std::int32_t),
+                  hipMemcpyHostToDevice, stream_, "token upload", error_msg)) {
     return false;
   }
   EmbedTokens(model_->token_embd().data, SmallType(model_->token_embd().type),
@@ -4722,10 +4741,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     return false;
   }
   if (skipped != 0 && tail_rows == 2 &&
-      !Check(hipMemcpyAsync(s_.mixed, s_.mixed + c.hidden_size,
-                            c.hidden_size * sizeof(float),
-                            hipMemcpyDeviceToDevice, stream_),
-             "MTP tail padding", error_msg)) {
+      !CopyFloats(s_.mixed + c.hidden_size, s_.mixed, c.hidden_size, stream_,
+                  "MTP tail padding", error_msg)) {
     return false;
   }
   // The discarded padding row shares the final row's routed experts, so
@@ -4748,9 +4765,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
       return false;
   }
   const float* last = s_.mtp_res + tail_last;
-  if (!Check(hipMemcpyAsync(session.mtp_.h, last, hc_dim * sizeof(float),
-                            hipMemcpyDeviceToDevice, stream_),
-             "MTP hidden carry", error_msg)) {
+  if (!CopyFloats(last, session.mtp_.h, hc_dim, stream_, "MTP hidden carry",
+                  error_msg)) {
     return false;
   }
   return (!token && !candidates) ||

@@ -8538,6 +8538,54 @@ void PleInject(float* res, const float* gated, const float* conv,
                      stream, res, gated, conv, count);
 }
 
+namespace {
+__global__ void CopyWordsKernel(const std::uint32_t* src, std::uint32_t* dst,
+                                std::size_t count) {
+  const std::size_t i =
+      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+  if (i < count) {
+    dst[i] = src[i];
+  }
+}
+__global__ void CopyBytesKernel(const std::uint8_t* src, std::uint8_t* dst,
+                                std::size_t count) {
+  const std::size_t i =
+      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+  if (i < count) {
+    dst[i] = src[i];
+  }
+}
+}  // namespace
+
+void CopyDevice(const float* src, float* dst, std::size_t count,
+                hipStream_t stream) {
+  if (count == 0) {
+    return;
+  }
+  hipLaunchKernelGGL(CopyKernel, dim3(Blocks(count)), dim3(kThreads), 0, stream,
+                     src, dst, count);
+}
+
+void CopyMapped(const void* src, void* dst, std::size_t bytes,
+                hipStream_t stream) {
+  if (bytes == 0) {
+    return;
+  }
+  const bool words = bytes % 4 == 0 &&
+                     reinterpret_cast<std::uintptr_t>(src) % 4 == 0 &&
+                     reinterpret_cast<std::uintptr_t>(dst) % 4 == 0;
+  if (words) {
+    hipLaunchKernelGGL(CopyWordsKernel, dim3(Blocks(bytes / 4)),
+                       dim3(kThreads), 0, stream,
+                       static_cast<const std::uint32_t*>(src),
+                       static_cast<std::uint32_t*>(dst), bytes / 4);
+  } else {
+    hipLaunchKernelGGL(CopyBytesKernel, dim3(Blocks(bytes)), dim3(kThreads), 0,
+                       stream, static_cast<const std::uint8_t*>(src),
+                       static_cast<std::uint8_t*>(dst), bytes);
+  }
+}
+
 void RestoreGdnState(float* state, RollbackRows snapshots, std::uint32_t keep,
                      std::uint32_t k_heads, std::uint32_t v_heads,
                      hipStream_t stream) {
