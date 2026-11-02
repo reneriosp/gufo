@@ -323,6 +323,15 @@ void SamplingConfig::Validate() const {
   if (!std::isfinite(presence_penalty)) {
     throw std::invalid_argument("sampling presence penalty must be finite");
   }
+  for (std::size_t i = 0; i < logit_bias.size(); ++i) {
+    if (!std::isfinite(logit_bias[i].second)) {
+      throw std::invalid_argument("sampling logit bias must be finite");
+    }
+    if (i != 0 && logit_bias[i - 1].first >= logit_bias[i].first) {
+      throw std::invalid_argument(
+          "sampling logit bias must be sorted with unique tokens");
+    }
+  }
 }
 
 bool SamplingConfig::penalties_enabled() const noexcept {
@@ -336,13 +345,15 @@ bool SamplingConfig::uses_random_sampling() const noexcept {
 
 bool SamplingConfig::can_use_unmodified_argmax() const noexcept {
   return !constraint && !reasoning_budget && temperature == 0.0F &&
-         !penalties_enabled();
+         !penalties_enabled() && logit_bias.empty();
 }
 
 bool SamplerState::CanSelectArgmax(TokenId token,
                                    bool penalties_applied) const {
   if (const auto forced = ForcedToken())
     return !pending_sample_ && token == *forced;
+  if (!config_.logit_bias.empty() || suppressed(token))
+    return false;
   if (pending_sample_ || config_.temperature != 0.0F ||
       (!penalties_applied && config_.penalties_enabled()))
     return false;
@@ -355,6 +366,61 @@ bool SamplerState::CanSelectArgmax(TokenId token,
   return !config_.constraint->grammar->stop_only_when_complete_ &&
          config_.constraint->vocabulary->Allows(*config_.constraint->grammar,
                                                 constraint_state_, token);
+}
+
+bool SamplerState::CanUsePlainArgmax() const noexcept {
+  // A raw model argmax is only this state's exact choice when no mask, no
+  // deferred draw and nothing in the config changes it.
+  return config_.can_use_unmodified_argmax() && suppressed_.empty() &&
+         !pending_sample_.has_value() && !ForcedToken().has_value();
+}
+
+void SamplerState::Suppress(std::span<const TokenId> ids) {
+  suppressed_.assign(ids.begin(), ids.end());
+  std::ranges::sort(suppressed_);
+  suppressed_.erase(std::unique(suppressed_.begin(), suppressed_.end()),
+                    suppressed_.end());
+}
+
+bool SamplerState::suppressed(TokenId token) const noexcept {
+  return !suppressed_.empty() && std::ranges::binary_search(suppressed_, token);
+}
+
+SamplerState SamplerState::WithoutTransform() const {
+  auto copy = *this;
+  copy.config_.logit_bias.clear();
+  copy.suppressed_.clear();
+  return copy;
+}
+
+std::vector<float> SamplerState::TransformLogits(
+    std::span<const float> logits, std::span<const TokenId> ids) const {
+  std::vector<float> out(logits.begin(), logits.end());
+  constexpr float kMasked = -std::numeric_limits<float>::infinity();
+  if (ids.empty()) {
+    for (const auto& [token, bias] : config_.logit_bias) {
+      if (token < out.size())
+        out[token] += bias;
+    }
+    for (const TokenId token : suppressed_) {
+      if (token < out.size())
+        out[token] = kMasked;
+    }
+    return out;
+  }
+  if (ids.size() != logits.size())
+    throw std::invalid_argument("compact logits and token IDs differ in size");
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    if (suppressed(ids[i])) {
+      out[i] = kMasked;
+      continue;
+    }
+    const auto found = std::ranges::lower_bound(
+        config_.logit_bias, ids[i], {}, &std::pair<TokenId, float>::first);
+    if (found != config_.logit_bias.end() && found->first == ids[i])
+      out[i] += found->second;
+  }
+  return out;
 }
 
 SamplingDistribution::SamplingDistribution(std::vector<Probability> entries)
@@ -522,7 +588,8 @@ SamplingDistribution BuildDistribution(
     std::span<const float> logits, const SamplingConfig& config,
     std::span<const TokenId> prompt_tokens,
     std::span<const TokenId> generated_tokens) {
-  if (config.constraint || config.reasoning_budget) {
+  if (config.constraint || config.reasoning_budget ||
+      !config.logit_bias.empty()) {
     SamplerState sampler(config, prompt_tokens);
     sampler.Accept(generated_tokens);
     return sampler.Distribution(logits);
@@ -577,6 +644,7 @@ SamplerState::SamplerState(const SamplerState& other)
       penalty_counts_(other.penalty_counts_),
       rng_state_(other.rng_state_),
       pending_sample_(other.pending_sample_),
+      suppressed_(other.suppressed_),
       reasoning_phase_(other.reasoning_phase_),
       reasoning_remaining_(other.reasoning_remaining_),
       reasoning_forced_(other.reasoning_forced_) {}
@@ -594,6 +662,7 @@ SamplerState& SamplerState::operator=(const SamplerState& other) {
   candidate_scratch_.clear();
   rng_state_ = other.rng_state_;
   pending_sample_ = other.pending_sample_;
+  suppressed_ = other.suppressed_;
   reasoning_phase_ = other.reasoning_phase_;
   reasoning_remaining_ = other.reasoning_remaining_;
   reasoning_forced_ = other.reasoning_forced_;
@@ -770,6 +839,8 @@ void SamplerState::Accept(std::span<const TokenId> tokens) {
 
 SamplingDistribution SamplerState::Distribution(
     std::span<const float> logits) const {
+  if (HasLogitTransform() && !ForcedToken())
+    return WithoutTransform().Distribution(TransformLogits(logits));
   if (const auto forced = ForcedToken()) {
     if (*forced >= logits.size())
       throw std::invalid_argument("forced token exceeds vocabulary");
@@ -814,6 +885,22 @@ SamplingDistribution SamplerState::DistributionFromCandidates(
   config_.Validate();
   if (config_.temperature <= 0 || config_.top_k <= 0 || NeedsConstraintMask())
     throw std::invalid_argument("compact target requires unconstrained top-k");
+  if (HasLogitTransform()) {
+    std::vector<LogitCandidate> adjusted;
+    adjusted.reserve(logits.size());
+    for (const auto& candidate : logits) {
+      if (suppressed(candidate.token))
+        continue;
+      const auto bias = std::ranges::lower_bound(
+          config_.logit_bias, candidate.token, {},
+          &std::pair<TokenId, float>::first);
+      auto shifted = candidate;
+      if (bias != config_.logit_bias.end() && bias->first == candidate.token)
+        shifted.value += bias->second;
+      adjusted.push_back(shifted);
+    }
+    return WithoutTransform().DistributionFromCandidates(adjusted);
+  }
   auto working = *this;
   auto& candidates = working.candidate_scratch_;
   candidates.reserve(logits.size());
@@ -841,6 +928,9 @@ SamplingDistribution SamplerState::DistributionFromCandidates(
 
 SamplingDistribution SamplerState::Distribution(
     std::span<const float> logits, std::span<const TokenId> token_ids) const {
+  if (HasLogitTransform() && !ForcedToken())
+    return WithoutTransform().Distribution(
+        TransformLogits(logits, token_ids), token_ids);
   if (const auto forced = ForcedToken()) {
     const auto found = std::ranges::find(token_ids, *forced);
     if (found != token_ids.end())
@@ -904,6 +994,12 @@ TokenId SamplerState::Sample(std::span<const float> logits) {
         !config_.constraint->Allowed(constraint_state_)->at(token))
       throw std::runtime_error("pending sample violates JSON constraint");
     pending_sample_.reset();
+    return token;
+  }
+  if (HasLogitTransform()) {
+    auto stripped = WithoutTransform();
+    const auto token = stripped.Sample(TransformLogits(logits));
+    rng_state_ = stripped.rng_state_;
     return token;
   }
   if (config_.constraint) {

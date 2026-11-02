@@ -4359,7 +4359,7 @@ bool Executor::CanCompactMtpVerification(
          std::size_t(config.top_k) <= kMtpCandidates &&
          config.min_keep <= kMtpCandidates &&
          sampler.penalties().size() + 8 <= kCompactPenaltyLimit &&
-         !sampler.NeedsConstraintMask();
+         !sampler.NeedsHostLogits();
 }
 
 bool Executor::SampledMtpCandidates(

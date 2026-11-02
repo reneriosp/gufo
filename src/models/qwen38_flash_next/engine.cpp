@@ -1230,7 +1230,7 @@ bool Session::FinishDecode(const DecodeRequest& request,
       continue;
     }
     if (sampled) {
-      if (gpu_verification && !cpu_rows && sampler.NeedsConstraintMask() &&
+      if (gpu_verification && !cpu_rows && sampler.NeedsHostLogits() &&
           !download_remaining(keep - 1))
         return false;
       const auto verified =

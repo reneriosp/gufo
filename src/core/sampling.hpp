@@ -50,6 +50,10 @@ struct SamplingConfig {
   std::shared_ptr<const TokenConstraint> constraint;
   /// Set only for requests that start in their reasoning phase.
   std::shared_ptr<const ReasoningBudget> reasoning_budget;
+  /// OpenAI logit_bias: additive shifts applied to the raw logits before any
+  /// other filter, as llama.cpp orders them. Sorted by token ID with unique
+  /// entries; empty keeps every fast path.
+  std::vector<std::pair<TokenId, float>> logit_bias;
 
   void Validate() const;
 
@@ -147,10 +151,29 @@ public:
   /// penalty arithmetic and history; raw model argmaxes leave it false.
   [[nodiscard]] bool CanSelectArgmax(TokenId token,
                                      bool penalties_applied = false) const;
+  /// True when a raw model argmax is exactly this state's choice: no active
+  /// penalties, bias, suppression mask or deferred draw. Callers holding only
+  /// a config must keep using SamplingConfig::can_use_unmodified_argmax.
+  [[nodiscard]] bool CanUsePlainArgmax() const noexcept;
+  /// Tokens the request must not select right now; an empty list clears the
+  /// mask. Used to keep a stop token out of an unclosed code fence or math
+  /// span (see core/eog_boundary.hpp). Copies inherit the mask.
+  void Suppress(std::span<const TokenId> ids);
+  [[nodiscard]] bool suppressed(TokenId token) const noexcept;
+  /// True when logit_bias or a suppression mask changes the logits. GPU
+  /// samplers that cannot apply them must defer to the host.
+  [[nodiscard]] bool HasLogitTransform() const noexcept {
+    return !config_.logit_bias.empty() || !suppressed_.empty();
+  }
   /// A lazy tool grammar can admit the entire vocabulary before a call.
   /// Retain ordinary CPU/GPU sampling while its mask makes no restriction.
   /// Also true while ForcedToken() is set, so GPU samplers defer to the host.
   [[nodiscard]] bool NeedsConstraintMask() const;
+  /// NeedsConstraintMask() or HasLogitTransform(): the host must see the
+  /// logits. GPU samplers gate on this, not on NeedsConstraintMask alone.
+  [[nodiscard]] bool NeedsHostLogits() const {
+    return HasLogitTransform() || NeedsConstraintMask();
+  }
   [[nodiscard]] std::span<const TokenId> history() const noexcept;
   /// The token every sampling path returns next, if any: an exhausted
   /// reasoning budget forces its end sequence.
@@ -206,6 +229,13 @@ public:
 private:
   [[nodiscard]] std::vector<float> ConstrainedLogits(
       std::span<const float> logits, std::span<const TokenId> ids = {}) const;
+  /// logits (indexed by `ids` when non-empty) with bias added and suppressed
+  /// tokens set to -inf.
+  [[nodiscard]] std::vector<float> TransformLogits(
+      std::span<const float> logits, std::span<const TokenId> ids = {}) const;
+  /// This state without bias or suppression, for sampling logits that
+  /// TransformLogits already adjusted.
+  [[nodiscard]] SamplerState WithoutTransform() const;
   void TrimHistory();
   void RebuildPenaltyCounts();
   [[nodiscard]] double AdjustedLogit(TokenId token, float logit) const noexcept;
@@ -230,6 +260,7 @@ private:
   LogitRowScratch row_scratch_;
   std::uint64_t rng_state_{0};
   std::optional<TokenId> pending_sample_;
+  std::vector<TokenId> suppressed_;
   enum class ReasoningPhase : std::uint8_t {
     kOff,
     kCounting,
