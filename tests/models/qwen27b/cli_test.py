@@ -293,7 +293,7 @@ def check_http(binary, model, draft, policies, selection="both"):
                             ("typical_p", 0.9), ("mirostat", 2),
                             ("dynatemp_range", 0.5),
                             ("xtc_probability", 0.5), ("dry_multiplier", 0.8),
-                            ("top_n_sigma", 2), ("logit_bias", {"42": 1})):
+                            ("top_n_sigma", 2), ("logit_bias", {"42": "high"})):
                         request(path, {**payload, field: value}, expected=400)
                 # Suffix-conditioned infill is not implemented (docs/SERVER.md).
                 request("/infill", {"input_prefix": prompt}, expected=501)

@@ -1018,7 +1018,9 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
   if (const auto sampling_error = ParseSamplingConfig(
           body,
           backend.sampling_defaults().Resolve(output->chat.reasoning.enabled),
-          &parsed_sampling)) {
+          &parsed_sampling, [&backend](std::string_view key) {
+            return backend.token_for_literal(key);
+          })) {
     return Error(400, "Bad Request", sampling_error->message,
                  sampling_error->code.c_str());
   }

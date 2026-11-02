@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <algorithm>
 #include <optional>
 #include <set>
 #include <string>
@@ -209,6 +210,17 @@ public:
         TextGenerationBackend::start_chat(request, max_tokens, sampling,
                                           is_cancelled, stream_output),
         progress, tool_format);
+  }
+
+  [[nodiscard]] std::optional<gufo::sampling::TokenId> token_for_literal(
+      std::string_view text) const override {
+    if (text == "seven")
+      return gufo::sampling::TokenId{7};
+    if (!text.empty() && std::ranges::all_of(text, [](char c) {
+          return c >= '0' && c <= '9';
+        }))
+      return static_cast<gufo::sampling::TokenId>(std::stoul(std::string(text)));
+    return std::nullopt;
   }
 
   [[nodiscard]] std::size_t count_tokens(std::string_view text) const override {
@@ -1936,7 +1948,7 @@ void TestUnsupportedSamplingControlsAreRejected() {
        {"draft_temperature", "temperature_draft", "draft_top_k", "draft_top_p",
         "draft_min_p", "draft_seed", "draft_policy", "samplers", "typical_p",
         "mirostat", "dynatemp_range", "xtc_probability", "dry_multiplier",
-        "top_n_sigma", "logit_bias", "xtc_unknown", "dry_unknown"}) {
+        "top_n_sigma", "xtc_unknown", "dry_unknown"}) {
     auto request = Request(
         R"({"model":"test-model","messages":[{"role":"user","content":"hello"}]})");
     auto body = gufo::json::parse(request.body);
@@ -1947,6 +1959,47 @@ void TestUnsupportedSamplingControlsAreRejected() {
                response.body.find("unsupported_sampling") != std::string::npos,
            "unsupported sampling must not be silently ignored");
   }
+}
+
+// OpenAI logit_bias: keys resolve through the backend tokenizer, values are
+// finite numbers, and keys that name the same token add up.
+void TestLogitBiasRequest() {
+  FakeBackend backend;
+  const auto base = R"({"model":"test-model","messages":[{"role":"user","content":"hello"}]})";
+  auto parse = [&](const char* bias) {
+    auto body = gufo::json::parse(base);
+    body["logit_bias"] = gufo::json::parse(bias);
+    return gufo::server::HandleOpenAiChat(Request(body.dump()), backend);
+  };
+  auto response = parse(R"({"9":-100,"7":2.5})");
+  Expect(response.status == 200, "a resolvable logit_bias is accepted");
+  const auto& bias = backend.last_sampling.logit_bias;
+  Expect(bias.size() == 2 && bias[0].first == 7 && bias[0].second == 2.5F &&
+             bias[1].first == 9 && bias[1].second == -100.0F,
+         "logit_bias is stored sorted by token ID");
+  response = parse(R"({"7":1,"seven":2})");
+  Expect(response.status == 200 &&
+             backend.last_sampling.logit_bias.size() == 1 &&
+             backend.last_sampling.logit_bias[0].second == 3.0F,
+         "keys naming one token add up");
+  response = parse(R"({"not a token":1})");
+  Expect(response.status == 400 &&
+             response.body.find("invalid_logit_bias") != std::string::npos,
+         "an unresolvable key is rejected");
+  response = parse(R"({"7":"high"})");
+  Expect(response.status == 400 &&
+             response.body.find("invalid_logit_bias") != std::string::npos,
+         "a non-numeric bias is rejected");
+  response = parse("[1,2]");
+  Expect(response.status == 400 &&
+             response.body.find("invalid_logit_bias") != std::string::npos,
+         "a non-object logit_bias is rejected");
+  response = parse("{}");
+  Expect(response.status == 200 && backend.last_sampling.logit_bias.empty(),
+         "an empty logit_bias leaves sampling unchanged");
+  response = parse("null");
+  Expect(response.status == 200 && backend.last_sampling.logit_bias.empty(),
+         "a null logit_bias leaves sampling unchanged");
 }
 
 // llama.cpp sampler fields gufo does not implement are accepted when absent,
@@ -6925,6 +6978,7 @@ int main() {
   TestAllSamplingControlsReachBackend();
   TestUnsupportedSamplingControlsAreRejected();
   TestNeutralLlamaSamplerFields();
+  TestLogitBiasRequest();
   TestSamplingRanges();
   TestAssistantReasoningContentReachesBackend();
   TestPiReasoningControlsAndOutputFraming();

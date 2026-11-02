@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
@@ -361,6 +362,24 @@ public:
   [[nodiscard]] virtual std::vector<TextRunnerToken> TokenizeControl(
       std::string_view text) const {
     return Tokenize(text);
+  }
+  /// Resolves an OpenAI logit_bias key to one vocabulary token: a piece that
+  /// tokenizes to exactly one token, or a decimal token ID inside the
+  /// vocabulary. Runners that cannot tokenize leave the field unsupported.
+  [[nodiscard]] virtual std::optional<TextRunnerToken> ResolveLiteral(
+      std::string_view text) const {
+    if (text.empty())
+      return std::nullopt;
+    if (const auto tokens = Tokenize(text); tokens.size() == 1)
+      return tokens.front();
+    const auto vocabulary = VocabularySize();
+    if (vocabulary != 0 && text.size() <= 10 &&
+        std::ranges::all_of(text, [](char c) { return c >= '0' && c <= '9'; })) {
+      const std::uint64_t id = std::stoull(std::string(text));
+      if (id < vocabulary)
+        return static_cast<TextRunnerToken>(id);
+    }
+    return std::nullopt;
   }
   [[nodiscard]] virtual std::optional<std::vector<TextRunnerToken>>
   RenderAndTokenize(const ChatRequest& request) const = 0;

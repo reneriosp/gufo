@@ -5,12 +5,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include "src/core/json.hpp"
 #include "src/core/sampling.hpp"
@@ -219,9 +221,14 @@ inline std::optional<SamplingRequestError> CheckNeutralLlamaSamplers(
 }  // namespace detail
 
 /// Reads all shared sampling controls, using defaults for omitted fields.
+///
+/// `resolve_token` maps an OpenAI logit_bias key to one vocabulary token. It
+/// may be empty, in which case a non-empty logit_bias is rejected.
 inline std::optional<SamplingRequestError> ParseSamplingConfig(
     const json::Value& body, const sampling::SamplingConfig& defaults,
-    sampling::SamplingConfig* output) {
+    sampling::SamplingConfig* output,
+    const std::function<std::optional<sampling::TokenId>(std::string_view)>&
+        resolve_token = {}) {
   if (output == nullptr) {
     return SamplingRequestError{
         .message = "sampling output must not be null",
@@ -233,13 +240,12 @@ inline std::optional<SamplingRequestError> ParseSamplingConfig(
   // These controls alter proposal/target probabilities. Reject unsupported
   // spellings instead of accepting a request with a different distribution.
   for (const auto& [field, value] : body.members()) {
-    if (field == "logit_bias" &&
-        (value.is_null() || (value.is_object() && value.empty())))
-      continue;
+    if (field == "logit_bias")
+      continue;  // parsed below
     const bool draft_control = field.starts_with("draft_") ||
                                field.ends_with("_draft") || field == "draft" ||
                                field == "speculative";
-    if (draft_control || field == "samplers" || field == "logit_bias" ||
+    if (draft_control || field == "samplers" ||
         ((field.starts_with("xtc_") || field.starts_with("dry_")) &&
          !detail::IsLlamaSamplerField(field))) {
       return SamplingRequestError{
@@ -250,6 +256,48 @@ inline std::optional<SamplingRequestError> ParseSamplingConfig(
   }
   if (auto error = detail::CheckNeutralLlamaSamplers(body)) {
     return error;
+  }
+
+  // OpenAI logit_bias: token key -> additive logit shift. Keys resolve
+  // through the request tokenizer (single-token pieces or decimal IDs).
+  if (const json::Value* bias = body.find("logit_bias");
+      bias != nullptr && !bias->is_null() &&
+      (bias->is_object() ? !bias->empty() : true)) {
+    if (!bias->is_object()) {
+      return SamplingRequestError{
+          .message = "'logit_bias' must be an object of token to bias",
+          .code = "invalid_logit_bias",
+      };
+    }
+    output->logit_bias.clear();
+    for (const auto& [key, value] : bias->members()) {
+      if (!value.is_number() || !std::isfinite(value.as_double())) {
+        return SamplingRequestError{
+            .message = "'logit_bias' values must be finite numbers",
+            .code = "invalid_logit_bias",
+        };
+      }
+      const auto id = resolve_token ? resolve_token(key) : std::nullopt;
+      if (!id) {
+        return SamplingRequestError{
+            .message = "'logit_bias' key '" + key +
+                       "' is not a single vocabulary token",
+            .code = "invalid_logit_bias",
+        };
+      }
+      output->logit_bias.emplace_back(*id,
+                                      static_cast<float>(value.as_double()));
+    }
+    std::ranges::sort(output->logit_bias);
+    // Keys that resolve to the same token (an ID and its piece) add up.
+    std::vector<std::pair<sampling::TokenId, float>> merged;
+    for (const auto& entry : output->logit_bias) {
+      if (!merged.empty() && merged.back().first == entry.first)
+        merged.back().second += entry.second;
+      else
+        merged.push_back(entry);
+    }
+    output->logit_bias = std::move(merged);
   }
 
   if (auto error = detail::ReadSamplingFloat(body, "temperature",

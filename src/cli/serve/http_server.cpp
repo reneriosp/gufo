@@ -762,8 +762,11 @@ std::optional<HttpResponse> ReadCompatibilityOptions(
           std::size_t{std::numeric_limits<std::uint32_t>::max()}, max_tokens)) {
     return InvalidCompatibilityRequest(error->message);
   }
-  if (const auto error = ParseSamplingConfig(body, defaults.Resolve(thinking),
-                                             sampling_config)) {
+  if (const auto error = ParseSamplingConfig(
+          body, defaults.Resolve(thinking), sampling_config,
+          [&backend](std::string_view key) {
+            return backend.token_for_literal(key);
+          })) {
     return Err(400, "Bad Request", error->message.c_str(),
                "invalid_request_error", error->code.c_str());
   }

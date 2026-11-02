@@ -645,6 +645,20 @@ std::size_t InferenceBackend::count_tokens(std::string_view text) const {
 #endif
 }
 
+std::optional<sampling::TokenId> InferenceBackend::token_for_literal(
+    std::string_view text) const {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  if (state == nullptr) {
+    return std::nullopt;
+  }
+  return state->scheduler->runner().ResolveLiteral(text);
+#else
+  (void)text;
+  return std::nullopt;
+#endif
+}
+
 std::optional<std::size_t> InferenceBackend::count_chat_tokens(
     const ChatRequest& request) const {
 #if defined(ENGINE_ENABLE_HIP)
