@@ -112,6 +112,15 @@ if (EXISTS /opt/rocm)
 endif()
 
 if (ENGINE_ENABLE_HIP)
+  if (WIN32 AND DEFINED ENV{HIP_DEVICE_LIB_PATH}
+      AND NOT CMAKE_HIP_FLAGS MATCHES "--rocm-device-lib-path")
+    # Keep the path out of the PowerShell-to-CMake command line: Windows
+    # PowerShell strips the embedded quotes before CMake can cache them.
+    file(TO_CMAKE_PATH "$ENV{HIP_DEVICE_LIB_PATH}" GUFO_HIP_DEVICE_LIB_PATH)
+    set(CMAKE_HIP_FLAGS
+      "--rocm-device-lib-path=\"${GUFO_HIP_DEVICE_LIB_PATH}\" ${CMAKE_HIP_FLAGS}"
+      CACHE STRING "HIP flags" FORCE)
+  endif()
   enable_language(HIP)
   # clang-cl compiles HIP like C++ on Windows, so ccache covers it there.
   if (GUFO_CCACHE_CLANG_CL)
