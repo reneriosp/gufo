@@ -3,8 +3,10 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -70,13 +72,16 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
       std::chrono::steady_clock::time_point refused;
       bool active{};
     };
+    // Set once the startup reserve is committed. See `heap_fits` below.
+    auto frozen = std::make_shared<std::atomic<bool>>(false);
     backing->pool = std::make_unique<hip::CommittedBackingPool>(
         ledger,
         hip::BackingPoolConfig{
             allocation.blocks * allocation.block_bytes +
                 allocation.metadata_bytes,
             allocation.block_bytes, allocation.metadata_bytes, segment,
-            [limited = std::make_shared<Limited>(), hooks](std::size_t bytes) {
+            [limited = std::make_shared<Limited>(), hooks,
+             frozen](std::size_t bytes) {
               const std::lock_guard lock(limited->mutex);
               const auto now = std::chrono::steady_clock::now();
               // Pressure retries ask once per capture; recheck at most
@@ -89,9 +94,20 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
               // session and scratch allocations draw on; keep its dispatch
               // reserve so they do not fall back to managed memory.
               std::size_t heap_free = 0, heap_total = 0;
+              const bool heap_known =
+                  hipMemGetInfo(&heap_free, &heap_total) == hipSuccess;
+              // On Windows the weights are managed allocations charged
+              // against the heap at twice their size, so free reads 0 and
+              // cannot say how much room is left. Pinned pages are then
+              // committed only while loading, when nothing else is running.
+              // Growing later (prefill's background growth, a capture)
+              // competes with running kernels for the same memory, and a
+              // failed page commit corrupts the ROCm heap.
               const bool heap_fits =
-                  hipMemGetInfo(&heap_free, &heap_total) == hipSuccess &&
-                  hip::HeapFitsAboveReserve(heap_free, bytes);
+                  heap_known &&
+                  (heap_free == 0
+                       ? !frozen->load(std::memory_order_acquire)
+                       : hip::HeapFitsAboveReserve(heap_free, bytes));
               if (ceiling >= bytes && heap_fits) {
                 limited->active = false;
                 return true;
@@ -112,8 +128,18 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
     // Prepare a bounded reserve before readiness. The first shared-prefix
     // capture needs more than one segment; preparing 2 GiB avoids moving
     // registration onto that request's capture or decode path.
-    backing->pool->GrowAhead(2ULL << 30);
+    // GUFO_CACHE_BACKING_MIB sizes that reserve (default 2048). With the heap
+    // blind (see `heap_fits`) it is also the most the cache can ever pin.
+    std::size_t startup_mib = 2048;
+    if (const char* env = std::getenv("GUFO_CACHE_BACKING_MIB")) {
+      char* end = nullptr;
+      const auto parsed = std::strtoull(env, &end, 10);
+      if (end != env && *end == '\0')
+        startup_mib = static_cast<std::size_t>(parsed);
+    }
+    backing->pool->GrowAhead(startup_mib << 20);
     backing->pool->WaitForGrowth();
+    frozen->store(true, std::memory_order_release);
     hooks.info(
         "schema=component-cache-v1 event=backing_prepared committed_bytes=" +
         std::to_string(backing->pool->CommittedBytes()) +

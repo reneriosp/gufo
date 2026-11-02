@@ -810,8 +810,20 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
   if (!checkpoint_storage_) {
     // Forward scratch is shared by the executor. The checkpoint is frozen
     // into private snapshot storage before another session can reuse it.
-    checkpoint_storage_ =
-        source.snapshots_->allocator->Allocate(floats * sizeof(float));
+    const auto bytes = floats * sizeof(float);
+    try {
+      checkpoint_storage_ = source.snapshots_->allocator->Allocate(bytes);
+    } catch (const SnapshotDeviceExhausted&) {
+      // The heap reads as full when the weights are managed allocations,
+      // which Windows charges against it. This scratch is small and already
+      // reserved, so take it from managed memory like session state.
+      void* data = nullptr;
+      if (hip::AllocateManaged(&data, std::max<std::size_t>(1, bytes)) !=
+          hipSuccess)
+        throw;
+      checkpoint_storage_ =
+          std::shared_ptr<void>(data, [](void* p) { (void)hipFree(p); });
+    }
   }
   auto* storage = static_cast<float*>(checkpoint_storage_.get());
   for (std::size_t il = 0; il < source.linear_.size(); ++il) {

@@ -1,6 +1,7 @@
 #include "src/ext/device_probe.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -52,16 +53,37 @@ DeviceProbeStatus DeviceProbe::Poll() const {
   if (!impl_->probe_pending_) {
     // Clear the failed work unit's thread-local error before probing.
     (void)hipGetLastError();
-    if (hipMemsetAsync(impl_->probe_buffer_, 0, sizeof(std::uint32_t),
-                       impl_->probe_stream_) != hipSuccess ||
-        hipGetLastError() != hipSuccess)
+    const auto memset_status = hipMemsetAsync(
+        impl_->probe_buffer_, 0, sizeof(std::uint32_t), impl_->probe_stream_);
+    const auto last_status = hipGetLastError();
+    if (memset_status != hipSuccess || last_status != hipSuccess) {
+      std::size_t free_bytes = 0, total_bytes = 0;
+      (void)hipMemGetInfo(&free_bytes, &total_bytes);
+      server::Logger::Error(
+          "device_probe",
+          std::string("event=probe_diag stage=memset memset=") +
+              hipGetErrorName(memset_status) +
+              " last=" + hipGetErrorName(last_status) +
+              " heap_free=" + std::to_string(free_bytes) +
+              " heap_total=" + std::to_string(total_bytes));
       return DeviceProbeStatus::kLost;
+    }
     impl_->probe_pending_ = true;
   }
   const auto status = hipStreamQuery(impl_->probe_stream_);
   if (status == hipErrorNotReady)
     return DeviceProbeStatus::kPending;
   impl_->probe_pending_ = false;
+  if (status != hipSuccess) {
+    std::size_t free_bytes = 0, total_bytes = 0;
+    (void)hipMemGetInfo(&free_bytes, &total_bytes);
+    server::Logger::Error(
+        "device_probe",
+        std::string("event=probe_diag stage=stream_query status=") +
+            hipGetErrorName(status) + " (" + hipGetErrorString(status) + ")" +
+            " heap_free=" + std::to_string(free_bytes) +
+            " heap_total=" + std::to_string(total_bytes));
+  }
   return status == hipSuccess ? DeviceProbeStatus::kUsable
                               : DeviceProbeStatus::kLost;
 #endif
