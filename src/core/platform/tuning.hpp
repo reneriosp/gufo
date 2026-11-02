@@ -25,6 +25,9 @@ struct Tuning {
   /// Submit queued launches (hipStreamQuery) before blocking on n-gram rows:
   /// HIP on Windows batches launches until a flush.
   bool flush_before_wait;
+  /// Replay the speculative state rollback as one recorded graph per kept
+  /// length instead of ~2 launches per recurrent layer.
+  bool recorded_rollback;
   /// Upload the weights read in full on every token before the routed
   /// experts, so they get the dedicated carve-out when memory runs short.
   bool hot_first_upload;
@@ -45,6 +48,7 @@ struct TuningField {
 
 inline constexpr TuningField kTuningFields[] = {
     {"flush_before_wait", &Tuning::flush_before_wait},
+    {"recorded_rollback", &Tuning::recorded_rollback},
     {"hot_first_upload", &Tuning::hot_first_upload},
 };
 

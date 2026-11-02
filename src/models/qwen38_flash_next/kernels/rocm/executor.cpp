@@ -844,15 +844,22 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
   return checkpoint;
 }
 
+/// Graph key of a recorded speculative rollback; the low bits hold the kept
+/// token count.
+constexpr std::uint64_t kRollbackKey = std::uint64_t{1} << 48;
+
 void Session::TrimRollback(std::uint32_t depth) noexcept {
   if (depth >= rollback_depth_)
     return;
   // Keep graphs whose rows still exist. Deeper verifier graphs capture
-  // discarded pointers; ordinary decode and MTP graphs do not.
+  // discarded pointers, as do rollbacks keeping more than `depth` tokens
+  // (they read rows 0..keep-1); ordinary decode and MTP graphs do not.
   for (auto it = graphs_.begin(); it != graphs_.end();) {
-    if ((it->first & (std::uint64_t{1} << 32)) != 0 &&
-        (it->first & (std::uint64_t{1} << 40)) == 0 &&
-        (it->first & 0xFFFFU) > depth + 1) {
+    const bool rollback = (it->first & kRollbackKey) != 0;
+    if ((rollback && (it->first & 0xFFFFU) > depth) ||
+        (!rollback && (it->first & (std::uint64_t{1} << 32)) != 0 &&
+         (it->first & (std::uint64_t{1} << 40)) == 0 &&
+         (it->first & 0xFFFFU) > depth + 1)) {
       (void)hipGraphExecDestroy(it->second);
       it = graphs_.erase(it);
     } else {
@@ -3534,29 +3541,43 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
     const std::size_t conv_elems =
         static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
     const std::size_t slot = keep - 1;
-    for (auto& l : session.linear_) {
-      if (l.state == nullptr) {
-        continue;
+    const auto restore = [&] {
+      for (auto& l : session.linear_) {
+        if (l.state == nullptr) {
+          continue;
+        }
+        RestoreGdnState(l.state, l.state_snapshots, keep, c.ssm_num_k_heads,
+                        c.ssm_num_v_heads, stream_);
+        if (!Check(hipGetLastError(), "state rollback", error_msg) ||
+            !Check(hipMemcpyAsync(l.conv_state, l.conv_snapshots.rows[slot],
+                                  conv_elems * sizeof(float),
+                                  hipMemcpyDeviceToDevice, stream_),
+                   "conv rollback", error_msg)) {
+          return false;
+        }
       }
-      RestoreGdnState(l.state, l.state_snapshots, keep, c.ssm_num_k_heads,
-                      c.ssm_num_v_heads, stream_);
-      if (!Check(hipGetLastError(), "state rollback", error_msg) ||
-          !Check(hipMemcpyAsync(l.conv_state, l.conv_snapshots.rows[slot],
-                                conv_elems * sizeof(float),
-                                hipMemcpyDeviceToDevice, stream_),
-                 "conv rollback", error_msg)) {
-        return false;
+      if (session.ple_history_ == nullptr) {
+        return true;
       }
-    }
-    if (session.ple_history_ != nullptr) {
       const std::size_t hist =
           static_cast<std::size_t>(c.PleConvHistory()) * c.HcDim();
-      if (!Check(hipMemcpyAsync(
-                     session.ple_history_, session.ple_snapshots_.rows[slot],
-                     hist * sizeof(float), hipMemcpyDeviceToDevice, stream_),
-                 "PLE rollback", error_msg)) {
-        return false;
-      }
+      return Check(hipMemcpyAsync(session.ple_history_,
+                                  session.ple_snapshots_.rows[slot],
+                                  hist * sizeof(float),
+                                  hipMemcpyDeviceToDevice, stream_),
+                   "PLE rollback", error_msg);
+    };
+    // Tuning::recorded_rollback: ~2 operations per recurrent layer issued
+    // one by one cost ~9 ms on Windows (jaacMusic/gufo-win), so they replay
+    // as one graph per kept length. The snapshot rows they read keep their
+    // addresses until TrimRollback frees them, which also drops the graphs.
+    if (platform::PlatformTuning().recorded_rollback
+            ? !Run(session, kRollbackKey | keep, true, restore, error_msg,
+                   false)
+            : !restore()) {
+      return false;
+    }
+    if (session.ple_history_ != nullptr) {
       session.ngram_ = session.ngram_snapshots_[slot];
     }
     session.position_ = session.spec_base_ + keep;
