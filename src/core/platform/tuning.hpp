@@ -9,7 +9,7 @@
 // GUFO_PLATFORM_TUNING overrides the defaults on any platform, which is
 // how a switch is tried on Linux or the Linux path is exercised on Windows:
 //
-//   GUFO_PLATFORM_TUNING=+flush_before_wait
+//   GUFO_PLATFORM_TUNING=+flush_before_wait,-hot_first_upload
 //   GUFO_PLATFORM_TUNING=all        (every switch on)
 //   GUFO_PLATFORM_TUNING=none       (every switch off)
 //
@@ -25,6 +25,9 @@ struct Tuning {
   /// Submit queued launches (hipStreamQuery) before blocking on n-gram rows:
   /// HIP on Windows batches launches until a flush.
   bool flush_before_wait;
+  /// Upload the weights read in full on every token before the routed
+  /// experts, so they get the dedicated carve-out when memory runs short.
+  bool hot_first_upload;
 };
 
 namespace detail {
@@ -42,6 +45,7 @@ struct TuningField {
 
 inline constexpr TuningField kTuningFields[] = {
     {"flush_before_wait", &Tuning::flush_before_wait},
+    {"hot_first_upload", &Tuning::hot_first_upload},
 };
 
 inline Tuning ParseTuning() {
