@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "gufo/ext/experimental/admission_query.hpp"
 #include "gufo/ext/gguf_identity.hpp"
 #include "gufo/ext/text.hpp"
 #include "src/models/deepseek_v4_flash/chat_template.hpp"
@@ -197,11 +198,12 @@ public:
   }
 
   [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
-    std::size_t free_bytes = 0;
-    std::size_t total_bytes = 0;
     std::optional<std::size_t> capacity;
-    if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
-      capacity = free_bytes;
+    const auto memory =
+        hip::QueryAdmissionMemory(hip::kAdmissionHostMarginBytes);
+    if (memory.has_value()) {
+      capacity = memory->free_bytes;
+      hip::LogStateCapacity(*memory, *capacity, 0, 0);
     }
     return {
         .resident_weights_bytes = std::nullopt,
