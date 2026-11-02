@@ -31,6 +31,8 @@ struct Tuning {
   /// Replay the speculative state rollback as one recorded graph per kept
   /// length instead of ~2 launches per recurrent layer.
   bool recorded_rollback;
+  /// HC mixer down projection: deeper load prefetch for 2-8 tokens.
+  bool hc_down_prefetch;
   /// Upload the weights read in full on every token before the routed
   /// experts, so they get the dedicated carve-out when memory runs short.
   bool hot_first_upload;
@@ -53,6 +55,7 @@ inline constexpr TuningField kTuningFields[] = {
     {"copy_kernels", &Tuning::copy_kernels},
     {"flush_before_wait", &Tuning::flush_before_wait},
     {"recorded_rollback", &Tuning::recorded_rollback},
+    {"hc_down_prefetch", &Tuning::hc_down_prefetch},
     {"hot_first_upload", &Tuning::hot_first_upload},
 };
 

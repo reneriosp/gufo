@@ -10,6 +10,9 @@ int qfn_mmq_init(int device);
 void qfn_mmq_release_stream(hipStream_t stream);
 
 void qfn_mmq_set_routed_max_expert_rows(int rows);
+/// Deeper load prefetch in the HC down projection for 2-8 tokens (outputs
+/// are bit-identical; one token always keeps depth 2). Off by default.
+void qfn_mmq_set_hc_down_deep_prefetch(int enabled);
 
 void qfn_mmq_set_routed_tile_cols(int cols);
 
