@@ -26,7 +26,9 @@ inline constexpr std::string_view kImagePreprocessingVersion =
 /// pixels alive.
 class ImageCache {
 public:
-  static constexpr std::size_t kDefaultCapacityBytes = 128 * 1024 * 1024;
+  // 128 MiB held only about 13 full-size screenshots, so a longer image
+  // conversation re-decoded its oldest images on every request.
+  static constexpr std::size_t kDefaultCapacityBytes = 512 * 1024 * 1024;
   explicit ImageCache(std::size_t capacity_bytes = kDefaultCapacityBytes)
       : capacity_bytes_(capacity_bytes) {}
 

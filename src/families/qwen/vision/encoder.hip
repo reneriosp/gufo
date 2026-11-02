@@ -8,7 +8,9 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <list>
 #include <mutex>
 #include <stdexcept>
 #include <tuple>
@@ -351,15 +353,237 @@ __global__ void Finish(float* output, const float* bias, unsigned size,
     output[i] = Round(output[i] + bias[i % width]);
 }
 
+// Fused (flash-style) attention for the vision tower; tools/bench/vision_fused_attention_test.hip checks it against a CPU reference.
+using bf16x16 = __attribute__((ext_vector_type(16))) __bf16;
+using f32x8 = __attribute__((ext_vector_type(8))) float;
+using u32x4 = __attribute__((ext_vector_type(4))) unsigned;
+
+constexpr unsigned kAttnWaves = 4;                   // waves per block, 16 query rows each
+constexpr unsigned kAttnQueries = 16 * kAttnWaves;   // query rows per block
+constexpr unsigned kAttnKeys = 64;                   // keys per tile held in LDS (four 16-key WMMA groups)
+constexpr unsigned kAttnDim = 80;                    // head dim padded to five 16-wide WMMA steps
+constexpr unsigned kKStride = kAttnDim + 8;          // LDS row stride (elements): 16-byte aligned, off bank period
+constexpr unsigned kVStride = kAttnKeys + 8;
+constexpr unsigned kPStride = kAttnKeys + 8;
+constexpr float kLog2e = 1.4426950408889634F;
+
+__device__ __forceinline__ bf16x16 LoadFragment(const unsigned short* p) {
+  bf16x16 r;
+  __builtin_memcpy(&r, p, sizeof(r));
+  return r;
+}
+
+// q, k, v: [head][token][72] bf16. out: [token][1152] bf16 (head-major columns), as AttentionRows wrote it.
+// One block = 4 waves = 64 query rows of one head. Keys stream through LDS in tiles of 64; scores,
+// softmax statistics and the output accumulator never leave registers.
+__global__ __launch_bounds__(32 * kAttnWaves) void FusedAttention(
+    const unsigned short* __restrict__ q, const unsigned short* __restrict__ k,
+    const unsigned short* __restrict__ v, unsigned short* __restrict__ out,
+    unsigned count) {
+  __shared__ __attribute__((aligned(16))) unsigned short k_tile[kAttnKeys * kKStride];
+  __shared__ __attribute__((aligned(16))) unsigned short v_tile[kAttnDim * kVStride];  // [dim][key]
+  __shared__ __attribute__((aligned(16))) unsigned short p_tile[kAttnWaves * 16 * kPStride];
+
+  const unsigned head = blockIdx.y;
+  const unsigned tid = threadIdx.x;
+  const unsigned wave = tid / 32;
+  const unsigned lane = tid % 32;
+  const unsigned row = lane % 16;   // A row / B column inside a 16x16 tile
+  const unsigned half = lane / 16;  // C rows are 2*j + half
+  const unsigned query = blockIdx.x * kAttnQueries + wave * 16 + row;
+  const std::size_t head_base = static_cast<std::size_t>(head) * count * kHeadDim;
+
+  // Padding columns (dims 72..79) stay zero for the whole kernel.
+  for (unsigned idx = tid; idx < kAttnKeys * (kAttnDim - kHeadDim); idx += 32 * kAttnWaves)
+    k_tile[(idx / (kAttnDim - kHeadDim)) * kKStride + kHeadDim + idx % (kAttnDim - kHeadDim)] = 0;
+  for (unsigned idx = tid; idx < (kAttnDim - kHeadDim) * kAttnKeys; idx += 32 * kAttnWaves)
+    v_tile[(kHeadDim + idx / kAttnKeys) * kVStride + idx % kAttnKeys] = 0;
+
+  // This wave's 16 query rows as five A fragments (dims 72..79 are zero).
+  bf16x16 qa[5];
+#pragma unroll
+  for (unsigned s = 0; s < 5; ++s) {
+    unsigned short tmp[16];
+#pragma unroll
+    for (unsigned i = 0; i < 16; ++i) {
+      const unsigned d = s * 16 + i;
+      tmp[i] = (query < count && d < kHeadDim)
+                   ? q[head_base + static_cast<std::size_t>(query) * kHeadDim + d]
+                   : 0;
+    }
+    __builtin_memcpy(&qa[s], tmp, sizeof(tmp));
+  }
+
+  f32x8 acc[5];
+  float row_max[8], lane_sum[8];  // lane_sum: this lane's share of the row sum, reduced once at the end
+#pragma unroll
+  for (unsigned t = 0; t < 5; ++t)
+    acc[t] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+  for (unsigned j = 0; j < 8; ++j) {
+    row_max[j] = -INFINITY;
+    lane_sum[j] = 0;
+  }
+
+  unsigned short* my_p = p_tile + wave * 16 * kPStride;
+
+  for (unsigned base = 0; base < count; base += kAttnKeys) {
+    __syncthreads();  // previous tile fully consumed (and the padding writes above are visible)
+    // 16-byte loads: a row is 144 bytes = nine chunks of eight bf16, 16-byte aligned in global memory.
+    for (unsigned c = tid; c < kAttnKeys * (kHeadDim / 8); c += 32 * kAttnWaves) {
+      const unsigned key = c / (kHeadDim / 8);
+      const unsigned part = c % (kHeadDim / 8);
+      u32x4 kv = {0, 0, 0, 0}, vv = {0, 0, 0, 0};
+      if (base + key < count) {
+        const std::size_t src = head_base + static_cast<std::size_t>(base + key) * kHeadDim + part * 8;
+        kv = *reinterpret_cast<const u32x4*>(k + src);
+        vv = *reinterpret_cast<const u32x4*>(v + src);
+      }
+      *reinterpret_cast<u32x4*>(&k_tile[key * kKStride + part * 8]) = kv;
+      unsigned short ve[8];
+      __builtin_memcpy(ve, &vv, sizeof(ve));
+#pragma unroll
+      for (unsigned e = 0; e < 8; ++e)
+        v_tile[(part * 8 + e) * kVStride + key] = ve[e];
+    }
+    __syncthreads();
+
+    // Scores for 16 queries x 64 keys.
+    f32x8 s_acc[4];
+#pragma unroll
+    for (unsigned sub = 0; sub < 4; ++sub) {
+      s_acc[sub] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+      if (base + sub * 16 < count) {  // uniform: skip groups wholly past the end
+#pragma unroll
+        for (unsigned s = 0; s < 5; ++s) {
+          const bf16x16 kb = LoadFragment(&k_tile[(sub * 16 + row) * kKStride + s * 16]);
+          s_acc[sub] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qa[s], kb, s_acc[sub]);
+        }
+      }
+    }
+
+    float p[4][8];
+#pragma unroll
+    for (unsigned j = 0; j < 8; ++j) {
+      float score[4];
+      float local_max = -INFINITY;
+#pragma unroll
+      for (unsigned sub = 0; sub < 4; ++sub) {
+        // Same rounding steps as the unfused path's Softmax kernel.
+        score[sub] = Round(Round(s_acc[sub][j]) * 0.1178511301977579F);
+        if (base + sub * 16 + row >= count)
+          score[sub] = -INFINITY;
+        local_max = fmaxf(local_max, score[sub]);
+      }
+      local_max = fmaxf(local_max, __shfl_xor(local_max, 1));
+      local_max = fmaxf(local_max, __shfl_xor(local_max, 2));
+      local_max = fmaxf(local_max, __shfl_xor(local_max, 4));
+      local_max = fmaxf(local_max, __shfl_xor(local_max, 8));
+      const float new_max = fmaxf(row_max[j], local_max);
+      const float alpha = row_max[j] == -INFINITY ? 0.0F : exp2f((row_max[j] - new_max) * kLog2e);
+      float tile_sum = 0;
+#pragma unroll
+      for (unsigned sub = 0; sub < 4; ++sub) {
+        p[sub][j] = score[sub] == -INFINITY ? 0.0F : exp2f((score[sub] - new_max) * kLog2e);
+        tile_sum += p[sub][j];
+      }
+      lane_sum[j] = lane_sum[j] * alpha + tile_sum;
+      row_max[j] = new_max;
+#pragma unroll
+      for (unsigned t = 0; t < 5; ++t)
+        acc[t][j] *= alpha;
+    }
+
+    // P (C layout) -> this wave's LDS strip -> A layout. Only this wave touches the strip.
+#pragma unroll
+    for (unsigned sub = 0; sub < 4; ++sub)
+#pragma unroll
+      for (unsigned j = 0; j < 8; ++j)
+        my_p[(2 * j + half) * kPStride + sub * 16 + row] = Bf16(p[sub][j]).data;
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    __builtin_amdgcn_wave_barrier();
+
+#pragma unroll
+    for (unsigned sub = 0; sub < 4; ++sub) {
+      if (base + sub * 16 < count) {
+        const bf16x16 pa = LoadFragment(&my_p[row * kPStride + sub * 16]);
+#pragma unroll
+        for (unsigned t = 0; t < 5; ++t) {
+          const bf16x16 vb = LoadFragment(&v_tile[(t * 16 + row) * kVStride + sub * 16]);
+          acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(pa, vb, acc[t]);
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (unsigned j = 0; j < 8; ++j) {
+    float total = lane_sum[j];
+    total += __shfl_xor(total, 1);
+    total += __shfl_xor(total, 2);
+    total += __shfl_xor(total, 4);
+    total += __shfl_xor(total, 8);
+    const unsigned out_query = blockIdx.x * kAttnQueries + wave * 16 + 2 * j + half;
+    if (out_query >= count)
+      continue;
+    const float inverse = 1.0F / total;
+#pragma unroll
+    for (unsigned t = 0; t < 5; ++t) {
+      const unsigned d = t * 16 + row;
+      if (d < kHeadDim)
+        out[static_cast<std::size_t>(out_query) * kHidden + head * kHeadDim + d] =
+            Bf16(acc[t][j] * inverse).data;
+    }
+  }
+}
+
+/// GUFO_VISION_FUSED_ATTENTION=0 selects the original GEMM + softmax path.
+bool FusedAttentionEnabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("GUFO_VISION_FUSED_ATTENTION");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+  }();
+  return enabled;
+}
+
 std::uint16_t ToBf16(float value) {
   const auto bits = std::bit_cast<std::uint32_t>(value);
   return static_cast<std::uint16_t>((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
 }
 }  // namespace
 
+namespace {
+/// Host RAM kept for encoded images (GUFO_VISION_EMBED_CACHE_MIB, default
+/// 1024; 0 turns the cache off). Re-encoding is the expensive step of a long
+/// image conversation, and prefill repeats whenever a prompt's session is
+/// taken over or a client retries.
+std::size_t EmbeddingCacheLimitBytes() {
+  std::size_t mib = 1024;
+  if (const char* env = std::getenv("GUFO_VISION_EMBED_CACHE_MIB")) {
+    char* end = nullptr;
+    const auto parsed = std::strtoull(env, &end, 10);
+    if (end != env && *end == '\0')
+      mib = static_cast<std::size_t>(parsed);
+  }
+  return mib << 20;
+}
+}  // namespace
+
 struct Encoder::Impl {
   std::unique_ptr<core::GgufReader> reader;
   std::uint32_t output_width;
+  /// Encoded images by exact pixel grid, most recently used first. Serialized
+  /// by the owning scheduler like Encode itself; the mutex only guards the
+  /// bookkeeping.
+  struct CachedEmbedding {
+    std::array<std::uint8_t, 32> key;
+    std::uint32_t rows;
+    std::vector<float> data;
+  };
+  std::mutex cache_mutex;
+  std::list<CachedEmbedding> cache;
+  std::size_t cache_bytes{0};
+  const std::size_t cache_limit_bytes{EmbeddingCacheLimitBytes()};
   std::string identity;
   std::once_flag identity_once;
   std::atomic<std::size_t> resident_bytes{0};
@@ -624,6 +848,37 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
   }
   impl_->Upload();
   const auto stream = impl_->stream;
+  // An observer wants every stage, which a cached result cannot replay.
+  const bool use_cache = impl_->cache_limit_bytes != 0 && !observer;
+  std::array<std::uint8_t, 32> key{};
+  if (use_cache) {
+    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(
+        EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    const std::uint32_t dimensions[2] = {image.width, image.height};
+    unsigned length = 0;
+    if (!hash || EVP_DigestInit_ex(hash.get(), EVP_sha256(), nullptr) != 1 ||
+        EVP_DigestUpdate(hash.get(), dimensions, sizeof(dimensions)) != 1 ||
+        EVP_DigestUpdate(hash.get(), image.pixels.data(),
+                         image.pixels.size()) != 1 ||
+        EVP_DigestFinal_ex(hash.get(), key.data(), &length) != 1 ||
+        length != key.size())
+      throw std::runtime_error("cannot fingerprint vision input");
+    std::lock_guard lock(impl_->cache_mutex);
+    for (auto it = impl_->cache.begin(); it != impl_->cache.end(); ++it) {
+      if (it->key != key)
+        continue;
+      impl_->cache.splice(impl_->cache.begin(), impl_->cache, it);
+      const auto& hit = impl_->cache.front();
+      auto cached = std::shared_ptr<Embedding>(new Embedding);
+      cached->rows_ = hit.rows;
+      cached->width_ = impl_->output_width;
+      const auto bytes = hit.data.size() * sizeof(float);
+      Check(hipMalloc(&cached->data_, bytes));
+      PinnedUpload upload(stream, bytes);
+      upload.Copy(cached->data_, hit.data.data(), bytes);
+      return cached;
+    }
+  }
   const unsigned count = (image.width / 16) * (image.height / 16);
   const unsigned merged = count / 4;
   Allocation pixels(image.pixels.size());
@@ -638,9 +893,16 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
   // shape while preserving its BLAS reductions. Ragged tails require
   // their existing GEMM shapes to preserve rounding.
   const unsigned tile = std::min(count, count == 4096 ? 64U : 128U);
-  Allocation scores(std::size_t{kHeads} * tile * count * sizeof(float));
-  Allocation probabilities(std::size_t{kHeads} * tile * count * sizeof(Bf16));
-  Allocation output_tile(std::size_t{tile} * kHidden * sizeof(float));
+  // The fused kernel keeps scores in registers, so none of this scratch (about
+  // 180 MB at 14k patches) exists on that path.
+  const bool fused = FusedAttentionEnabled();
+  Allocation scores, probabilities, output_tile;
+  if (!fused) {
+    scores = Allocation(std::size_t{kHeads} * tile * count * sizeof(float));
+    probabilities =
+        Allocation(std::size_t{kHeads} * tile * count * sizeof(Bf16));
+    output_tile = Allocation(std::size_t{tile} * kHidden * sizeof(float));
+  }
   {
     // The input image can outlive encoding as part of a cached prompt.
     // Do not leave its pageable vector in ROCr's implicit SVM copy cache.
@@ -684,7 +946,16 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
               stream>>>(work.As<float>(),
                         impl_->FloatWeight(prefix + "attn_qkv.bias"), q, k, v,
                         count, image.width / 16);
-    for (unsigned begin = 0; begin < count; begin += tile) {
+    if (fused) {
+      FusedAttention<<<dim3((count + kAttnQueries - 1) / kAttnQueries, kHeads),
+                       32 * kAttnWaves, 0, stream>>>(
+          reinterpret_cast<const unsigned short*>(q),
+          reinterpret_cast<const unsigned short*>(k),
+          reinterpret_cast<const unsigned short*>(v),
+          reinterpret_cast<unsigned short*>(attention.As<Bf16>()), count);
+      Check(hipGetLastError());
+    }
+    for (unsigned begin = 0; !fused && begin < count; begin += tile) {
       check_cancelled();
       const unsigned rows = std::min(tile, count - begin);
       constexpr float zero = 0, one = 1;
@@ -768,6 +1039,24 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
   check_cancelled();
   observe("embedding", embedding->data_,
           std::size_t{merged} * embedding->width_);
+  if (use_cache) {
+    const auto floats = std::size_t{merged} * embedding->width_;
+    const auto bytes = floats * sizeof(float);
+    if (bytes <= impl_->cache_limit_bytes) {
+      std::vector<float> host(floats);
+      Check(hipMemcpyAsync(host.data(), embedding->data_, bytes,
+                           hipMemcpyDeviceToHost, stream));
+      Check(hipStreamSynchronize(stream));
+      std::lock_guard lock(impl_->cache_mutex);
+      impl_->cache.push_front({key, merged, std::move(host)});
+      impl_->cache_bytes += bytes;
+      while (impl_->cache_bytes > impl_->cache_limit_bytes &&
+             impl_->cache.size() > 1) {
+        impl_->cache_bytes -= impl_->cache.back().data.size() * sizeof(float);
+        impl_->cache.pop_back();
+      }
+    }
+  }
   return embedding;
 }
 }  // namespace gufo::models::qwen::vision
