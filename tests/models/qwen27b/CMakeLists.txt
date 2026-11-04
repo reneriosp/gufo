@@ -23,6 +23,8 @@ function(add_qwen27b_test target source labels)
 endfunction()
 
 add_qwen27b_test(qwen27b_vision_test vision_test.cpp "cpu;vision;correctness")
+add_qwen27b_test(qwen27b_vision_embedding_disk_cache_test
+  vision_embedding_disk_cache_test.cpp "cpu;vision;cache;correctness")
 add_qwen27b_test(qwen27b_continuation_layout_test continuation_layout_test.cpp
   "cpu;correctness")
 
