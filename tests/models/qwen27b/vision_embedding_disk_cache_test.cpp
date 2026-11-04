@@ -12,6 +12,7 @@
 #include <numeric>
 #include <thread>
 
+#include "src/core/embedding_cache_settings.hpp"
 #include "src/families/qwen/vision/embedding_disk_cache.hpp"
 namespace fs = std::filesystem;
 using gufo::models::qwen::vision::EmbeddingDiskCache;
@@ -118,6 +119,15 @@ int main() {
   // a "restart": new object, same directory and identity -> still hits
   EmbeddingDiskCache again(dir, one * 3 + one / 2, "identityA", W);
   CHECK(again.Load(K(3), rows, out) && out == Data(R, W, 3));
+  // Defaults the server sets before the models load (header only in core, so
+  // builds without HIP link them too).
+  CHECK(!gufo::core::GetEmbeddingCacheSettings().ram_bytes.has_value());
+  CHECK(gufo::core::GetEmbeddingCacheSettings().disk_bytes == 0);
+  gufo::core::SetEmbeddingRamCache(123);
+  gufo::core::SetEmbeddingDiskCache("/some/dir", 456);
+  CHECK(gufo::core::GetEmbeddingCacheSettings().ram_bytes == 123);
+  CHECK(gufo::core::GetEmbeddingCacheSettings().disk_bytes == 456);
+  CHECK(gufo::core::GetEmbeddingCacheSettings().disk_directory == "/some/dir");
   fs::remove_all(dir);
   std::printf(fails ? "FAILED (%d)\n" : "vision embedding disk cache: passed\n",
               fails);

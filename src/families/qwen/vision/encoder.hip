@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "src/core/embedding_cache_settings.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/managed_alloc.hpp"
@@ -559,16 +560,6 @@ namespace {
 /// 1024; 0 turns the cache off). Re-encoding is the expensive step of a long
 /// image conversation, and prefill repeats whenever a prompt's session is
 /// taken over or a client retries.
-struct ConfiguredEmbeddingRam {
-  std::mutex mutex;
-  std::optional<std::size_t> budget_bytes;
-};
-
-ConfiguredEmbeddingRam& ConfiguredRam() {
-  static ConfiguredEmbeddingRam configured;
-  return configured;
-}
-
 std::size_t EmbeddingCacheLimitBytes() {
   if (const char* env = std::getenv("GUFO_VISION_EMBED_CACHE_MIB")) {
     char* end = nullptr;
@@ -576,31 +567,17 @@ std::size_t EmbeddingCacheLimitBytes() {
     if (end != env && *end == '\0')
       return static_cast<std::size_t>(parsed) << 20;
   }
-  auto& configured = ConfiguredRam();
-  std::lock_guard lock(configured.mutex);
-  return configured.budget_bytes.value_or(std::size_t{1024} << 20);
+  return core::GetEmbeddingCacheSettings().ram_bytes.value_or(std::size_t{1024}
+                                                              << 20);
 }
 
 /// Restart-safe second tier (GUFO_VISION_EMBED_CACHE_DIR; unset or empty turns
 /// it off). Its size is GUFO_VISION_EMBED_CACHE_DISK_MIB (default 8192): the
 /// least recently used entries are removed once the directory exceeds it.
-struct ConfiguredEmbeddingDisk {
-  std::mutex mutex;
-  std::filesystem::path directory;
-  std::size_t budget_bytes{0};
-};
-
-ConfiguredEmbeddingDisk& ConfiguredDisk() {
-  static ConfiguredEmbeddingDisk configured;
-  return configured;
-}
-
 std::filesystem::path EmbeddingDiskDirectory() {
   const char* env = std::getenv("GUFO_VISION_EMBED_CACHE_DIR");
   if (env != nullptr && *env != '\0') return std::filesystem::path(env);
-  auto& configured = ConfiguredDisk();
-  std::lock_guard lock(configured.mutex);
-  return configured.directory;
+  return core::GetEmbeddingCacheSettings().disk_directory;
 }
 
 std::size_t EmbeddingDiskLimitBytes() {
@@ -609,10 +586,8 @@ std::size_t EmbeddingDiskLimitBytes() {
     const auto parsed = std::strtoull(env, &end, 10);
     if (end != env && *end == '\0') return static_cast<std::size_t>(parsed) << 20;
   }
-  auto& configured = ConfiguredDisk();
-  std::lock_guard lock(configured.mutex);
-  return configured.budget_bytes != 0 ? configured.budget_bytes
-                                      : std::size_t{8192} << 20;
+  const auto configured = core::GetEmbeddingCacheSettings().disk_bytes;
+  return configured != 0 ? configured : std::size_t{8192} << 20;
 }
 }  // namespace
 
@@ -845,19 +820,6 @@ std::shared_ptr<Encoder> Encoder::Open(const std::filesystem::path& target,
     directory = directory.parent_path();
   }
   return {};
-}
-void Encoder::ConfigureEmbeddingRamCache(std::size_t budget_bytes) {
-  auto& configured = ConfiguredRam();
-  std::lock_guard lock(configured.mutex);
-  configured.budget_bytes = budget_bytes;
-}
-
-void Encoder::ConfigureEmbeddingDiskCache(std::filesystem::path directory,
-                                          std::size_t budget_bytes) {
-  auto& configured = ConfiguredDisk();
-  std::lock_guard lock(configured.mutex);
-  configured.directory = std::move(directory);
-  configured.budget_bytes = budget_bytes;
 }
 const std::string& Encoder::identity() const {
   std::call_once(impl_->identity_once, [&] {

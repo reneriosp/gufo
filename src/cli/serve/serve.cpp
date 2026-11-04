@@ -36,8 +36,8 @@
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/sampling_request.hpp"
 #include "src/core/diagnostics/gpu_queues.h"
+#include "src/core/embedding_cache_settings.hpp"
 #include "src/core/platform/shutdown_signal.hpp"
-#include "src/families/qwen/vision/encoder.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime_api.h>
@@ -1607,13 +1607,12 @@ int RunServe(std::span<const char* const> args) {
     std::string err;
     ModelLoadLog load_log("text", model);
     backend = std::make_shared<server::InferenceBackend>();
-    models::qwen::vision::Encoder::ConfigureEmbeddingRamCache(
-        vision_cache_ram_bytes);
+    core::SetEmbeddingRamCache(vision_cache_ram_bytes);
     if (!cache_disk_directory.empty()) {
-      models::qwen::vision::Encoder::ConfigureEmbeddingDiskCache(
-          cache_disk_directory / "vision", vision_cache_disk_bytes != 0
-                                               ? vision_cache_disk_bytes
-                                               : cache_disk_bytes);
+      core::SetEmbeddingDiskCache(cache_disk_directory / "vision",
+                                  vision_cache_disk_bytes != 0
+                                      ? vision_cache_disk_bytes
+                                      : cache_disk_bytes);
     }
     // The disk snapshot tier is walked during load, which can take minutes.
     // Answer 503 `Loading model` on the port meanwhile, as llama-server does,

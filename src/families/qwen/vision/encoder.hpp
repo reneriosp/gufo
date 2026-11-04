@@ -44,19 +44,6 @@ public:
   [[nodiscard]] static std::shared_ptr<Encoder> Open(
       const std::filesystem::path& target, const std::filesystem::path& sidecar,
       std::uint32_t output_width);
-  /// Process-wide default for the restart-safe embedding tier, used by
-  /// encoders constructed afterwards. `directory` is created on first use and
-  /// the least recently used entries are removed past `budget_bytes`.
-  /// GUFO_VISION_EMBED_CACHE_DIR and GUFO_VISION_EMBED_CACHE_DISK_MIB override
-  /// it; without either, the tier is off.
-  static void ConfigureEmbeddingDiskCache(std::filesystem::path directory,
-                                          std::size_t budget_bytes);
-  /// Process-wide host-RAM budget for encoded-image embeddings (default
-  /// 1 GiB; 0 turns the RAM tier off). One embedding takes
-  /// merged tokens x output width x 4 bytes: about 21 MB for a 1080p
-  /// screenshot, 166 MB for a 16.6 MP photo. Applies to encoders constructed
-  /// afterwards; GUFO_VISION_EMBED_CACHE_MIB overrides it.
-  static void ConfigureEmbeddingRamCache(std::size_t budget_bytes);
   ~Encoder();
   Encoder(const Encoder&) = delete;
   Encoder& operator=(const Encoder&) = delete;
