@@ -4,11 +4,15 @@
 # that hits the fault is run again on the GPU (the log says "retried on the GPU"), and the later
 # requests run on the GPU path. Without a usable retry backup the first request fails explicitly.
 # usage: failure-test.sh N [tree] [build dir]   (defaults: this tree, build/base)
+# N is the number of NPU submissions after which the NPU is marked failed (XRT-level fault). To
+# exercise the invalid-result path instead (a conversion kernel flags the pass), run
+#   INVALID=k failure-test.sh 1000000 ...
+# which reports an invalid result on the k-th NPU pass (counted from 0).
 FAIL=$1
 W=/run/media/user/A4EA802BEA7FF7BE/gufo/fn; D=${2:-/home/user/gufo-merge}; B=${3:-build/base}
 podman rm -f gufo-t >/dev/null 2>&1
 podman run -d --name gufo-t --device /dev/kfd --device /dev/dri --device /dev/accel/accel0 --group-add keep-groups --ulimit memlock=-1 \
-  -p 127.0.0.1:8090:8080 -e GUFO_NPU_DIR=/npu -e GUFO_NPU_WHOLE=1 -e GUFO_TWO_BANK=1 -e GUFO_NPU_TEST_FAIL_AFTER=$FAIL \
+  -p 127.0.0.1:8090:8080 -e GUFO_NPU_DIR=/npu -e GUFO_NPU_WHOLE=1 -e GUFO_TWO_BANK=1 -e GUFO_NPU_TEST_FAIL_AFTER=$FAIL ${INVALID:+-e GUFO_NPU_TEST_INVALID_PASS=$INVALID} \
   -v $D/$B:/g:ro,Z -v $D/tools/npu:/npu:ro,Z -v $W:/models:ro gufo-fork-build \
   /g/gufo serve --host 0.0.0.0 --port 8080 llm --model /models/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf \
   --speculative mtp --mtp-model /models/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf \
@@ -30,6 +34,6 @@ def ask(tag):
 for t in ("one","two","three"):
     print("request",t,"->",ask(t))
 PY
-echo "--- server log (errors):"; podman logs gufo-t 2>&1 | grep -iE 'NPU failed|discard|retried on the GPU|retry|error|device_lost' | sort | uniq -c | head -5 | cut -c1-200
+echo "--- server log (errors):"; podman logs gufo-t 2>&1 | grep -iE 'NPU failed|NPU produced|discard|retried on the GPU|retry|error|device_lost' | sort | uniq -c | head -5 | cut -c1-200
 echo "--- container alive: $(podman ps --format '{{.Names}}' | grep -c gufo-t)"
 podman rm -f gufo-t >/dev/null 2>&1

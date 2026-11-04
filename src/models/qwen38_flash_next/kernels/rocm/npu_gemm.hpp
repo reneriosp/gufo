@@ -80,6 +80,11 @@ public:
   /// False once a run timed out or failed: results since then are invalid.
   bool Healthy() const noexcept;
 
+  /// Marks the NPU failed because a conversion kernel found an invalid input
+  /// or result (the XRT runs themselves reported success). From here on it is
+  /// not Healthy() and the GPU takes over, as after a run failure.
+  void Invalidate(const char* why) noexcept;
+
   std::uint32_t tokens() const noexcept;
   std::uint32_t k() const noexcept;
   std::uint32_t n() const noexcept;

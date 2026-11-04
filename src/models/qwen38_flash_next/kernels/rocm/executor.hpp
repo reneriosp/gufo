@@ -277,6 +277,10 @@ public:
   /// True while a pass starting now may use the NPU, so a failure during it
   /// may be one the NPU caused.
   [[nodiscard]] bool NpuMayRun() const;
+  /// After an NPU pass has finished: true, with `error_msg` set, when the NPU
+  /// failed during it or a conversion kernel flagged an invalid input or
+  /// result. A flagged pass marks the NPU failed, so the GPU takes over.
+  [[nodiscard]] bool NpuPassFailed(std::string* error_msg) const;
   /// Retry of a faulted NPU prefill chunk. SaveRetryBackup copies what a
   /// chunk adds to instead of overwriting (each linear layer's recurrent and
   /// conv state, the PLE conv history and the host n-gram history). K/V rows,

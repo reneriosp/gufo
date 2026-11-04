@@ -611,6 +611,11 @@ int NpuGemm::NewBuffer(std::size_t bytes, std::string* error) {
   return static_cast<int>(i.buffers.size()) - 1;
 }
 
+void NpuGemm::Invalidate(const char* why) noexcept {
+  if (!impl_->failed.exchange(true))
+    std::fprintf(stderr, "NPU: %s\n", why);
+}
+
 bool NpuGemm::Healthy() const noexcept {
   return !impl_->failed;
 }

@@ -3767,6 +3767,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   npu_qkv_ready_ = false;
   const bool npu_ok_at_start =
       model_->npu() != nullptr && model_->npu()->Healthy();
+  if (npu_ok_at_start)
+    NpuInvalidClear(stream_);
   // Start the disk rows before protecting checkpoint rows, which can commit
   // device pages: layer 0 alone cannot hide the whole read.
   if (session.continuation_hooks_) {
@@ -3852,9 +3854,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   if (!Run(session, key, graph, body, error_msg)) {
     return false;
   }
-  if (npu_ok_at_start && !model_->npu()->Healthy()) {
-    // The failed NPU released its waits and the GPU read garbage: discard.
-    AssignError(error_msg, "the NPU failed during prefill; chunk discarded");
+  if (npu_ok_at_start && NpuPassFailed(error_msg)) {
     return false;
   }
   if (n_logits > 0 && logits != nullptr) {
@@ -4200,6 +4200,42 @@ std::uint64_t Executor::GpuRetries() noexcept {
   return g_gpu_retries.load(std::memory_order_relaxed);
 }
 
+bool Executor::NpuPassFailed(std::string* error_msg) const {
+  NpuGemm* npu = model_->npu();
+  if (npu == nullptr)
+    return false;
+  if (!npu->Healthy()) {
+    // The failed NPU released its waits and the GPU read garbage: discard.
+    AssignError(error_msg, "the NPU failed during prefill; chunk discarded");
+    return true;
+  }
+  unsigned bits = NpuInvalidRead();
+  // Test hook: GUFO_NPU_TEST_INVALID_PASS=k reports an invalid result on the
+  // k-th NPU pass of the process (counted from 0), as if a kernel had flagged
+  // it (see failure-test.sh).
+  static const long test_pass = [] {
+    const char* v = std::getenv("GUFO_NPU_TEST_INVALID_PASS");
+    return v != nullptr ? std::atol(v) : -1L;
+  }();
+  static std::atomic<long> passes{0};
+  if (test_pass >= 0 && passes.fetch_add(1) == test_pass)
+    bits |= kNpuInvalidEncoderNonFinite;
+  if (bits == 0)
+    return false;
+  std::string causes;
+  const auto add = [&](unsigned bit, const char* text) {
+    if ((bits & bit) != 0)
+      causes += (causes.empty() ? "" : ", ") + std::string(text);
+  };
+  add(kNpuInvalidEncoderNonFinite, "non-finite activation");
+  add(kNpuInvalidEncoderSaturated, "saturated activation");
+  add(kNpuInvalidDecoderExp255, "result exponent 255");
+  const std::string why = "the NPU produced an invalid result (" + causes + ")";
+  npu->Invalidate(why.c_str());
+  AssignError(error_msg, why + "; chunk discarded");
+  return true;
+}
+
 bool Executor::NpuMayRun() const {
   const NpuGemm* npu = model_->npu();
   return npu != nullptr && npu->Healthy();
@@ -4490,6 +4526,7 @@ bool Executor::ForwardPair(Session& session,
       c.ple_layer >= 0 ? static_cast<std::uint32_t>(c.ple_layer) + 1 : 1;
   const auto& layers = model_->layers();
   NpuGemm* npu = model_->npu();
+  NpuInvalidClear(stream_);
 
   // Runs layers [first, last) of one bank. Layer 0 uploads the control block
   // and tokens itself; later ranges re-upload the bank's control block.
@@ -4597,8 +4634,7 @@ bool Executor::ForwardPair(Session& session,
     return false;
   // A timed-out or failed NPU run releases its waits, so the GPU would have
   // consumed garbage without noticing: discard the chunk instead.
-  if (!npu->Healthy()) {
-    AssignError(error_msg, "the NPU failed during prefill; chunk discarded");
+  if (NpuPassFailed(error_msg)) {
     return false;
   }
   if (n_logits > 0 && logits != nullptr) {

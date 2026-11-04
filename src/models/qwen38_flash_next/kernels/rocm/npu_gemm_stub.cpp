@@ -102,4 +102,6 @@ bool NpuGemm::Healthy() const noexcept {
   return false;
 }
 
+void NpuGemm::Invalidate(const char* /*why*/) noexcept {}
+
 }  // namespace gufo::models::qwen38_flash_next::rocm

@@ -9305,6 +9305,26 @@ __host__ __device__ constexpr std::uint32_t NpuPaddedRows(
   return (tokens + kNpuTileRowsC - 1) / kNpuTileRowsC * kNpuTileRowsC;
 }
 
+/// Sticky word the NPU conversion kernels raise when an input or a result
+/// cannot be right: a non-finite or saturated activation going to the NPU, or
+/// a result group with the invalid exponent byte 255 coming back. Non-zero
+/// means invalid; the bits only say why. The host clears it before a pass and
+/// reads it after (NpuInvalidClear / NpuInvalidRead). Ported from the Windows
+/// NPU module (L-REL-2 detection).
+__device__ unsigned g_npu_invalid = 0;
+
+__device__ inline void NpuRaise(unsigned bits) {
+  atomicOr(&g_npu_invalid, bits);
+}
+
+/// Multiplier of one decoded group from its exponent byte.
+__device__ inline float NpuGroupScale(std::uint8_t exponent) {
+  if (exponent == 255) {
+    NpuRaise(kNpuInvalidDecoderExp255);
+  }
+  return ldexpf(1.0F, static_cast<int>(exponent) - 127) / 64.0F;
+}
+
 /// One value of a 1024-column C stream: token `tl` of its group, column `cc`.
 __device__ inline float NpuStreamValue(const std::uint8_t* stream,
                                        std::uint32_t tl, std::uint32_t cc) {
@@ -9324,7 +9344,7 @@ __device__ inline float NpuStreamValue(const std::uint8_t* stream,
       stream +
       (std::size_t{tile_row * kTilesN + tile_col} * kGroupsPerTile + gi) * 9;
   return static_cast<float>(static_cast<std::int8_t>(p[1 + (c & 7)])) *
-         (ldexpf(1.0F, static_cast<int>(p[0]) - 127) / 64.0F);
+         NpuGroupScale(p[0]);
 }
 
 __global__ void NpuDecodeStreamRowsKernel(
@@ -9361,6 +9381,9 @@ __device__ inline void NpuEncodeGroup(const float* v, std::uint8_t* out) {
   for (int i = 0; i < 8; ++i) {
     max_exp = max(max_exp, (__float_as_uint(v[i]) >> 23) & 0xFFu);
   }
+  if (max_exp == 255u) {
+    NpuRaise(kNpuInvalidEncoderNonFinite);
+  }
   // 2^(133 - max_exp), the exact reciprocal of the group's mantissa unit.
   const float inv = __uint_as_float(max_exp >= 7 ? (260u - max_exp) << 23 : 0u);
   if constexpr (kResidual) {
@@ -9380,6 +9403,9 @@ __device__ inline void NpuEncodeGroup(const float* v, std::uint8_t* out) {
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const float q = fminf(127.0F, fmaxf(-128.0F, rintf(v[i] * inv)));
+    if (max_exp == 254u && q == -128.0F) {
+      NpuRaise(kNpuInvalidEncoderSaturated);
+    }
     out[1 + i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
   }
 }
@@ -9589,7 +9615,7 @@ __global__ void NpuDecodeOutputKernel(const std::uint8_t* __restrict__ in,
     return;
   }
   const std::uint8_t* p = in + g * 9;
-  const float mult = ldexpf(1.0F, static_cast<int>(p[0]) - 127) / 64.0F;
+  const float mult = NpuGroupScale(p[0]);
   float* dst = out + row * out_pitch + col0 + col;
   if (((out_pitch | col0) & 3) != 0) {
 #pragma unroll
@@ -9652,12 +9678,12 @@ __global__ void NpuSwigluKernel(const std::uint8_t* __restrict__ gate_in,
   }
   const std::uint8_t* pg = gate_in + g * 9;
   const std::uint8_t* pu = up_in + g * 9;
-  const float mg = ldexpf(1.0F, static_cast<int>(pg[0]) - 127) / 64.0F;
-  const float mu = ldexpf(1.0F, static_cast<int>(pu[0]) - 127) / 64.0F;
+  const float mg = NpuGroupScale(pg[0]);
+  const float mu = NpuGroupScale(pu[0]);
   const std::uint8_t* pgl = gate_lo != nullptr ? gate_lo + g * 9 : pg;
   const std::uint8_t* pul = up_lo != nullptr ? up_lo + g * 9 : pu;
-  const float mgl = ldexpf(1.0F, static_cast<int>(pgl[0]) - 127) / 64.0F;
-  const float mul = ldexpf(1.0F, static_cast<int>(pul[0]) - 127) / 64.0F;
+  const float mgl = NpuGroupScale(pgl[0]);
+  const float mul = NpuGroupScale(pul[0]);
   __half2 packed[4];
 #pragma unroll
   for (int i = 0; i < 8; i += 2) {
@@ -9818,6 +9844,22 @@ __global__ void SsmConv4StreamsKernel(
     window[1] = window[2];
     window[2] = v;
   }
+}
+
+void NpuInvalidClear(hipStream_t stream) {
+  static const unsigned kZero = 0;
+  (void)hipMemcpyToSymbolAsync(HIP_SYMBOL(g_npu_invalid), &kZero, sizeof(kZero),
+                               0, hipMemcpyHostToDevice, stream);
+}
+
+unsigned NpuInvalidRead() {
+  unsigned bits = 0;
+  if (hipMemcpyFromSymbol(&bits, HIP_SYMBOL(g_npu_invalid), sizeof(bits), 0,
+                          hipMemcpyDeviceToHost) != hipSuccess) {
+    (void)hipGetLastError();
+    return 0;
+  }
+  return bits;
 }
 
 void SsmConv4Streams(const std::uint8_t* const* streams,
