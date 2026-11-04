@@ -21,6 +21,7 @@
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/managed_alloc.hpp"
 #include "src/families/qwen/kernels/ops/gemm.hpp"
+#include "src/families/qwen/vision/embedding_disk_cache.hpp"
 #include "src/families/qwen/vision/encoder.hpp"
 
 namespace gufo::models::qwen::vision {
@@ -567,6 +568,25 @@ std::size_t EmbeddingCacheLimitBytes() {
   }
   return mib << 20;
 }
+
+/// Restart-safe second tier (GUFO_VISION_EMBED_CACHE_DIR; unset or empty turns
+/// it off). Its size is GUFO_VISION_EMBED_CACHE_DISK_MIB (default 8192): the
+/// least recently used entries are removed once the directory exceeds it.
+std::filesystem::path EmbeddingDiskDirectory() {
+  const char* env = std::getenv("GUFO_VISION_EMBED_CACHE_DIR");
+  return env != nullptr ? std::filesystem::path(env) : std::filesystem::path();
+}
+
+std::size_t EmbeddingDiskLimitBytes() {
+  std::size_t mib = 8192;
+  if (const char* env = std::getenv("GUFO_VISION_EMBED_CACHE_DISK_MIB")) {
+    char* end = nullptr;
+    const auto parsed = std::strtoull(env, &end, 10);
+    if (end != env && *end == '\0')
+      mib = static_cast<std::size_t>(parsed);
+  }
+  return mib << 20;
+}
 }  // namespace
 
 struct Encoder::Impl {
@@ -584,6 +604,10 @@ struct Encoder::Impl {
   std::list<CachedEmbedding> cache;
   std::size_t cache_bytes{0};
   const std::size_t cache_limit_bytes{EmbeddingCacheLimitBytes()};
+  const std::filesystem::path disk_directory{EmbeddingDiskDirectory()};
+  const std::size_t disk_limit_bytes{EmbeddingDiskLimitBytes()};
+  std::once_flag disk_once;
+  std::unique_ptr<EmbeddingDiskCache> disk;
   std::string identity;
   std::once_flag identity_once;
   std::atomic<std::size_t> resident_bytes{0};
@@ -849,7 +873,26 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
   impl_->Upload();
   const auto stream = impl_->stream;
   // An observer wants every stage, which a cached result cannot replay.
-  const bool use_cache = impl_->cache_limit_bytes != 0 && !observer;
+  const bool disk_enabled =
+      !impl_->disk_directory.empty() && impl_->disk_limit_bytes != 0;
+  const bool use_cache =
+      (impl_->cache_limit_bytes != 0 || disk_enabled) && !observer;
+  // Keep a result in host RAM when it fits the RAM budget.
+  const auto remember = [&](const std::array<std::uint8_t, 32>& entry_key,
+                            std::uint32_t entry_rows,
+                            std::vector<float>&& host) {
+    const auto bytes = host.size() * sizeof(float);
+    if (impl_->cache_limit_bytes == 0 || bytes > impl_->cache_limit_bytes)
+      return;
+    std::lock_guard lock(impl_->cache_mutex);
+    impl_->cache.push_front({entry_key, entry_rows, std::move(host)});
+    impl_->cache_bytes += bytes;
+    while (impl_->cache_bytes > impl_->cache_limit_bytes &&
+           impl_->cache.size() > 1) {
+      impl_->cache_bytes -= impl_->cache.back().data.size() * sizeof(float);
+      impl_->cache.pop_back();
+    }
+  };
   std::array<std::uint8_t, 32> key{};
   if (use_cache) {
     const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(
@@ -876,6 +919,28 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
       Check(hipMalloc(&cached->data_, bytes));
       PinnedUpload upload(stream, bytes);
       upload.Copy(cached->data_, hit.data.data(), bytes);
+      return cached;
+    }
+  }
+  EmbeddingDiskCache* disk = nullptr;
+  if (use_cache && disk_enabled) {
+    std::call_once(impl_->disk_once, [&] {
+      impl_->disk = std::make_unique<EmbeddingDiskCache>(
+          impl_->disk_directory, impl_->disk_limit_bytes, identity(),
+          impl_->output_width);
+    });
+    disk = impl_->disk.get();
+    std::uint32_t disk_rows = 0;
+    std::vector<float> host;
+    if (disk->Load(key, disk_rows, host)) {
+      auto cached = std::shared_ptr<Embedding>(new Embedding);
+      cached->rows_ = disk_rows;
+      cached->width_ = impl_->output_width;
+      const auto bytes = host.size() * sizeof(float);
+      Check(hipMalloc(&cached->data_, bytes));
+      PinnedUpload upload(stream, bytes);
+      upload.Copy(cached->data_, host.data(), bytes);
+      remember(key, disk_rows, std::move(host));
       return cached;
     }
   }
@@ -1042,19 +1107,15 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
   if (use_cache) {
     const auto floats = std::size_t{merged} * embedding->width_;
     const auto bytes = floats * sizeof(float);
-    if (bytes <= impl_->cache_limit_bytes) {
+    const bool fits_ram =
+        impl_->cache_limit_bytes != 0 && bytes <= impl_->cache_limit_bytes;
+    if (fits_ram || disk != nullptr) {
       std::vector<float> host(floats);
       Check(hipMemcpyAsync(host.data(), embedding->data_, bytes,
                            hipMemcpyDeviceToHost, stream));
       Check(hipStreamSynchronize(stream));
-      std::lock_guard lock(impl_->cache_mutex);
-      impl_->cache.push_front({key, merged, std::move(host)});
-      impl_->cache_bytes += bytes;
-      while (impl_->cache_bytes > impl_->cache_limit_bytes &&
-             impl_->cache.size() > 1) {
-        impl_->cache_bytes -= impl_->cache.back().data.size() * sizeof(float);
-        impl_->cache.pop_back();
-      }
+      if (disk != nullptr) disk->Store(key, merged, host);
+      remember(key, merged, std::move(host));
     }
   }
   return embedding;

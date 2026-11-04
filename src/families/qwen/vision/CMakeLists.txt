@@ -3,6 +3,7 @@
 # only shape placeholders and cache identity), so they build without HIP; the
 # encoder and device input need the backend.
 add_library(gufo_qwen_vision STATIC
+  embedding_disk_cache.cpp
   image_cache.cpp
   prompt.cpp)
 target_include_directories(gufo_qwen_vision PUBLIC ${PROJECT_SOURCE_DIR})
