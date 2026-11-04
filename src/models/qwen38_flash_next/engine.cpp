@@ -11,8 +11,8 @@
 #include <optional>
 #include <type_traits>
 
+#include "src/families/qwen/draft_vocab/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/continuation_hooks.hpp"
-#include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
@@ -24,25 +24,27 @@ namespace gufo::models::qwen38_flash_next {
 namespace {
 
 // gfx1151, served repository prompts: 4096-token chunks prefill 24K-102K
-// tokens 6-11% faster than 2048 (pp4096 +5% at d0, +6% at d32K). 16,384
-// rows give each of the 512 routed experts about 320 rows instead of 80, so
-// the gate/up and down tiles decode each expert's weights for far more
-// tokens: 26.5K-token HTTP prompts +3%, about 4 GiB more scratch. The dense
-// GEMMs launch their tiles in 4,096-row groups (GroupedRasterTile) so their
-// activations stay cached. Each chunk's n-gram gather grows with it;
-// next-chunk prefetch overlaps that read. Prefill logits do not depend on
+// tokens 6-11% faster than 2048 (pp4096 +5% at d0, +6% at d32K). 16,384-row
+// passes prefill long prompts 3-5% faster, but their scratch holds 4.1 GiB
+// more device memory from load (#952). Each chunk's n-gram gather grows with
+// it; next-chunk prefetch overlaps that read. Prefill logits do not depend on
 // the chunk size (pre-budget queries always take the dense attention tiles).
-constexpr std::uint32_t kDefaultPrefillChunkTokens = 16384;
+constexpr std::uint32_t kDefaultPrefillChunkTokens = 4096;
 
-/// Tokens per prefill chunk. GUFO_PREFILL_CHUNK (at least 1024) overrides the
-/// default; the launcher sets 8192 when context x sessions leaves too little
-/// room for 16,384-row scratch plus the NPU's second bank. Two-bank NPU
-/// prefill needs chunks of at least two 8192-token banks.
+/// Tokens per prefill chunk. GUFO_PREFILL_CHUNK (at least 1024) overrides it.
+/// Two-bank NPU prefill (GUFO_TWO_BANK=1) needs chunks of at least two
+/// 8192-token banks, so it defaults to 16,384 rows; the launcher sets 8192
+/// when context x sessions leaves too little room for that scratch plus the
+/// second bank.
 std::uint32_t PrefillChunkTokens() {
   static const std::uint32_t tokens = [] {
     if (const char* v = std::getenv("GUFO_PREFILL_CHUNK");
         v != nullptr && std::atoi(v) >= 1024) {
       return static_cast<std::uint32_t>(std::atoi(v));
+    }
+    const char* two_bank = std::getenv("GUFO_TWO_BANK");
+    if (two_bank != nullptr && two_bank[0] != '\0' && two_bank[0] != '0') {
+      return std::uint32_t{16384};
     }
     return kDefaultPrefillChunkTokens;
   }();
@@ -171,18 +173,19 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   if (!m->device_) {
     return nullptr;
   }
-  if (m->mtp_weights_ && m->device_->output().rows > kMtpDraftVocab) {
+  if (m->mtp_weights_ &&
+      m->device_->output().rows > speculative::kDraftVocabPrefix) {
     std::vector<std::int32_t> specials;
-    for (std::uint32_t id = kMtpDraftVocab; id < m->device_->output().rows;
-         ++id)
+    for (std::uint32_t id = speculative::kDraftVocabPrefix;
+         id < m->device_->output().rows; ++id)
       if (m->tokenizer_->IsSpecialToken(id))
         specials.push_back(static_cast<std::int32_t>(id));
     // A vocabulary with more special tokens than table rows drafts over the
     // full head.
-    if (specials.size() < kMtpDraftExtraRows) {
+    if (specials.size() < speculative::kDraftVocabExtraRows) {
       m->draft_specials_ = static_cast<std::uint32_t>(specials.size());
-      if (!m->device_->SetDraftVocab(kMtpDraftVocab, std::move(specials),
-                                     error_msg))
+      if (!m->device_->SetDraftVocab(speculative::kDraftVocabPrefix,
+                                     std::move(specials), error_msg))
         return nullptr;
       m->draft_subset_ = true;
     }
@@ -281,9 +284,10 @@ std::size_t Model::ExpandedQ8_0Tensors() const noexcept {
 }
 
 bool Model::InDraftSubset(std::int32_t token) const {
-  return token >= 0 && (static_cast<std::uint32_t>(token) < kMtpDraftVocab ||
-                        tokenizer_->IsSpecialToken(
-                            static_cast<tokenization::TokenId>(token)));
+  return token >= 0 &&
+         (static_cast<std::uint32_t>(token) < speculative::kDraftVocabPrefix ||
+          tokenizer_->IsSpecialToken(
+              static_cast<tokenization::TokenId>(token)));
 }
 
 std::string Model::ModelName() const {
@@ -317,6 +321,10 @@ std::size_t Model::DeferredScratchBytes() const {
   return executor_->DeferredScratchBytes();
 }
 
+void Model::LimitCopyRows(std::uint32_t rows) noexcept {
+  executor_->LimitCopyRows(rows);
+}
+
 std::size_t Session::AllocatedBytes() const noexcept {
   return session_->AllocatedBytes();
 }
@@ -335,7 +343,8 @@ Session::Session(std::shared_ptr<Model> model,
       session_(std::move(session)),
       draft_length_(model_->options_.max_draft_tokens,
                     model_->DecodeConcurrency()),
-      draft_vocab_(kMtpDraftExtraRows - model_->draft_specials_) {
+      draft_vocab_(speculative::kDraftVocabExtraRows -
+                   model_->draft_specials_) {
   logits_.resize(model_->VocabSize());
 }
 
@@ -368,6 +377,8 @@ void Session::ResetDraftPolicy() {
   // A fully reused prompt can start decoding without SyncImpl. It still
   // starts a new request: do not inherit a copy cursor or widen its first step.
   lookup_.BeginRequest();
+  copy_rows_ = 0;
+  copy_streak_ = 0;
 }
 
 std::uint32_t Session::Position() const noexcept {
@@ -735,19 +746,26 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
                               ? exec.max_batch()
                               : model_->PrefillCapacity();
     std::size_t n = std::min<std::size_t>(capacity, remaining);
+    const bool captures = (checkpoint || consume) && boundary > tokens_.size();
     // Extended-context attention can fall back from WMMA to the per-token
     // kernel. Its checkpoint must end a pass: the fused in-pass path requires
     // WMMA for both query groups. Preserve ordinary split-pass arithmetic on
     // either side of the boundary. Use the actual launch capability rather
     // than the model's independently configured native context length.
-    if ((checkpoint || consume) && boundary > tokens_.size() &&
-        boundary < tokens_.size() + n &&
+    if (captures && boundary < tokens_.size() + n &&
         tokens_.size() + n >
             rocm::WmmaCausalAttentionContextLimit(
                 model_->config().num_heads, model_->config().num_kv_heads,
                 model_->config().head_dim, model_->config().compress_ratio)) {
       n = boundary - tokens_.size();
     }
+    // Without device room for the checkpoint arena, end the pass at the
+    // boundary and capture the live session there instead: split-pass rows
+    // are the same as in-pass rows.
+    const bool live = captures && boundary <= tokens_.size() + n &&
+                      !exec.ReservePrefillCheckpoint(*session_);
+    if (live)
+      n = boundary - tokens_.size();
     // Two-bank prefill wants equal banks (a multiple of 8192 tokens): feed
     // that multiple now and the remainder as its own chunk.
     if (prefill && n > 8192 && n % 8192 != 0 && !checkpoint && !consume &&
@@ -762,8 +780,7 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
     const auto mode = prefill ? rocm::Executor::ForwardMode::kPrefill
                               : rocm::Executor::ForwardMode::kDecode;
     std::unique_ptr<rocm::PrefillCheckpoint> capture;
-    if ((checkpoint || consume) && boundary > tokens_.size() &&
-        boundary <= tokens_.size() + n) {
+    if (captures && !live && boundary <= tokens_.size() + n) {
       capture = exec.MakePrefillCheckpoint(
           *session_, chunk,
           static_cast<std::uint32_t>(boundary - tokens_.size()), error_msg);
@@ -795,15 +812,17 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
         tokens_.size() + n -
         std::min<std::size_t>(kept, exec.max_speculative()));
     tokens_.insert(tokens_.end(), chunk.begin(), chunk.end());
-    if (capture) {
+    if (capture || live) {
       const auto started = std::chrono::steady_clock::now();
       if (consume) {
-        consume(*capture);
+        consume(capture.get());
       } else {
         *checkpoint = SaveSnapshotImpl(
-            *capture->state,
+            capture ? *capture->state : *session_,
             std::span<const std::int32_t>(tokens_).first(boundary),
-            capture->logits, capture->hidden_rows, error_msg,
+            capture ? std::span<const float>(capture->logits)
+                    : std::span<const float>(logits_),
+            capture ? capture->hidden_rows : KeptHiddenRows(), error_msg,
             SnapshotMode::kBorrowed);
         if (capture_ms)
           *capture_ms += std::chrono::duration<double, std::milli>(
@@ -873,6 +892,8 @@ bool Session::SyncImpl(std::span<const std::int32_t> prompt,
     return false;
   }
   lookup_.BeginRequest();
+  copy_rows_ = 0;
+  copy_streak_ = 0;
   if (!valid_)
     Reset();
   // Recurrent state cannot be rewound, so any divergence restarts the
@@ -940,6 +961,8 @@ struct Session::PendingDecode {
   /// request's first speculative step.
   std::size_t lookup_cap{0};
   std::uint32_t policy_concurrency{0};
+  /// A copy-only cycle here may verify more than max_speculative() rows.
+  bool wide{false};
 };
 
 bool Session::GateStops(const PendingDecode& pending) {
@@ -1030,12 +1053,12 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   const std::size_t room = ContextSize() - tokens_.size();
   const std::size_t cap =
       std::min<std::size_t>({max_tokens, room, exec.max_speculative()});
-  // Head eligibility is MtpDraftSubsetAllowed. Sampled cohorts are never
-  // jointly planned (DecodeBatchImpl), so a sampled request decides the same
-  // way alone and in any batch. A greedy request decoding alone has no
+  // Head eligibility is speculative::DraftSubsetAllowed. Sampled cohorts are
+  // never jointly planned (DecodeBatchImpl), so a sampled request decides the
+  // same way alone and in any batch. A greedy request decoding alone has no
   // peers to delay, so it drafts as on one session. Every request keeps the
   // established length controller and AR backoff.
-  const bool allow_subset = MtpDraftSubsetAllowed(
+  const bool allow_subset = speculative::DraftSubsetAllowed(
       sampler.config().uses_random_sampling(), model_->DecodeConcurrency(),
       occupancy, batch_drafts.has_value());
   pending->policy_concurrency = MtpPolicyConcurrency(
@@ -1114,6 +1137,24 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   if (pending->lookup_cap != 0) {
     lookup_.Extend(tokens_, sampled);
   }
+  // A session decoding alone may verify a copy wider than the MTP
+  // chain (Executor::ForwardWide): the shared projections read their
+  // weights once for every row. The width grows only while whole copies
+  // are accepted, so a copy that diverges costs at most the last width.
+  // Sampled requests qualify when nothing replays them (no seed) and their
+  // rows verify compactly on the device.
+  pending->wide = !defer_head && pending->lookup_cap != 0 &&
+                  (gpu_greedy || (sampled && sampler.config().seed < 0 &&
+                                  rocm::Executor::CanCompactWideVerification(
+                                      sampler, exec.max_copy_rows())));
+  const std::size_t wide_rows =
+      pending->wide
+          ? std::min<std::size_t>(
+                {max_tokens, room, exec.max_copy_rows(),
+                 std::max<std::size_t>(copy_rows_, exec.max_speculative())})
+          : 0;
+  if (wide_rows > pending->lookup_cap)
+    pending->lookup_cap = wide_rows;
   // A sampled copy can skip the neural head only after an accepted copy
   // established its source and a full sampled match still holds. New or
   // short matches retain the neural proposal: replacing it based only on
@@ -1121,6 +1162,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   if (AppendLookup(*pending, stop_at_eos, 3, sampled)) {
     return defer_head || DraftCatchUp(anchor, false, error_msg);
   }
+  pending->lookup_cap = std::min(pending->lookup_cap, cap);
   if (allow_subset && !SyncDraftVocab(error_msg))
     return false;
   pending->draft_subset = allow_subset && model_->draft_subset_ &&
@@ -1199,7 +1241,7 @@ bool Session::FinishDecode(const DecodeRequest& request,
     return true;
   }
   sampler.Accept(static_cast<sampling::TokenId>(anchor));
-  std::array<rocm::ArgmaxCandidate, kMaxMtpDraftTokens> greedy{};
+  std::array<rocm::ArgmaxCandidate, rocm::Executor::kWideRows - 1> greedy{};
   if (gpu_greedy &&
       !exec.GreedyMtpPredictions(std::span(greedy).first(k - 1), sampler,
                                  std::span(chain).subspan(1), error_msg)) {
@@ -1210,7 +1252,8 @@ bool Session::FinishDecode(const DecodeRequest& request,
   std::optional<std::int32_t> stop_token;
   bool cpu_rows = false;
   const auto download_remaining = [&](std::uint32_t first) {
-    verify_logits_.resize(exec.max_speculative() * vocab);
+    verify_logits_.resize(std::max<std::size_t>(exec.max_speculative(), k) *
+                          vocab);
     auto rows =
         std::span(verify_logits_).subspan(first * vocab, (k - first) * vocab);
     if (!exec.ReadVerificationRows(first, rows, error_msg))
@@ -1218,12 +1261,15 @@ bool Session::FinishDecode(const DecodeRequest& request,
     cpu_rows = true;
     return true;
   };
-  std::array<std::span<const sampling::LogitCandidate>, kMaxMtpDraftTokens>
+  std::array<std::span<const sampling::LogitCandidate>,
+             rocm::Executor::kWideRows - 1>
       candidates{};
   if (gpu_verification && !gpu_greedy) {
     // Accepting the anchor may activate a tool grammar, reasoning budget,
     // or exceed the bounded penalty workspace. Keep the complete-row path.
-    if (!rocm::Executor::CanCompactMtpVerification(sampler)) {
+    if (!rocm::Executor::CanCompactMtpVerification(sampler) ||
+        (k > exec.max_speculative() &&
+         !rocm::Executor::CanCompactWideVerification(sampler, k))) {
       if (!download_remaining(0))
         return false;
     } else if (!exec.SampledMtpCandidates(std::span(candidates).first(k - 1),
@@ -1344,6 +1390,20 @@ bool Session::FinishDecode(const DecodeRequest& request,
   if (pending.lookup != 0) {
     lookup_.Observe(pending.lookup_start, pending.lookup,
                     keep - 1 - mtp_accepted);
+    // Only a copy-only cycle that may verify wide sets the width
+    // (PrepareDecode): two whole copies in a row at the current width
+    // double it, and any rejected copy returns it to the ordinary width.
+    if (mtp_drafts == 0 && pending.wide) {
+      const auto width = std::max(copy_rows_, exec.max_speculative());
+      if (keep < k) {
+        copy_rows_ = exec.max_speculative();
+        copy_streak_ = 0;
+      } else if (k >= width && ++copy_streak_ >= 2) {
+        copy_rows_ = std::min(
+            2 * width, std::max(exec.max_copy_rows(), exec.max_speculative()));
+        copy_streak_ = 0;
+      }
+    }
   }
   const bool mtp_all = mtp_accepted == mtp_drafts;
   const std::uint32_t observed = mtp_all ? keep - 1 : mtp_accepted;
@@ -1356,6 +1416,17 @@ bool Session::FinishDecode(const DecodeRequest& request,
   // The next call knows the next sampled anchor. Defer draft catch-up until
   // then, retaining this session's target hidden rows across interleaving.
   exec.MtpRewind(*session_, base);
+  if (keep > exec.max_speculative()) {
+    // Snapshots and batched cycles keep at most max_speculative() hidden
+    // rows. Catch the draft block up to the last kept row now (K/V only,
+    // as for prompt rows) and keep that row's hidden.
+    const std::vector<std::int32_t> replay(tokens_.begin() + base + 1,
+                                           tokens_.begin() + base + keep);
+    if (!exec.MtpForward(*session_, replay, 0, {.kv_only = true}, error_msg) ||
+        !exec.KeepHiddenRow(*session_, keep - 1, error_msg))
+      return false;
+    hidden_base_ = base + keep - 1;
+  }
   if (correction) {
     // Evaluate the residual as the next cycle's anchor, avoiding a separate
     // target pass. Preserve the actual draw: resampling p would be biased.
@@ -1391,11 +1462,23 @@ bool Session::DecodeStep(std::size_t max_tokens,
   float* logits = !pending.speculative       ? logits_.data()
                   : pending.gpu_verification ? nullptr
                                              : verify_logits_.data();
-  if (!model_->executor_->Forward(
-          *session_, pending.chain, pending.chain.size(), logits,
-          pending.speculative ? rocm::Executor::ForwardMode::kVerify
-                              : rocm::Executor::ForwardMode::kDecode,
-          error_msg)) {
+  auto& exec = *model_->executor_;
+  if (pending.chain.size() > exec.max_speculative()) {
+    // A wide copy (PrepareDecode).
+    if (!pending.gpu_verification)
+      verify_logits_.resize(std::max(
+          verify_logits_.size(), pending.chain.size() * model_->VocabSize()));
+    if (!exec.ForwardWide(*session_, pending.chain, error_msg) ||
+        !exec.SelectBatchLogits(
+            0, static_cast<std::uint32_t>(pending.chain.size()),
+            pending.gpu_verification ? nullptr : verify_logits_.data(),
+            error_msg))
+      return false;
+  } else if (!exec.Forward(
+                 *session_, pending.chain, pending.chain.size(), logits,
+                 pending.speculative ? rocm::Executor::ForwardMode::kVerify
+                                     : rocm::Executor::ForwardMode::kDecode,
+                 error_msg)) {
     return false;
   }
   const bool ok = FinishDecode(request, pending, error_msg);

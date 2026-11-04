@@ -100,6 +100,8 @@ gufo_extension_target(
   LINK_LIBRARIES
     gufo_qwen38_flash_next
     gufo_cache_hip
+    gufo_qwen_vision
+    gufo_qwen_draft_vocab
     gufo_qwen38_flash_next_mmq
     gufo_compare
     hip::host

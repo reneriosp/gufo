@@ -71,6 +71,20 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
       std::mutex mutex;
       std::chrono::steady_clock::time_point refused;
       bool active{};
+      // A registration was charged to the device heap; later segments are
+      // checked against the reserve before they are committed.
+      bool charged{};
+    };
+    const auto limited = std::make_shared<Limited>();
+    // Pressure retries ask once per capture; recheck at most once a second
+    // while growth is refused. Call with the mutex held.
+    const auto refuse = [limited, hooks](const std::string& reason) {
+      if (!limited->active)
+        hooks.warn("schema=component-cache-v1 event=backing_limited reason=" +
+                   reason);
+      limited->active = true;
+      limited->refused = std::chrono::steady_clock::now();
+      return false;
     };
     // Set once the startup reserve is committed. See `heap_fits` below.
     auto frozen = std::make_shared<std::atomic<bool>>(false);
@@ -80,22 +94,18 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
             allocation.blocks * allocation.block_bytes +
                 allocation.metadata_bytes,
             allocation.block_bytes, allocation.metadata_bytes, segment,
-            [limited = std::make_shared<Limited>(), hooks,
-             frozen](std::size_t bytes) {
+            [limited, refuse, hooks, frozen](std::size_t bytes) {
               const std::lock_guard lock(limited->mutex);
-              const auto now = std::chrono::steady_clock::now();
-              // Pressure retries ask once per capture; recheck at most
-              // once a second while the host is short.
               if (limited->active &&
-                  now - limited->refused < std::chrono::seconds(1))
+                  std::chrono::steady_clock::now() - limited->refused <
+                      std::chrono::seconds(1))
                 return false;
               const auto ceiling = hooks.host_ceiling();
-              // Pinned host pages come out of the same device heap that
-              // session and scratch allocations draw on; keep its dispatch
-              // reserve so they do not fall back to managed memory.
+              if (ceiling < bytes)
+                return refuse(
+                    "host_reserve segment_bytes=" + std::to_string(bytes) +
+                    " host_headroom_bytes=" + std::to_string(ceiling));
               std::size_t heap_free = 0, heap_total = 0;
-              const bool heap_known =
-                  hipMemGetInfo(&heap_free, &heap_total) == hipSuccess;
               // On Windows the weights are managed allocations charged
               // against the heap at twice their size, so free reads 0 and
               // cannot say how much room is left. Pinned pages are then
@@ -103,27 +113,40 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
               // Growing later (prefill's background growth, a capture)
               // competes with running kernels for the same memory, and a
               // failed page commit corrupts the ROCm heap.
-              const bool heap_fits =
-                  heap_known &&
-                  (heap_free == 0
-                       ? !frozen->load(std::memory_order_acquire)
-                       : hip::HeapFitsAboveReserve(heap_free, bytes));
-              if (ceiling >= bytes && heap_fits) {
+              const bool heap_known =
+                  hipMemGetInfo(&heap_free, &heap_total) == hipSuccess;
+              if (heap_known && heap_free == 0) {
+                if (!frozen->load(std::memory_order_acquire))
+                  return true;
+                return refuse(
+                    "device_heap_blind segment_bytes=" + std::to_string(bytes));
+              }
+              if (!limited->charged)
+                return true;
+              // On a charging host, refuse before committing and registering
+              // a segment that would only be released again.
+              if (heap_known && hip::HeapFitsAboveReserve(heap_free, bytes))
+                return true;
+              return refuse(
+                  "device_heap_reserve segment_bytes=" + std::to_string(bytes) +
+                  " device_heap_free_bytes=" + std::to_string(heap_free));
+            },
+            // Registered pages are charged to the device heap on some hosts
+            // only. Where they are, keep its dispatch reserve so session and
+            // scratch allocations do not fall back to managed memory.
+            [limited, refuse](std::size_t bytes, std::size_t heap_before,
+                              std::size_t heap_after) {
+              const std::lock_guard lock(limited->mutex);
+              if (hip::RegistrationCharged(bytes, heap_before, heap_after))
+                limited->charged = true;
+              if (hip::RegistrationKeepsReserve(heap_before, heap_after)) {
                 limited->active = false;
                 return true;
               }
-              if (!limited->active)
-                hooks.warn(
-                    "schema=component-cache-v1 "
-                    "event=backing_limited reason=" +
-                    std::string(heap_fits ? "host_reserve "
-                                          : "device_heap_reserve ") +
-                    "segment_bytes=" + std::to_string(bytes) +
-                    " host_headroom_bytes=" + std::to_string(ceiling) +
-                    " device_heap_free_bytes=" + std::to_string(heap_free));
-              limited->active = true;
-              limited->refused = now;
-              return false;
+              return refuse(
+                  "device_heap_reserve segment_bytes=" + std::to_string(bytes) +
+                  " device_heap_free_bytes=" + std::to_string(heap_before) +
+                  " device_heap_after_bytes=" + std::to_string(heap_after));
             }});
     // Prepare a bounded reserve before readiness. The first shared-prefix
     // capture needs more than one segment; preparing 2 GiB avoids moving
