@@ -1,14 +1,14 @@
 #include "src/families/qwen/vision/embedding_disk_cache.hpp"
 
-#include <unistd.h>
-
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <random>
+#include <string>
 #include <system_error>
-#include <thread>
 
 #include "src/core/crypto/sha256.hpp"
 
@@ -42,6 +42,17 @@ std::string Hex(std::span<const std::uint8_t> bytes) {
     out.push_back(hex[b & 15]);
   }
   return out;
+}
+
+/// A name part that differs between processes, threads and calls, built from
+/// the standard library only (no process id, which is not portable).
+std::string UniqueSuffix() {
+  static std::atomic<std::uint64_t> counter{0};
+  std::random_device device;
+  return std::to_string(device()) + "." +
+         std::to_string(
+             std::chrono::steady_clock::now().time_since_epoch().count()) +
+         "." + std::to_string(counter.fetch_add(1));
 }
 
 std::array<std::uint8_t, 32> PayloadDigest(std::span<const float> data) {
@@ -155,9 +166,7 @@ void EmbeddingDiskCache::Store(const Key& key, std::uint32_t rows,
               identity_digest_.size());
   const auto digest = PayloadDigest(data);
   auto temporary = path;
-  temporary +=
-      ".tmp." + std::to_string(::getpid()) + "." +
-      std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+  temporary += ".tmp." + UniqueSuffix();
   bool ok = false;
   {
     std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
@@ -174,7 +183,7 @@ void EmbeddingDiskCache::Store(const Key& key, std::uint32_t rows,
     std::filesystem::remove(temporary, ec);
     ++stats_.write_errors;
     std::fprintf(stderr, "vision embedding disk cache: cannot write %s\n",
-                 path.c_str());
+                 path.string().c_str());
     return;
   }
   ++stats_.stores;

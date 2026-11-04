@@ -1,7 +1,6 @@
 // Restart-safe vision embedding tier: round trip, identity/shape isolation,
 // corruption, truncation, least-recently-used eviction under a byte budget, and
 // restart reuse.
-#include <unistd.h>
 
 #include <chrono>
 #include <cstdio>
@@ -10,6 +9,7 @@
 #include <fstream>
 #include <iostream>
 #include <numeric>
+#include <random>
 #include <thread>
 
 #include "src/core/embedding_cache_settings.hpp"
@@ -44,8 +44,8 @@ static unsigned CountEmb(const fs::path& d) {
 }
 int main() {
   const fs::path dir =
-      fs::temp_directory_path() /
-      ("gufo-embedding-disk-cache-test-" + std::to_string(::getpid()));
+      fs::temp_directory_path() / ("gufo-embedding-disk-cache-test-" +
+                                   std::to_string(std::random_device{}()));
   fs::remove_all(dir);
   const unsigned W = 64, R = 100;
   const std::size_t one = 96 + R * W * 4 + 32;
