@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <gufo/ext/gguf_reader.hpp>
@@ -793,20 +795,63 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
         rest.size() <= exec.max_batch() ? exec.max_batch()
                                         : model_->PrefillCapacity(),
         rest.size()));
-    bool used_pair = false;
-    if (prefill && capture == nullptr) {
-      std::uint32_t pair_a = 0;
-      std::uint32_t pair_b = 0;
-      if (exec.CanForwardPair(*session_, n, 1, &pair_a, &pair_b)) {
-        if (!exec.ForwardPair(*session_, chunk, 1, logits_.data(), error_msg))
-          return false;
-        used_pair = true;
+    // One attempt at the chunk: the two-bank path when it applies, else the
+    // ordinary forward. After an NPU fault the pair path no longer applies.
+    const auto attempt = [&](std::string* error) {
+      if (prefill && capture == nullptr) {
+        std::uint32_t pair_a = 0;
+        std::uint32_t pair_b = 0;
+        if (exec.CanForwardPair(*session_, n, 1, &pair_a, &pair_b))
+          return exec.ForwardPair(*session_, chunk, 1, logits_.data(), error);
+      }
+      return exec.Forward(*session_, chunk, 1, logits_.data(), mode, error,
+                          capture.get(), next);
+    };
+    // A chunk the NPU may take is backed up so that, if the NPU faults during
+    // it, the same chunk can run again on the GPU and the request goes on.
+    // Chunks that capture a checkpoint are not retried.
+    const bool npu_before = prefill && capture == nullptr && exec.NpuMayRun();
+    bool backed_up = false;
+    if (npu_before) {
+      std::string backup_error;
+      backed_up = exec.SaveRetryBackup(*session_, &backup_error);
+      static std::atomic<bool> unavailable_logged{false};
+      if (!backed_up && !unavailable_logged.exchange(true))
+        std::fprintf(stderr,
+                     "npu: GPU retry of a faulted NPU chunk is unavailable: "
+                     "%s\n",
+                     backup_error.c_str());
+    }
+    const std::string error_before = error_msg ? *error_msg : std::string();
+    bool forwarded = attempt(error_msg);
+    if (!forwarded && backed_up && !exec.NpuMayRun()) {
+      // The NPU failed during this chunk: its results were discarded. Put the
+      // state back and run the chunk again; the NPU is off from here on.
+      const auto started = std::chrono::steady_clock::now();
+      std::string retry_error;
+      forwarded = exec.RestoreRetryBackup(*session_, &retry_error) &&
+                  attempt(&retry_error);
+      if (forwarded) {
+        if (error_msg)
+          *error_msg = error_before;
+        std::fprintf(
+            stderr,
+            "npu: chunk of %zu tokens faulted; retried on the GPU (%.1f ms, "
+            "%llu so far); the NPU is off for this process\n",
+            n,
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - started)
+                .count(),
+            static_cast<unsigned long long>(rocm::Executor::GpuRetries()));
+      } else if (error_msg) {
+        *error_msg += "; GPU retry failed: " + retry_error;
       }
     }
-    if (!used_pair && !exec.Forward(*session_, chunk, 1, logits_.data(), mode,
-                                    error_msg, capture.get(), next)) {
+    // Once the NPU has failed the buffer is dead weight.
+    if (npu_before && !exec.NpuMayRun())
+      exec.ReleaseRetryBackup();
+    if (!forwarded)
       return false;
-    }
     const auto kept = capture && capture->tokens < n ? n - capture->tokens : n;
     hidden_base_ = static_cast<std::uint32_t>(
         tokens_.size() + n -

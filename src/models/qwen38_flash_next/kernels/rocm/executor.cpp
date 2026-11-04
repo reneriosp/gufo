@@ -982,6 +982,7 @@ void Session::Reset(bool reuse_mtp) {
 }
 
 Executor::~Executor() {
+  ReleaseRetryBackup();
   for (auto* table : npu_whole_table_) {
     if (table != nullptr)
       (void)hipFree(static_cast<void*>(table));
@@ -4190,6 +4191,129 @@ bool PairDeclined(int reason) {
   return false;
 }
 }  // namespace
+
+namespace {
+std::atomic<std::uint64_t> g_gpu_retries{0};
+}  // namespace
+
+std::uint64_t Executor::GpuRetries() noexcept {
+  return g_gpu_retries.load(std::memory_order_relaxed);
+}
+
+bool Executor::NpuMayRun() const {
+  const NpuGemm* npu = model_->npu();
+  return npu != nullptr && npu->Healthy();
+}
+
+bool Executor::SaveRetryBackup(Session& session, std::string* error_msg) const {
+  retry_.owner = nullptr;
+  if (session.owner_ != this) {
+    AssignError(error_msg, "retry backup: session belongs to another executor");
+    return false;
+  }
+  if (retry_.unavailable) {
+    AssignError(error_msg, "retry backup: the buffer could not be set up");
+    return false;
+  }
+  const Config& c = config();
+  const std::size_t conv_floats =
+      std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
+  const std::size_t state_floats =
+      std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
+  const std::size_t ple_floats =
+      session.ple_history_ != nullptr
+          ? std::size_t{c.PleConvHistory()} * c.HcDim()
+          : 0;
+  std::size_t linear_layers = 0;
+  for (const auto& l : session.linear_)
+    if (l.state != nullptr)
+      ++linear_layers;
+  const std::size_t floats =
+      linear_layers * (conv_floats + state_floats) + ple_floats;
+  if (retry_.buffer == nullptr || retry_.floats != floats) {
+    if (retry_.buffer != nullptr) {
+      (void)hipStreamSynchronize(stream_);
+      (void)hipFree(retry_.buffer);
+      retry_.buffer = nullptr;
+    }
+    if (hipMalloc(reinterpret_cast<void**>(&retry_.buffer),
+                  floats * sizeof(float)) != hipSuccess) {
+      (void)hipGetLastError();
+      retry_.buffer = nullptr;
+      retry_.unavailable = true;
+      AssignError(
+          error_msg,
+          "retry backup: the buffer could not be set up (retry is off)");
+      return false;
+    }
+    retry_.floats = floats;
+  }
+  std::size_t at = 0;
+  for (auto& l : session.linear_) {
+    if (l.state == nullptr)
+      continue;
+    if (!CopyFloats(l.conv_state, retry_.buffer + at, conv_floats, stream_,
+                    "retry backup conv", error_msg))
+      return false;
+    at += conv_floats;
+    if (!CopyFloats(l.state, retry_.buffer + at, state_floats, stream_,
+                    "retry backup state", error_msg))
+      return false;
+    at += state_floats;
+  }
+  if (ple_floats != 0 &&
+      !CopyFloats(session.ple_history_, retry_.buffer + at, ple_floats, stream_,
+                  "retry backup PLE", error_msg))
+    return false;
+  retry_.ngram = session.ngram_;
+  retry_.owner = &session;
+  return true;
+}
+
+bool Executor::RestoreRetryBackup(Session& session,
+                                  std::string* error_msg) const {
+  if (retry_.owner != &session || retry_.buffer == nullptr) {
+    AssignError(error_msg, "retry backup: no backup of this session");
+    return false;
+  }
+  const Config& c = config();
+  const std::size_t conv_floats =
+      std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
+  const std::size_t state_floats =
+      std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
+  std::size_t at = 0;
+  for (auto& l : session.linear_) {
+    if (l.state == nullptr)
+      continue;
+    if (!CopyFloats(retry_.buffer + at, l.conv_state, conv_floats, stream_,
+                    "retry restore conv", error_msg))
+      return false;
+    at += conv_floats;
+    if (!CopyFloats(retry_.buffer + at, l.state, state_floats, stream_,
+                    "retry restore state", error_msg))
+      return false;
+    at += state_floats;
+  }
+  if (session.ple_history_ != nullptr &&
+      !CopyFloats(retry_.buffer + at, session.ple_history_,
+                  std::size_t{c.PleConvHistory()} * c.HcDim(), stream_,
+                  "retry restore PLE", error_msg))
+    return false;
+  session.ngram_ = retry_.ngram;
+  g_gpu_retries.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+void Executor::ReleaseRetryBackup() const {
+  if (retry_.buffer != nullptr) {
+    // A restore may still be queued if its chunk never ran.
+    (void)hipStreamSynchronize(stream_);
+    (void)hipFree(retry_.buffer);
+  }
+  retry_.buffer = nullptr;
+  retry_.floats = 0;
+  retry_.owner = nullptr;
+}
 
 bool Executor::CanForwardPair(const Session& session, std::size_t n,
                               std::uint32_t n_logits, std::uint32_t* n_a,

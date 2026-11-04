@@ -274,6 +274,24 @@ public:
   /// Two-bank prefill (ported from the fork): two equal halves of a wide
   /// prompt chunk run layer by layer in lock-step, so the NPU computes one
   /// half's projections while the GPU runs the other half's layer.
+  /// True while a pass starting now may use the NPU, so a failure during it
+  /// may be one the NPU caused.
+  [[nodiscard]] bool NpuMayRun() const;
+  /// Retry of a faulted NPU prefill chunk. SaveRetryBackup copies what a
+  /// chunk adds to instead of overwriting (each linear layer's recurrent and
+  /// conv state, the PLE conv history and the host n-gram history). K/V rows,
+  /// the indexer ring, pooled blocks and logits are rewritten by a rerun and
+  /// are not part of it. After a failed pass RestoreRetryBackup puts the state
+  /// back so the same chunk can run again on the GPU path. The buffer is
+  /// allocated on first use; when that fails the chunk simply has no retry.
+  [[nodiscard]] bool SaveRetryBackup(Session& session,
+                                     std::string* error_msg) const;
+  [[nodiscard]] bool RestoreRetryBackup(Session& session,
+                                        std::string* error_msg) const;
+  /// Gives the buffer back (the NPU is off for the rest of the process).
+  void ReleaseRetryBackup() const;
+  /// Chunks that were rerun on the GPU after an NPU fault (process total).
+  [[nodiscard]] static std::uint64_t GpuRetries() noexcept;
   [[nodiscard]] bool CanForwardPair(const Session& session, std::size_t n,
                                     std::uint32_t n_logits, std::uint32_t* n_a,
                                     std::uint32_t* n_b) const;
@@ -968,6 +986,14 @@ private:
   mutable const std::uint8_t* const* npu_table_{nullptr};
   mutable const int* npu_c_ids_{nullptr};
   mutable std::uint32_t npu_group_tokens_{0};
+  struct RetryBackup {
+    float* buffer{nullptr};
+    std::size_t floats{0};
+    const Session* owner{nullptr};  ///< session the backup was taken from
+    NgramHistory ngram;
+    bool unavailable{false};  ///< the buffer could not be set up: retry is off
+  };
+  mutable RetryBackup retry_;
   std::array<const std::uint8_t**, 2> npu_whole_table_{};
   Scratch bank_b_scratch_{};
   bool bank_b_allocated_{false};
