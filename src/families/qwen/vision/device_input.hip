@@ -108,8 +108,19 @@ void DeviceInput::Inject(float* hidden, std::uint32_t position,
     const auto end = std::min(position + count, image_end);
     if (begin >= end)
       continue;
-    if (!embeddings_[index])
-      embeddings_[index] = encoder_->Encode(*image.pixels, {}, is_cancelled_);
+    if (!embeddings_[index]) {
+      // Keyed by the image's source, so a cached embedding is found without
+      // decoding the image; the pixels are produced only on a real encode.
+      Encoder::LazyImage source;
+      source.width = image.width;
+      source.height = image.height;
+      source.keyed = true;
+      source.key = image.source_digest;
+      source.pixels = [&image]() -> const core::Image& {
+        return image.Pixels();
+      };
+      embeddings_[index] = encoder_->Encode(source, {}, is_cancelled_);
+    }
     const auto& embedding = *embeddings_[index];
     if (embedding.width() != width ||
         embedding.rows() != image.grid.height * image.grid.width) {

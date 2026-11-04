@@ -281,9 +281,24 @@ core::Image ResizeImage(const core::Image& image,
   return resized;
 }
 
+const core::Image& LazyPixels::Get() {
+  std::call_once(once_, [&] {
+    if (!value_) {
+      value_ = std::make_shared<const core::Image>(
+          ResizeImage(core::DecodeImage(*encoded_), detail_));
+    }
+    ready_.store(true);
+  });
+  return *value_;
+}
+
 namespace {
-struct DecodedImage {
-  std::shared_ptr<const core::Image> pixels;
+/// What Prepare needs from one image: where it goes and what identifies it.
+struct ResolvedImage {
+  std::shared_ptr<LazyPixels> lazy;
+  std::uint32_t width{0};
+  std::uint32_t height{0};
+  ImageCache::SourceDigest digest{};
   std::exception_ptr error;
 };
 
@@ -300,10 +315,13 @@ unsigned ImageDecodeThreads() {
   return std::clamp(std::thread::hardware_concurrency() / 2, 1U, 16U);
 }
 
-/// Decodes and resizes every image of the request concurrently. Results come
-/// back in request order, and a failure is stored with the image that caused
-/// it so Prepare reports it at the same point as the sequential code did.
-std::vector<DecodedImage> DecodeImages(
+/// Resolves every image of the request concurrently, in request order. An
+/// image this server has already decoded (known by its source digest) is
+/// placed from the remembered size without touching its pixels; a new one is
+/// decoded and resized now, so a corrupt upload is still rejected with the
+/// request that carries it. A failure is stored with the image that caused it
+/// so Prepare reports it at the same point as the sequential code did.
+std::vector<ResolvedImage> ResolveImages(
     std::span<const tokenization::ChatMessage> messages,
     ImageCache* image_cache) {
   struct Source {
@@ -314,28 +332,46 @@ std::vector<DecodedImage> DecodeImages(
   for (const auto& message : messages)
     for (const auto& image : message.images)
       sources.push_back({&image.bytes, image.detail});
-  std::vector<DecodedImage> results(sources.size());
-  const auto decode = [&](std::size_t i) {
+  std::vector<ResolvedImage> results(sources.size());
+  const auto resolve = [&](std::size_t i) {
+    auto& out = results[i];
     try {
-      results[i].pixels =
-          image_cache
-              ? image_cache->Get(*sources[i].bytes, sources[i].detail)
-              : std::make_shared<const core::Image>(ResizeImage(
-                    core::DecodeImage(**sources[i].bytes), sources[i].detail));
+      const auto& bytes = *sources[i].bytes;
+      const auto detail = sources[i].detail;
+      const auto key = ImageCache::Key(bytes, detail);
+      if (image_cache) {
+        if (const auto known = image_cache->Known(key.lookup)) {
+          out.width = known->width;
+          out.height = known->height;
+          out.digest = ImageCache::Identity(key.content, *known);
+          out.lazy = std::make_shared<LazyPixels>(bytes, detail);
+          return;
+        }
+      }
+      auto pixels = image_cache
+                        ? image_cache->Get(bytes, detail)
+                        : std::make_shared<const core::Image>(ResizeImage(
+                              core::DecodeImage(*bytes), detail));
+      out.width = pixels->width;
+      out.height = pixels->height;
+      out.digest = ImageCache::Identity(key.content, {out.width, out.height});
+      if (image_cache) image_cache->NoteKnown(key.lookup, {out.width, out.height});
+      out.lazy = std::make_shared<LazyPixels>(std::move(pixels));
     } catch (...) {
-      results[i].error = std::current_exception();
+      out.error = std::current_exception();
     }
   };
-  const auto threads = std::min<std::size_t>(ImageDecodeThreads(), sources.size());
+  const auto threads =
+      std::min<std::size_t>(ImageDecodeThreads(), sources.size());
   if (threads <= 1) {
-    for (std::size_t i = 0; i < sources.size(); ++i) decode(i);
+    for (std::size_t i = 0; i < sources.size(); ++i) resolve(i);
     return results;
   }
   std::atomic<std::size_t> next{0};
   std::vector<std::thread> pool;
   pool.reserve(threads - 1);
   const auto work = [&] {
-    for (std::size_t i; (i = next.fetch_add(1)) < sources.size();) decode(i);
+    for (std::size_t i; (i = next.fetch_add(1)) < sources.size();) resolve(i);
   };
   for (std::size_t t = 1; t < threads; ++t) pool.emplace_back(work);
   work();
@@ -378,6 +414,10 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
   constexpr auto version = kImagePreprocessingVersion;
   identity.Update(
       {reinterpret_cast<const std::uint8_t*>(version.data()), version.size()});
+  // The identity covers each image's source digest, not its pixels.
+  constexpr std::string_view scheme = "qwen38-image-identity-source-v1";
+  identity.Update(
+      {reinterpret_cast<const std::uint8_t*>(scheme.data()), scheme.size()});
   identity.Update(
       {reinterpret_cast<const std::uint8_t*>(encoder_identity.data()),
        encoder_identity.size()});
@@ -390,7 +430,7 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
     throw std::invalid_argument(
         "image input requires the model's matching mmproj");
   }
-  auto decoded = DecodeImages(messages, image_cache);
+  auto decoded = ResolveImages(messages, image_cache);
   std::size_t decoded_index = 0;
   for (const auto& message : messages) {
     for ([[maybe_unused]] const auto& image : message.images) {
@@ -403,10 +443,9 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
       append(cursor, offsets[index]);
       auto& slot = decoded[decoded_index++];
       if (slot.error) std::rethrow_exception(slot.error);
-      auto pixels = std::move(slot.pixels);
       const ImageGrid grid{static_cast<std::uint32_t>(prompt.tokens.size()),
-                           pixels->height / kResizeFactor,
-                           pixels->width / kResizeFactor};
+                           slot.height / kResizeFactor,
+                           slot.width / kResizeFactor};
       const auto count = std::size_t{grid.height} * grid.width;
       if (count > max_context - prompt.tokens.size()) {
         throw std::length_error("image tokens exceed model context");
@@ -414,10 +453,11 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
       HashU32(identity, grid.offset);
       HashU32(identity, grid.height);
       HashU32(identity, grid.width);
-      identity.Update(pixels->pixels);
+      identity.Update(slot.digest);
       prompt.tokens.insert(prompt.tokens.end(), count, kImageToken);
       prompt.rope.images.push_back(grid);
-      prompt.images.push_back({std::move(pixels), grid, identity.Digest()});
+      prompt.images.push_back({std::move(slot.lazy), slot.width, slot.height,
+                               slot.digest, grid, identity.Digest()});
       cursor = offsets[index++] + tokenization::kImagePad.size();
     }
   }

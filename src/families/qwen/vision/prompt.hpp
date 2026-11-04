@@ -2,8 +2,10 @@
 #define GUFO_MODELS_QWEN_VISION_PROMPT_HPP_
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -40,12 +42,39 @@ struct RopeLayout {
   bool operator==(const RopeLayout&) const = default;
 };
 
+/// The resized RGB8 pixels of one image, produced on first use. An image the
+/// server has already decoded is placed and identified from its source digest
+/// alone; its pixels are decoded only if the encoder really needs them.
+class LazyPixels {
+public:
+  explicit LazyPixels(std::shared_ptr<const core::Image> ready)
+      : ready_(true), value_(std::move(ready)) {}
+  LazyPixels(std::shared_ptr<const std::vector<std::uint8_t>> encoded,
+             tokenization::ChatMessage::ImageDetail detail)
+      : encoded_(std::move(encoded)), detail_(detail) {}
+  [[nodiscard]] const core::Image& Get();
+  /// True once the pixels exist (always for an image decoded by Prepare).
+  [[nodiscard]] bool Ready() const noexcept { return ready_.load(); }
+
+private:
+  std::once_flag once_;
+  std::atomic<bool> ready_{false};
+  std::shared_ptr<const core::Image> value_;
+  std::shared_ptr<const std::vector<std::uint8_t>> encoded_;
+  tokenization::ChatMessage::ImageDetail detail_{};
+};
+
 struct PreparedImage {
-  /// Immutable resized RGB8 shared with CPU preprocessing reuse. Temporal
-  /// repetition happens on GPU; continuation snapshots do not retain pixels.
-  std::shared_ptr<const core::Image> pixels;
+  /// Immutable resized RGB8, decoded on first use. Temporal repetition happens
+  /// on GPU; continuation snapshots do not retain pixels.
+  std::shared_ptr<LazyPixels> lazy;
+  std::uint32_t width{0};  ///< resized pixel grid (multiples of 32)
+  std::uint32_t height{0};
+  /// Digest of the original bytes, detail and preprocessing version.
+  std::array<std::uint8_t, 32> source_digest{};
   ImageGrid grid;
   std::array<std::uint8_t, 32> prefix_identity{};
+  [[nodiscard]] const core::Image& Pixels() const { return lazy->Get(); }
 };
 
 struct Prompt {
@@ -54,8 +83,9 @@ struct Prompt {
   std::size_t stable_prefix_tokens{0};
   RopeLayout rope;
   std::vector<PreparedImage> images;
-  /// SHA-256 covers decoded pixels, grid placement, preprocessing version,
-  /// and the model-specific encoder identity. Tokens remain a separate key.
+  /// SHA-256 covers each image's source digest (original bytes, detail and
+  /// preprocessing version), grid placement, and the model-specific encoder
+  /// identity. Tokens remain a separate key.
   std::vector<std::uint8_t> cache_identity;
   [[nodiscard]] std::span<const std::uint8_t> IdentityForPrefix(
       std::size_t token_count) const;

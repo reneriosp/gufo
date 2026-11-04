@@ -121,9 +121,11 @@ void EqualPrompts(const Prompt& a, const Prompt& b) {
     const auto& x = a.images[i];
     const auto& y = b.images[i];
     assert(x.grid == y.grid && x.prefix_identity == y.prefix_identity &&
-           x.pixels->width == y.pixels->width &&
-           x.pixels->height == y.pixels->height &&
-           x.pixels->pixels == y.pixels->pixels);
+           x.width == y.width && x.height == y.height &&
+           x.source_digest == y.source_digest &&
+           x.Pixels().width == y.Pixels().width &&
+           x.Pixels().height == y.Pixels().height &&
+           x.Pixels().pixels == y.Pixels().pixels);
   }
 }
 
@@ -161,27 +163,35 @@ void TestPromptIdentities() {
   const auto uncached = prepare(nullptr);
   const auto cold = prepare(&cache);
   const auto warm = prepare(&cache);
+  // Checked before anything reads the pixels: the warm prompt decoded nothing.
+  assert(!warm.images[0].lazy->Ready() && !warm.images[1].lazy->Ready());
   EqualPrompts(uncached, cold);
   EqualPrompts(uncached, warm);
-  // Independent Python hashlib fixture for the original v1 identity stream:
-  // literal version + "encoder", LE32 grids (13,7,10)/(85,8,8), constant RGB.
+  // Independent Python hashlib fixture for the source-identity stream:
+  // SHA-256 of literal "qwen38-image-bicubic-rgb8-bf16-v1" +
+  // "qwen38-image-identity-source-v1" + "encoder", then per image the LE32
+  // grid (13,7,10)/(85,8,8) and the image's identity, which is the SHA-256 of
+  // "gufo-qwen-image-source-v1" + version + LE32 resized width and height
+  // (320x224 / 256x256) + the content digest, itself the SHA-256 of
+  // "gufo-qwen-image-content-v1" + the encoded WebP bytes.
   const std::array<std::uint8_t, 32> golden{
-      0x6b, 0x94, 0x89, 0x3a, 0xa0, 0xcc, 0x67, 0x94, 0x82, 0xf7, 0xb7,
-      0xa6, 0x60, 0xf3, 0xf1, 0xa1, 0x8a, 0xaf, 0x7a, 0x69, 0xd2, 0x64,
-      0x8b, 0x94, 0x29, 0x0b, 0xf9, 0x22, 0x6d, 0x41, 0xdb, 0x6b};
+      0xd1, 0xbd, 0x8f, 0xc1, 0x93, 0x0b, 0xc2, 0xb5, 0x14, 0x8d, 0x7a,
+      0x11, 0x66, 0x6e, 0x17, 0x4e, 0xf2, 0xdd, 0x2a, 0x11, 0x40, 0xf9,
+      0x57, 0xd6, 0xbb, 0xe0, 0x82, 0x70, 0x49, 0xfb, 0xc8, 0x7e};
   assert(std::ranges::equal(uncached.cache_identity, golden));
-  assert(cold.images[0].pixels == warm.images[0].pixels);
-  assert(warm.images[0].pixels->width == 320 &&
-         warm.images[0].pixels->height == 224);
-  assert(cache.GetStats().hits == 2 && cache.GetStats().misses == 2);
+  assert(cold.images[0].source_digest == warm.images[0].source_digest);
+  assert(warm.images[0].width == 320 && warm.images[0].height == 224);
+  // The cold prompt decoded each new image once; the warm one knew both by
+  // their source and neither decoded nor looked them up again.
+  assert(cache.GetStats().hits == 0 && cache.GetStats().misses == 2);
   const auto other_encoder = prepare(&cache, "another encoder");
   assert(other_encoder.cache_identity != warm.cache_identity &&
-         other_encoder.images[0].pixels == warm.images[0].pixels);
+         other_encoder.images[0].source_digest == warm.images[0].source_digest);
   std::swap(messages.front().images[0].bytes, messages.front().images[1].bytes);
   const auto reordered = prepare(&cache);
   EqualPrompts(prepare(nullptr), reordered);
   assert(reordered.cache_identity != warm.cache_identity &&
-         reordered.images[0].pixels == warm.images[1].pixels);
+         reordered.images[0].source_digest == warm.images[1].source_digest);
   messages.front().images[0].offset = 0;
   const auto moved = prepare(&cache);
   EqualPrompts(prepare(nullptr), moved);
@@ -190,13 +200,13 @@ void TestPromptIdentities() {
   const auto changed = prepare(&cache);
   EqualPrompts(prepare(nullptr), changed);
   assert(changed.cache_identity != moved.cache_identity);
-  // A text-only follow-up still refers to the same shared historical pixels.
+  // A text-only follow-up still refers to the same historical images.
   messages.emplace_back(ChatRole::kAssistant, "Acknowledged.");
   messages.emplace_back(ChatRole::kUser, "Continue.");
   const auto continued = prepare(&cache);
   EqualPrompts(prepare(nullptr), continued);
   assert(continued.cache_identity == changed.cache_identity &&
-         continued.images[0].pixels == changed.images[0].pixels);
+         continued.images[0].source_digest == changed.images[0].source_digest);
   // The encoder requirement remains enforced even when the pixels are cached.
   bool rejected = false;
   try {

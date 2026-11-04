@@ -1,12 +1,17 @@
 #ifndef GUFO_MODELS_QWEN_VISION_IMAGE_CACHE_HPP_
 #define GUFO_MODELS_QWEN_VISION_IMAGE_CACHE_HPP_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "src/core/image.hpp"
@@ -41,6 +46,33 @@ public:
     std::size_t evictions{0};
   };
 
+  /// The resized pixels are a pure function of the original bytes, the
+  /// preprocessing version and the final grid size (the detail setting acts
+  /// only through that size). So a digest of the bytes plus the grid stands in
+  /// for the pixels without decoding the image, and two details that resize
+  /// to the same grid share one identity.
+  using SourceDigest = std::array<std::uint8_t, 32>;
+  struct SourceInfo {
+    std::uint32_t width{0};  ///< resized pixel grid
+    std::uint32_t height{0};
+  };
+  struct SourceKey {
+    SourceDigest content;  ///< original bytes only
+    SourceDigest lookup;   ///< content + detail + preprocessing: keys Known()
+  };
+  [[nodiscard]] static SourceKey Key(
+      const std::shared_ptr<const std::vector<std::uint8_t>>& encoded,
+      tokenization::ChatMessage::ImageDetail detail);
+  /// Identity of the resized pixels: content, grid size and preprocessing.
+  [[nodiscard]] static SourceDigest Identity(const SourceDigest& content,
+                                             SourceInfo grid);
+  /// Sources that decoded successfully in this process, with their resized
+  /// size. A request containing one needs neither its pixels nor a decode to
+  /// place and identify it. Small (a digest and two integers per source) and
+  /// bounded; forgetting a source only costs one decode.
+  [[nodiscard]] std::optional<SourceInfo> Known(const SourceDigest& digest) const;
+  void NoteKnown(const SourceDigest& digest, SourceInfo info);
+
   [[nodiscard]] std::shared_ptr<const core::Image> Get(
       const std::shared_ptr<const std::vector<std::uint8_t>>& encoded,
       tokenization::ChatMessage::ImageDetail detail);
@@ -57,9 +89,12 @@ private:
   };
 
   const std::size_t capacity_bytes_;
+  static constexpr std::size_t kMaxKnownSources = 16384;
   mutable std::mutex mutex_;
   std::list<Entry> entries_;  // Most recently used first.
   Stats stats_;
+  std::unordered_map<std::string, SourceInfo> known_;
+  std::deque<std::string> known_order_;  // Oldest first.
 };
 
 }  // namespace gufo::models::qwen::vision

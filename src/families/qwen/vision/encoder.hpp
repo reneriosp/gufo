@@ -1,6 +1,7 @@
 #ifndef GUFO_MODELS_QWEN_VISION_ENCODER_HPP_
 #define GUFO_MODELS_QWEN_VISION_ENCODER_HPP_
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -63,6 +64,22 @@ public:
   /// dimensions.
   [[nodiscard]] std::shared_ptr<const Embedding> Encode(
       const core::Image& image, const Observer& observer = {},
+      const CancellationCheck& is_cancelled = {});
+
+  /// An image whose pixels are produced only if the result is not already
+  /// cached. With `keyed`, `key` identifies the resized pixels by their source
+  /// (a digest of the original bytes and the preprocessing version) so both
+  /// cache tiers can answer without decoding the image. Otherwise the cache
+  /// key is a hash of the pixels, as for the overload above.
+  struct LazyImage {
+    std::uint32_t width{0};   ///< resized grid, multiples of 32
+    std::uint32_t height{0};
+    bool keyed{false};
+    std::array<std::uint8_t, 32> key{};
+    std::function<const core::Image&()> pixels;
+  };
+  [[nodiscard]] std::shared_ptr<const Embedding> Encode(
+      const LazyImage& image, const Observer& observer = {},
       const CancellationCheck& is_cancelled = {});
 
 private:

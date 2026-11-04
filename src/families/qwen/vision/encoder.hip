@@ -881,17 +881,38 @@ Encoder::Embedding::~Embedding() {
 std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
     const core::Image& image, const Observer& observer,
     const CancellationCheck& is_cancelled) {
+  LazyImage source;
+  source.width = image.width;
+  source.height = image.height;
+  source.pixels = [&image]() -> const core::Image& { return image; };
+  return Encode(source, observer, is_cancelled);
+}
+
+std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
+    const LazyImage& source, const Observer& observer,
+    const CancellationCheck& is_cancelled) {
   const auto check_cancelled = [&] {
     if (is_cancelled && is_cancelled())
       throw std::runtime_error("vision encoding cancelled");
   };
   check_cancelled();
-  if (image.width == 0 || image.height == 0 || image.width % 32 != 0 ||
-      image.height % 32 != 0 ||
-      std::uint64_t{image.width} * image.height > 16777216 ||
-      image.pixels.size() != std::size_t{image.width} * image.height * 3) {
+  const std::uint32_t width = source.width;
+  const std::uint32_t height = source.height;
+  if (width == 0 || height == 0 || width % 32 != 0 || height % 32 != 0 ||
+      std::uint64_t{width} * height > 16777216) {
     throw std::invalid_argument("vision encoder requires a resized RGB32 grid");
   }
+  // The pixels are produced only when they are needed: a keyed source that
+  // hits a cache never decodes its image at all.
+  const auto fetch_pixels = [&]() -> const core::Image& {
+    const core::Image& image = source.pixels();
+    if (image.width != width || image.height != height ||
+        image.pixels.size() != std::size_t{width} * height * 3) {
+      throw std::invalid_argument(
+          "vision encoder requires a resized RGB32 grid");
+    }
+    return image;
+  };
   impl_->Upload();
   const auto stream = impl_->stream;
   // An observer wants every stage, which a cached result cannot replay.
@@ -919,13 +940,26 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
   if (use_cache) {
     const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(
         EVP_MD_CTX_new(), EVP_MD_CTX_free);
-    const std::uint32_t dimensions[2] = {image.width, image.height};
+    const std::uint32_t dimensions[2] = {width, height};
     unsigned length = 0;
     if (!hash || EVP_DigestInit_ex(hash.get(), EVP_sha256(), nullptr) != 1 ||
-        EVP_DigestUpdate(hash.get(), dimensions, sizeof(dimensions)) != 1 ||
-        EVP_DigestUpdate(hash.get(), image.pixels.data(),
-                         image.pixels.size()) != 1 ||
-        EVP_DigestFinal_ex(hash.get(), key.data(), &length) != 1 ||
+        EVP_DigestUpdate(hash.get(), dimensions, sizeof(dimensions)) != 1)
+      throw std::runtime_error("cannot fingerprint vision input");
+    if (source.keyed) {
+      // Identified by its source: the resized pixels are a pure function of
+      // the original bytes and the preprocessing version.
+      constexpr std::string_view domain = "gufo-vision-source-v1";
+      if (EVP_DigestUpdate(hash.get(), domain.data(), domain.size()) != 1 ||
+          EVP_DigestUpdate(hash.get(), source.key.data(),
+                           source.key.size()) != 1)
+        throw std::runtime_error("cannot fingerprint vision input");
+    } else {
+      const core::Image& image = fetch_pixels();
+      if (EVP_DigestUpdate(hash.get(), image.pixels.data(),
+                           image.pixels.size()) != 1)
+        throw std::runtime_error("cannot fingerprint vision input");
+    }
+    if (EVP_DigestFinal_ex(hash.get(), key.data(), &length) != 1 ||
         length != key.size())
       throw std::runtime_error("cannot fingerprint vision input");
     std::lock_guard lock(impl_->cache_mutex);
@@ -966,7 +1000,8 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
       return cached;
     }
   }
-  const unsigned count = (image.width / 16) * (image.height / 16);
+  const core::Image& image = fetch_pixels();
+  const unsigned count = (width / 16) * (height / 16);
   const unsigned merged = count / 4;
   Allocation pixels(image.pixels.size());
   Allocation hidden(std::size_t{count} * kHidden * sizeof(float));
@@ -998,14 +1033,14 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
   }
   Patchify<<<(count * kPatchDim + kThreads - 1) / kThreads, kThreads, 0,
              stream>>>(pixels.As<std::uint8_t>(), normalized.As<Bf16>(),
-                       image.width, image.width / 16, count);
+                       width, width / 16, count);
   impl_->Gemm("patch", normalized.As<Bf16>(), hidden.As<float>(), count,
               kHidden, kPatchDim);
   PatchPosition<<<(count * kHidden + kThreads - 1) / kThreads, kThreads, 0,
                   stream>>>(hidden.As<float>(),
                             impl_->FloatWeight("v.patch_embd.bias"),
                             impl_->FloatWeight("v.position_embd.weight"),
-                            image.height / 16, image.width / 16, count);
+                            height / 16, width / 16, count);
   const auto observe = [&](const std::string& stage, const float* data,
                            std::size_t size) {
     if (!observer)
@@ -1032,7 +1067,7 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
     QkvRope<<<(count * kHidden + kThreads - 1) / kThreads, kThreads, 0,
               stream>>>(work.As<float>(),
                         impl_->FloatWeight(prefix + "attn_qkv.bias"), q, k, v,
-                        count, image.width / 16);
+                        count, width / 16);
     if (fused) {
       FusedAttention<<<dim3((count + kAttnQueries - 1) / kAttnQueries, kHeads),
                        32 * kAttnWaves, 0, stream>>>(
