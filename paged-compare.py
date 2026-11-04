@@ -13,7 +13,7 @@ top-20 log-probs must match. Memory is read from the GPU's GTT counter after eac
 """
 import json, os, subprocess, sys, time, urllib.request
 
-D = "/home/user/gufo-paged"
+D = os.environ.get("PAGED_TREE", "/home/user/gufo-paged")
 P = "/home/user/gufo-port"
 W = "/run/media/user/A4EA802BEA7FF7BE/gufo/fn"
 CTX = sys.argv[1] if len(sys.argv) > 1 else "49152"
@@ -55,7 +55,7 @@ def run(label, paged):
     if NPU:
         args += ["--device", "/dev/accel/accel0", "-e", "GUFO_NPU_DIR=/npu", "-e", "GUFO_NPU_WHOLE=1",
                  "-e", "GUFO_TWO_BANK=1", "-e", "GUFO_PREFILL_CHUNK=16384", "-v", f"{D}/tools/npu:/npu:ro,Z"]
-    args += ["-v", f"{D}/build/paged:/g:ro,Z", "-v", f"{W}:/models:ro", "gufo-fork-build",
+    args += ["-v", f"{D}/build/{os.environ.get("PAGED_BUILD", "paged")}:/g:ro,Z", "-v", f"{W}:/models:ro", "gufo-fork-build",
             "/g/gufo", "serve", "--host", "0.0.0.0", "--port", "8080", "llm",
             "--model", "/models/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
             "--speculative", "mtp", "--mtp-model", "/models/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
