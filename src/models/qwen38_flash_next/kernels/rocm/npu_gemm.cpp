@@ -1,8 +1,5 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/npu_gemm.hpp"
 
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -13,12 +10,14 @@
 #include <deque>
 #include <exception>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include "src/models/qwen38_flash_next/kernels/rocm/npu_platform.hpp"
 #include "xrt/xrt_bo.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_kernel.h"
@@ -41,23 +40,20 @@ std::int64_t NowMs() {
       .count();
 }
 
-// GUFO_NPU_TRACE=<path>: one line per NPU-path event, written through O_DSYNC
-// so the last line survives a hang or a freeze.
+// GUFO_NPU_TRACE=<path>: one line per NPU-path event, written through the file
+// system cache (see npu_platform::TraceSink) so the last line survives a hang
+// or a freeze.
 void Trace(const char* what, long a = 0, long b = 0) {
-  static const int fd = [] {
-    const char* path = std::getenv("GUFO_NPU_TRACE");
-    return path != nullptr && path[0] != '\0'
-               ? open(path, O_WRONLY | O_CREAT | O_APPEND | O_DSYNC, 0644)
-               : -1;
-  }();
-  if (fd < 0) {
+  static const std::unique_ptr<npu_platform::TraceSink> sink =
+      npu_platform::OpenTrace(std::getenv("GUFO_NPU_TRACE"));
+  if (!sink) {
     return;
   }
   char line[160];
   const int n = std::snprintf(line, sizeof line, "%lld %s %ld %ld\n",
                               static_cast<long long>(NowMs()), what, a, b);
   if (n > 0) {
-    (void)!write(fd, line, static_cast<std::size_t>(n));
+    sink->Write(line, static_cast<std::size_t>(n));
   }
 }
 
@@ -191,7 +187,13 @@ struct NpuGemm::Impl {
     void* private_host{nullptr};
   };
   std::vector<Buffer> buffers;
-  const bool isolate{std::getenv("GUFO_NPU_ISOLATE") != nullptr};
+  // Isolate mode gives the NPU its own private buffers and copies to and from
+  // the GPU-visible ones. It is chosen where importing a host pointer is not
+  // supported (Windows, see npu_platform.hpp) or by GUFO_NPU_ISOLATE;
+  // GUFO_NPU_HOST_POINTER=1 forces the import for experiments.
+  const bool isolate{std::getenv("GUFO_NPU_ISOLATE") != nullptr ||
+                     (!npu_platform::SupportsHostPointerImport() &&
+                      std::getenv("GUFO_NPU_HOST_POINTER") == nullptr)};
 
   CopyPool copy_pool{kCopyHelpers};
 
@@ -492,6 +494,10 @@ std::unique_ptr<NpuGemm> NpuGemm::Create(const Config& config,
   gemm->impl_ = std::make_unique<Impl>();
   Impl& i = *gemm->impl_;
   i.config = config;
+  std::string runtime_error;
+  if (!npu_platform::EnsureRuntime(&runtime_error)) {
+    return fail("NPU runtime unavailable: " + runtime_error);
+  }
   try {
     i.device = xrt::device(0u);
     const xrt::xclbin xclbin{std::string(config.xclbin)};

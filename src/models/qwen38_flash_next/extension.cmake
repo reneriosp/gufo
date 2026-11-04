@@ -11,6 +11,7 @@ gufo_extension_target(
     bench_yarn.cpp
     probe.cpp
     continuation_identity.cpp
+    kernels/rocm/npu_xrt_runtime_policy.cpp
     extension.cpp
   LINK_LIBRARIES
     gufo_ext_runtime
@@ -69,19 +70,55 @@ endif()
 
 # Optional: offload part of the wide-batch dense projections to the XDNA2 NPU
 # through XRT (ported from the mikealanni/gufo fork). Exactly one of the real
-# npu_gemm.cpp (NPU on) or the null-object npu_gemm_stub.cpp is built.
+# engine (npu_gemm.cpp plus one platform file) or the null-object
+# npu_gemm_stub.cpp is built. The engine is the XRT C++ API on both systems;
+# the operating-system seam is npu_platform.hpp.
 option(GUFO_ENABLE_NPU "Offload dense prefill work to the XDNA2 NPU" OFF)
-set(QFN_NPU_SOURCE kernels/rocm/npu_gemm_stub.cpp)
-if(WIN32 AND GUFO_ENABLE_NPU)
-  message(FATAL_ERROR "GUFO_ENABLE_NPU is Linux-only (it needs XRT and the XDNA driver)")
-endif()
+set(QFN_NPU_SOURCES kernels/rocm/npu_gemm_stub.cpp)
 if(ENGINE_ENABLE_HIP AND GUFO_ENABLE_NPU)
-  set(GUFO_XRT_INCLUDE_DIR "" CACHE PATH "Directory holding xrt/xrt_bo.h")
-  set(GUFO_XRT_LIB_DIR "/opt/xilinx/xrt/lib" CACHE PATH "XRT runtime libraries")
-  if(NOT EXISTS "${GUFO_XRT_INCLUDE_DIR}/xrt/xrt_bo.h")
-    message(FATAL_ERROR "GUFO_ENABLE_NPU needs GUFO_XRT_INCLUDE_DIR with xrt/xrt_bo.h")
+  if(WIN32)
+    # Windows: pinned XRT headers and import library from a tooling checkout,
+    # as in haloforge-labs/bubo cmake/Npu.cmake. NOT yet built or tested from
+    # this tree.
+    set(GUFO_XRT_TOOLING_ROOT ""
+      CACHE PATH "Pinned CPU tooling output with XRT headers and import library")
+    set(GUFO_XRT_INCLUDE_DIR
+      "${GUFO_XRT_TOOLING_ROOT}/XRT/src/runtime_src/core/include"
+      CACHE PATH "Pinned XRT public headers")
+    set(GUFO_XRT_GENERATED_INCLUDE_DIR "${GUFO_XRT_TOOLING_ROOT}/generated"
+      CACHE PATH "Tooling-generated XRT version header")
+    set(GUFO_XRT_IMPORT_LIBRARY "${GUFO_XRT_TOOLING_ROOT}/bin/xrt_coreutil.lib"
+      CACHE FILEPATH "Tooling-generated x64 XRT import library")
+    foreach(required
+        "${GUFO_XRT_INCLUDE_DIR}/xrt/xrt_bo.h"
+        "${GUFO_XRT_INCLUDE_DIR}/xrt/experimental/xrt_version.h"
+        "${GUFO_XRT_GENERATED_INCLUDE_DIR}/xrt/detail/version-slim.h"
+        "${GUFO_XRT_IMPORT_LIBRARY}")
+      if(NOT EXISTS "${required}")
+        message(FATAL_ERROR "GUFO_ENABLE_NPU missing pinned tooling input: ${required}")
+      endif()
+    endforeach()
+    find_package(Git QUIET REQUIRED)
+    get_filename_component(xrt_checkout
+      "${GUFO_XRT_INCLUDE_DIR}/../../../.." ABSOLUTE)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${xrt_checkout}" rev-parse HEAD
+      OUTPUT_VARIABLE xrt_commit OUTPUT_STRIP_TRAILING_WHITESPACE
+      RESULT_VARIABLE xrt_rc)
+    if(NOT xrt_rc EQUAL 0 OR
+       NOT xrt_commit STREQUAL "15e6319be8de1e76a6150111a3861729e988fdb5")
+      message(FATAL_ERROR "GUFO_ENABLE_NPU requires pinned XRT headers at 15e6319")
+    endif()
+    set(QFN_NPU_SOURCES kernels/rocm/npu_gemm.cpp
+      kernels/rocm/npu_platform_windows.cpp)
+  else()
+    set(GUFO_XRT_INCLUDE_DIR "" CACHE PATH "Directory holding xrt/xrt_bo.h")
+    set(GUFO_XRT_LIB_DIR "/opt/xilinx/xrt/lib" CACHE PATH "XRT runtime libraries")
+    if(NOT EXISTS "${GUFO_XRT_INCLUDE_DIR}/xrt/xrt_bo.h")
+      message(FATAL_ERROR "GUFO_ENABLE_NPU needs GUFO_XRT_INCLUDE_DIR with xrt/xrt_bo.h")
+    endif()
+    set(QFN_NPU_SOURCES kernels/rocm/npu_gemm.cpp
+      kernels/rocm/npu_platform_posix.cpp)
   endif()
-  set(QFN_NPU_SOURCE kernels/rocm/npu_gemm.cpp)
 endif()
 
 gufo_extension_target(
@@ -92,7 +129,7 @@ gufo_extension_target(
     kernels/rocm/device_model.cpp
     kernels/rocm/executor.cpp
     kernels/rocm/batch.cpp
-    ${QFN_NPU_SOURCE}
+    ${QFN_NPU_SOURCES}
     engine.cpp
     runner.cpp
     drivers.cpp
@@ -120,10 +157,24 @@ if(TARGET gufo_qwen38_flash_next_hip)
     PROPERTIES COMPILE_OPTIONS "-mwavefrontsize64")
   target_compile_definitions(gufo_qwen38_flash_next_hip PRIVATE QFN_ROCM_BUILD=1)
   if(GUFO_ENABLE_NPU)
-    target_include_directories(gufo_qwen38_flash_next_hip PRIVATE ${GUFO_XRT_INCLUDE_DIR})
-    target_compile_definitions(gufo_qwen38_flash_next_hip PUBLIC GUFO_NPU=1)
-    target_link_libraries(gufo_qwen38_flash_next_hip PUBLIC
-      ${GUFO_XRT_LIB_DIR}/libxrt_coreutil.so.2 ${GUFO_XRT_LIB_DIR}/libxrt_core.so.2)
+    if(WIN32)
+      target_include_directories(gufo_qwen38_flash_next_hip SYSTEM PRIVATE
+        ${GUFO_XRT_GENERATED_INCLUDE_DIR} ${GUFO_XRT_INCLUDE_DIR})
+      # The XRT class layouts must match the pinned runtime.
+      target_compile_definitions(gufo_qwen38_flash_next_hip PUBLIC
+        GUFO_NPU=1 _ITERATOR_DEBUG_LEVEL=0)
+      target_link_libraries(gufo_qwen38_flash_next_hip PUBLIC
+        ${GUFO_XRT_IMPORT_LIBRARY} delayimp bcrypt version)
+      # xrt_coreutil.dll is loaded by npu_platform::EnsureRuntime only after
+      # its identity is verified.
+      target_link_options(gufo_qwen38_flash_next_hip PUBLIC
+        "LINKER:/DELAYLOAD:xrt_coreutil.dll" "LINKER:/DELAY:UNLOAD")
+    else()
+      target_include_directories(gufo_qwen38_flash_next_hip PRIVATE ${GUFO_XRT_INCLUDE_DIR})
+      target_compile_definitions(gufo_qwen38_flash_next_hip PUBLIC GUFO_NPU=1)
+      target_link_libraries(gufo_qwen38_flash_next_hip PUBLIC
+        ${GUFO_XRT_LIB_DIR}/libxrt_coreutil.so.2 ${GUFO_XRT_LIB_DIR}/libxrt_core.so.2)
+    endif()
   endif()
   target_compile_options(gufo_qwen38_flash_next_hip PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O2>
