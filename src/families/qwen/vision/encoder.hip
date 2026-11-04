@@ -12,6 +12,7 @@
 #include <cstring>
 #include <list>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
@@ -558,15 +559,26 @@ namespace {
 /// 1024; 0 turns the cache off). Re-encoding is the expensive step of a long
 /// image conversation, and prefill repeats whenever a prompt's session is
 /// taken over or a client retries.
+struct ConfiguredEmbeddingRam {
+  std::mutex mutex;
+  std::optional<std::size_t> budget_bytes;
+};
+
+ConfiguredEmbeddingRam& ConfiguredRam() {
+  static ConfiguredEmbeddingRam configured;
+  return configured;
+}
+
 std::size_t EmbeddingCacheLimitBytes() {
-  std::size_t mib = 1024;
   if (const char* env = std::getenv("GUFO_VISION_EMBED_CACHE_MIB")) {
     char* end = nullptr;
     const auto parsed = std::strtoull(env, &end, 10);
     if (end != env && *end == '\0')
-      mib = static_cast<std::size_t>(parsed);
+      return static_cast<std::size_t>(parsed) << 20;
   }
-  return mib << 20;
+  auto& configured = ConfiguredRam();
+  std::lock_guard lock(configured.mutex);
+  return configured.budget_bytes.value_or(std::size_t{1024} << 20);
 }
 
 /// Restart-safe second tier (GUFO_VISION_EMBED_CACHE_DIR; unset or empty turns
@@ -834,6 +846,12 @@ std::shared_ptr<Encoder> Encoder::Open(const std::filesystem::path& target,
   }
   return {};
 }
+void Encoder::ConfigureEmbeddingRamCache(std::size_t budget_bytes) {
+  auto& configured = ConfiguredRam();
+  std::lock_guard lock(configured.mutex);
+  configured.budget_bytes = budget_bytes;
+}
+
 void Encoder::ConfigureEmbeddingDiskCache(std::filesystem::path directory,
                                           std::size_t budget_bytes) {
   auto& configured = ConfiguredDisk();

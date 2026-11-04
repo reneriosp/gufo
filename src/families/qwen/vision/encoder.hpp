@@ -51,6 +51,12 @@ public:
   /// it; without either, the tier is off.
   static void ConfigureEmbeddingDiskCache(std::filesystem::path directory,
                                           std::size_t budget_bytes);
+  /// Process-wide host-RAM budget for encoded-image embeddings (default
+  /// 1 GiB; 0 turns the RAM tier off). One embedding takes
+  /// merged tokens x output width x 4 bytes: about 21 MB for a 1080p
+  /// screenshot, 166 MB for a 16.6 MP photo. Applies to encoders constructed
+  /// afterwards; GUFO_VISION_EMBED_CACHE_MIB overrides it.
+  static void ConfigureEmbeddingRamCache(std::size_t budget_bytes);
   ~Encoder();
   Encoder(const Encoder&) = delete;
   Encoder& operator=(const Encoder&) = delete;

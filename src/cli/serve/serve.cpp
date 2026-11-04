@@ -658,6 +658,7 @@ void PrintServeHelp(std::string_view program_name,
         server::TextRunnerDiskCacheOptions::kDefaultCapacityBytes;
     std::size_t cache_disk_staging_bytes = 0;
     std::size_t vision_cache_disk_bytes = 0;
+    std::size_t vision_cache_ram_bytes = std::size_t{1} << 30;
     bool log_progress = false;
     bool enable_yarn = false;
     std::string trace_path;
@@ -781,6 +782,13 @@ void PrintServeHelp(std::string_view program_name,
                      "does not re-encode them (default: 0 = the --cache-disk-bytes "
                      "value; needs --cache-disk)",
                      "Cache", &vision_cache_disk_bytes);
+    parser.AddOption("", "--vision-cache-ram-bytes", "N",
+                     "Host RAM kept for encoded-image embeddings so a repeated "
+                     "image is not re-encoded (default: " +
+                         std::to_string(vision_cache_ram_bytes) +
+                         "; 0 = off). One embedding is about 21 MB for a 1080p "
+                         "screenshot and 166 MB for a 16.6 MP photo",
+                     "Cache", &vision_cache_ram_bytes);
     parser.AddOption(
         "", "--cache-disk-staging-bytes", "N",
         "Flash-Next: pinned disk transfer buffer allocated at startup within "
@@ -1318,6 +1326,7 @@ int RunServe(std::span<const char* const> args) {
         server::TextRunnerDiskCacheOptions::kDefaultCapacityBytes;
     std::size_t cache_disk_staging_bytes = 0;
     std::size_t vision_cache_disk_bytes = 0;
+    std::size_t vision_cache_ram_bytes = std::size_t{1} << 30;
     bool log_progress = false;
     bool enable_yarn = false;
     std::string trace_path;
@@ -1449,6 +1458,14 @@ int RunServe(std::span<const char* const> args) {
                          "restart does not re-encode them (default: 0 = the "
                          "--cache-disk-bytes value; needs --cache-disk)",
                          "Cache", &vision_cache_disk_bytes);
+    llm_parser.AddOption(
+        "", "--vision-cache-ram-bytes", "N",
+        "Host RAM kept for encoded-image embeddings so a repeated image is "
+        "not re-encoded (default: " +
+            std::to_string(vision_cache_ram_bytes) +
+            "; 0 = off). One embedding is about 21 MB for a 1080p screenshot "
+            "and 166 MB for a 16.6 MP photo",
+        "Cache", &vision_cache_ram_bytes);
     llm_parser.AddOption(
         "", "--cache-disk-staging-bytes", "N",
         "Flash-Next: pinned disk transfer buffer allocated at startup within "
@@ -1589,6 +1606,8 @@ int RunServe(std::span<const char* const> args) {
     std::string err;
     ModelLoadLog load_log("text", model);
     backend = std::make_shared<server::InferenceBackend>();
+    models::qwen::vision::Encoder::ConfigureEmbeddingRamCache(
+        vision_cache_ram_bytes);
     if (!cache_disk_directory.empty()) {
       models::qwen::vision::Encoder::ConfigureEmbeddingDiskCache(
           cache_disk_directory / "vision",
