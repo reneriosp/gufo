@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json, math, sys
-D = "/home/user/gufo-port/kl-results"
+import os
+D = os.environ.get("KL_RESULTS", "/home/user/gufo-port/kl-results")
 def load(l): return {r["prompt"]: r for r in json.load(open(f"{D}/{l}.json")) if "top" in r}
 def kl(a, b):
     p = {t: math.exp(lp) for t, lp in a}; q = {t: math.exp(lp) for t, lp in b}

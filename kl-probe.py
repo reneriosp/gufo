@@ -3,7 +3,10 @@
 stores the first generated token's top-20 log-probabilities. Usage: kl-probe.py LABEL [LABEL...]"""
 import glob, json, os, subprocess, sys, time, urllib.request
 
-D = "/home/user/gufo-port"
+D = os.environ.get("KL_TREE", "/home/user/gufo-port")        # tree holding the build and tools/npu
+B = os.environ.get("KL_BUILD", "build/npu")                  # build directory inside it
+PROMPTS = os.environ.get("KL_PROMPTS", "/home/user/gufo-port/kl-prompts")
+RESULTS = os.environ.get("KL_RESULTS", "/home/user/gufo-port/kl-results")
 W = "/run/media/user/A4EA802BEA7FF7BE/gufo/fn"
 NPU = {"GUFO_NPU_DIR": "/npu"}
 CONF = {
@@ -15,8 +18,8 @@ CONF = {
 }
 
 def make_prompts():
-    os.makedirs(f"{D}/kl-prompts", exist_ok=True)
-    if glob.glob(f"{D}/kl-prompts/*.txt"):
+    os.makedirs(PROMPTS, exist_ok=True)
+    if glob.glob(f"{PROMPTS}/*.txt"):
         return
     docs = ""
     for f in sorted(glob.glob("/home/user/Desktop/gufo-src/docs/**/*.md", recursive=True)):
@@ -30,7 +33,7 @@ def make_prompts():
         for i in range(count):
             text = source[i * step: i * step + 80000]
             q = "\n\nQuestion: In one sentence, what is the main topic of the text above?"
-            open(f"{D}/kl-prompts/{n:02d}-{tag}.txt", "w").write(text + q)
+            open(f"{PROMPTS}/{n:02d}-{tag}.txt", "w").write(text + q)
             n += 1
 
 def run(label):
@@ -41,7 +44,7 @@ def run(label):
             "-p", "127.0.0.1:8092:8080"]
     for k, v in env.items():
         args += ["-e", f"{k}={v}"]
-    args += ["-v", f"{D}/build/npu:/g:ro,Z", "-v", f"{D}/tools/npu:/npu:ro,Z", "-v", f"{W}:/models:ro",
+    args += ["-v", f"{D}/{B}:/g:ro,Z", "-v", f"{D}/tools/npu:/npu:ro,Z", "-v", f"{W}:/models:ro",
              "gufo-fork-build", "/g/gufo", "serve", "--host", "0.0.0.0", "--port", "8080", "llm",
              "--model", "/models/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
              "--speculative", "mtp", "--mtp-model", "/models/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
@@ -54,7 +57,7 @@ def run(label):
             break
         time.sleep(2)
     results = []
-    for path in sorted(glob.glob(f"{D}/kl-prompts/*.txt")):
+    for path in sorted(glob.glob(f"{PROMPTS}/*.txt")):
         body = {"model": "fn", "messages": [{"role": "user", "content": open(path).read()}], "max_tokens": 1,
                 "temperature": 0, "logprobs": True, "top_logprobs": 20,
                 "chat_template_kwargs": {"enable_thinking": False}}
@@ -69,8 +72,8 @@ def run(label):
         except Exception as e:
             print(label, os.path.basename(path), "FAILED", repr(e)[:150], flush=True)
             results.append({"prompt": os.path.basename(path), "error": repr(e)[:150]})
-    os.makedirs(f"{D}/kl-results", exist_ok=True)
-    json.dump(results, open(f"{D}/kl-results/{label}.json", "w"))
+    os.makedirs(RESULTS, exist_ok=True)
+    json.dump(results, open(f"{RESULTS}/{label}.json", "w"))
     subprocess.run(["podman", "rm", "-f", "gufo-kl"], capture_output=True)
 
 make_prompts()
