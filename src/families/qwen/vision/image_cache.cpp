@@ -110,14 +110,16 @@ std::optional<ImageCache::SourceInfo> ImageCache::Known(
   std::lock_guard lock(mutex_);
   const auto found = known_.find(
       std::string(reinterpret_cast<const char*>(digest.data()), digest.size()));
-  if (found == known_.end()) return std::nullopt;
+  if (found == known_.end())
+    return std::nullopt;
   return found->second;
 }
 
 void ImageCache::NoteKnown(const SourceDigest& digest, SourceInfo info) {
   std::string key(reinterpret_cast<const char*>(digest.data()), digest.size());
   std::lock_guard lock(mutex_);
-  if (!known_.emplace(key, info).second) return;
+  if (!known_.emplace(key, info).second)
+    return;
   known_order_.push_back(std::move(key));
   while (known_order_.size() > kMaxKnownSources) {
     known_.erase(known_order_.front());

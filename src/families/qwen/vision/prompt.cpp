@@ -2,13 +2,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <exception>
-#include <thread>
-#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 
 #include "src/core/crypto/sha256.hpp"
 #include "src/families/qwen/control_tokens/control_tokens.hpp"
@@ -310,7 +310,8 @@ unsigned ImageDecodeThreads() {
   if (const char* env = std::getenv("GUFO_IMAGE_DECODE_THREADS")) {
     char* end = nullptr;
     const auto parsed = std::strtoul(env, &end, 10);
-    if (end != env && *end == '\0') return std::max(1UL, parsed);
+    if (end != env && *end == '\0')
+      return std::max(1UL, parsed);
   }
   return std::clamp(std::thread::hardware_concurrency() / 2, 1U, 16U);
 }
@@ -350,12 +351,13 @@ std::vector<ResolvedImage> ResolveImages(
       }
       auto pixels = image_cache
                         ? image_cache->Get(bytes, detail)
-                        : std::make_shared<const core::Image>(ResizeImage(
-                              core::DecodeImage(*bytes), detail));
+                        : std::make_shared<const core::Image>(
+                              ResizeImage(core::DecodeImage(*bytes), detail));
       out.width = pixels->width;
       out.height = pixels->height;
       out.digest = ImageCache::Identity(key.content, {out.width, out.height});
-      if (image_cache) image_cache->NoteKnown(key.lookup, {out.width, out.height});
+      if (image_cache)
+        image_cache->NoteKnown(key.lookup, {out.width, out.height});
       out.lazy = std::make_shared<LazyPixels>(std::move(pixels));
     } catch (...) {
       out.error = std::current_exception();
@@ -364,18 +366,22 @@ std::vector<ResolvedImage> ResolveImages(
   const auto threads =
       std::min<std::size_t>(ImageDecodeThreads(), sources.size());
   if (threads <= 1) {
-    for (std::size_t i = 0; i < sources.size(); ++i) resolve(i);
+    for (std::size_t i = 0; i < sources.size(); ++i)
+      resolve(i);
     return results;
   }
   std::atomic<std::size_t> next{0};
   std::vector<std::thread> pool;
   pool.reserve(threads - 1);
   const auto work = [&] {
-    for (std::size_t i; (i = next.fetch_add(1)) < sources.size();) resolve(i);
+    for (std::size_t i; (i = next.fetch_add(1)) < sources.size();)
+      resolve(i);
   };
-  for (std::size_t t = 1; t < threads; ++t) pool.emplace_back(work);
+  for (std::size_t t = 1; t < threads; ++t)
+    pool.emplace_back(work);
   work();
-  for (auto& thread : pool) thread.join();
+  for (auto& thread : pool)
+    thread.join();
   return results;
 }
 }  // namespace
@@ -425,7 +431,8 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
   std::size_t index = 0;
   // The request must name a projector before any image is touched.
   bool has_images = false;
-  for (const auto& message : messages) has_images |= !message.images.empty();
+  for (const auto& message : messages)
+    has_images |= !message.images.empty();
   if (has_images && encoder_identity.empty()) {
     throw std::invalid_argument(
         "image input requires the model's matching mmproj");
@@ -442,7 +449,8 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
         throw std::logic_error("image rendering lost a part");
       append(cursor, offsets[index]);
       auto& slot = decoded[decoded_index++];
-      if (slot.error) std::rethrow_exception(slot.error);
+      if (slot.error)
+        std::rethrow_exception(slot.error);
       const ImageGrid grid{static_cast<std::uint32_t>(prompt.tokens.size()),
                            slot.height / kResizeFactor,
                            slot.width / kResizeFactor};

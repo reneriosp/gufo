@@ -5,8 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <mutex>
 #include <functional>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -33,7 +33,8 @@ public:
     std::size_t misses{0};
     std::size_t stores{0};
     std::size_t evictions{0};
-    std::size_t rejected{0};  ///< Files that failed verification and were removed.
+    std::size_t rejected{
+        0};  ///< Files that failed verification and were removed.
     std::size_t write_errors{0};
   };
 

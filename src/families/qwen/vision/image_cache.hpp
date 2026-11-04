@@ -70,7 +70,8 @@ public:
   /// size. A request containing one needs neither its pixels nor a decode to
   /// place and identify it. Small (a digest and two integers per source) and
   /// bounded; forgetting a source only costs one decode.
-  [[nodiscard]] std::optional<SourceInfo> Known(const SourceDigest& digest) const;
+  [[nodiscard]] std::optional<SourceInfo> Known(
+      const SourceDigest& digest) const;
   void NoteKnown(const SourceDigest& digest, SourceInfo info);
 
   [[nodiscard]] std::shared_ptr<const core::Image> Get(

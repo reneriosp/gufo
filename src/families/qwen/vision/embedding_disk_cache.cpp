@@ -72,7 +72,8 @@ std::filesystem::path EmbeddingDiskCache::PathFor(const Key& key) const {
   gufo::crypto::Sha256Hasher hasher;
   hasher.Update(identity_digest_);
   hasher.Update(key);
-  hasher.Update({reinterpret_cast<const std::uint8_t*>(&width_), sizeof(width_)});
+  hasher.Update(
+      {reinterpret_cast<const std::uint8_t*>(&width_), sizeof(width_)});
   const auto name = hasher.Finish();
   return directory_ / (Hex(name) + ".emb");
 }
@@ -117,9 +118,11 @@ bool EmbeddingDiskCache::Load(const Key& key, std::uint32_t& rows,
                static_cast<std::streamsize>(header.payload_bytes)) ||
       !in.read(reinterpret_cast<char*>(trailer.data()), trailer.size()))
     return reject();
-  if (PayloadDigest(loaded) != trailer) return reject();
+  if (PayloadDigest(loaded) != trailer)
+    return reject();
   // Least-recently-used order for Prune.
-  std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
+  std::filesystem::last_write_time(
+      path, std::filesystem::file_time_type::clock::now(), ec);
   rows = header.rows;
   data = std::move(loaded);
   ++stats_.hits;
@@ -131,12 +134,14 @@ void EmbeddingDiskCache::Store(const Key& key, std::uint32_t rows,
   const std::uint64_t payload = data.size() * sizeof(float);
   if (payload != std::uint64_t{rows} * width_ * 4 || payload > kMaxPayloadBytes)
     return;
-  if (sizeof(Header) + payload + kTrailerBytes > budget_bytes_) return;
+  if (sizeof(Header) + payload + kTrailerBytes > budget_bytes_)
+    return;
   const auto path = PathFor(key);
   std::lock_guard lock(mutex_);
   std::error_code ec;
   if (std::filesystem::exists(path, ec)) {
-    std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
+    std::filesystem::last_write_time(
+        path, std::filesystem::file_time_type::clock::now(), ec);
     return;
   }
   Header header{};
@@ -146,12 +151,13 @@ void EmbeddingDiskCache::Store(const Key& key, std::uint32_t rows,
   header.width = width_;
   header.payload_bytes = payload;
   std::memcpy(header.key, key.data(), key.size());
-  std::memcpy(header.identity, identity_digest_.data(), identity_digest_.size());
+  std::memcpy(header.identity, identity_digest_.data(),
+              identity_digest_.size());
   const auto digest = PayloadDigest(data);
   auto temporary = path;
-  temporary += ".tmp." + std::to_string(::getpid()) + "." +
-               std::to_string(
-                   std::hash<std::thread::id>{}(std::this_thread::get_id()));
+  temporary +=
+      ".tmp." + std::to_string(::getpid()) + "." +
+      std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
   bool ok = false;
   {
     std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
@@ -162,7 +168,8 @@ void EmbeddingDiskCache::Store(const Key& key, std::uint32_t rows,
     out.flush();
     ok = static_cast<bool>(out);
   }
-  if (ok) std::filesystem::rename(temporary, path, ec);
+  if (ok)
+    std::filesystem::rename(temporary, path, ec);
   if (!ok || ec) {
     std::filesystem::remove(temporary, ec);
     ++stats_.write_errors;
@@ -187,25 +194,31 @@ void EmbeddingDiskCache::Prune(const std::filesystem::path& keep) {
   for (std::filesystem::directory_iterator it(directory_, ec), end;
        !ec && it != end; it.increment(ec)) {
     std::error_code item_ec;
-    if (!it->is_regular_file(item_ec)) continue;
+    if (!it->is_regular_file(item_ec))
+      continue;
     const auto& p = it->path();
     const auto name = p.filename().string();
     const auto size = it->file_size(item_ec);
     const auto time = it->last_write_time(item_ec);
-    if (item_ec) continue;
+    if (item_ec)
+      continue;
     if (name.find(".emb.tmp.") != std::string::npos) {
-      if (now - time > kStaleTemporary) std::filesystem::remove(p, item_ec);
+      if (now - time > kStaleTemporary)
+        std::filesystem::remove(p, item_ec);
       continue;
     }
-    if (p.extension() != ".emb") continue;
+    if (p.extension() != ".emb")
+      continue;
     entries.push_back({p, size, time});
     total += size;
   }
   std::sort(entries.begin(), entries.end(),
             [](const Entry& a, const Entry& b) { return a.time < b.time; });
   for (const auto& entry : entries) {
-    if (total <= budget_bytes_) break;
-    if (entry.path == keep) continue;
+    if (total <= budget_bytes_)
+      break;
+    if (entry.path == keep)
+      continue;
     std::filesystem::remove(entry.path, ec);
     total -= entry.size;
     ++stats_.evictions;

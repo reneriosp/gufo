@@ -78,7 +78,7 @@ public:
   /// cache tiers can answer without decoding the image. Otherwise the cache
   /// key is a hash of the pixels, as for the overload above.
   struct LazyImage {
-    std::uint32_t width{0};   ///< resized grid, multiples of 32
+    std::uint32_t width{0};  ///< resized grid, multiples of 32
     std::uint32_t height{0};
     bool keyed{false};
     std::array<std::uint8_t, 32> key{};

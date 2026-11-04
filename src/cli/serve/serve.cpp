@@ -33,11 +33,11 @@
 #include "src/cli/serve/http_server.hpp"
 #include "src/cli/serve/image_api.hpp"
 #include "src/cli/serve/inference_backend.hpp"
-#include "src/families/qwen/vision/encoder.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/sampling_request.hpp"
 #include "src/core/diagnostics/gpu_queues.h"
 #include "src/core/platform/shutdown_signal.hpp"
+#include "src/families/qwen/vision/encoder.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime_api.h>
@@ -777,11 +777,12 @@ void PrintServeHelp(std::string_view program_name,
                      "Retained disk-cache byte budget (default: " +
                          std::to_string(cache_disk_bytes) + ")",
                      "Cache", &cache_disk_bytes);
-    parser.AddOption("", "--vision-cache-disk-bytes", "N",
-                     "Qwen image embeddings kept under DIR/vision so a restart "
-                     "does not re-encode them (default: 0 = the --cache-disk-bytes "
-                     "value; needs --cache-disk)",
-                     "Cache", &vision_cache_disk_bytes);
+    parser.AddOption(
+        "", "--vision-cache-disk-bytes", "N",
+        "Qwen image embeddings kept under DIR/vision so a restart "
+        "does not re-encode them (default: 0 = the --cache-disk-bytes "
+        "value; needs --cache-disk)",
+        "Cache", &vision_cache_disk_bytes);
     parser.AddOption("", "--vision-cache-ram-bytes", "N",
                      "Host RAM kept for encoded-image embeddings so a repeated "
                      "image is not re-encoded (default: " +
@@ -1610,9 +1611,9 @@ int RunServe(std::span<const char* const> args) {
         vision_cache_ram_bytes);
     if (!cache_disk_directory.empty()) {
       models::qwen::vision::Encoder::ConfigureEmbeddingDiskCache(
-          cache_disk_directory / "vision",
-          vision_cache_disk_bytes != 0 ? vision_cache_disk_bytes
-                                       : cache_disk_bytes);
+          cache_disk_directory / "vision", vision_cache_disk_bytes != 0
+                                               ? vision_cache_disk_bytes
+                                               : cache_disk_bytes);
     }
     // The disk snapshot tier is walked during load, which can take minutes.
     // Answer 503 `Loading model` on the port meanwhile, as llama-server does,
