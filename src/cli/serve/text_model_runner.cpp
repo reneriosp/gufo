@@ -532,7 +532,23 @@ struct TextRunnerPool::Impl {
   std::size_t shared_prefix_max_boundaries{0};
 };
 
+// Translates the extension's memory shortage into the retryable 503 the
+// scheduler waits on.
+static void ReserveRequestOrThrow(TextModelRunner& runner, TextRunnerState& state,
+                           std::size_t prompt_tokens,
+                           std::size_t max_new_tokens) {
+  try {
+    runner.ReserveRequest(state, prompt_tokens, max_new_tokens);
+  } catch (const TextMemoryExhausted& error) {
+    throw TextGenerationError(TextGenerationErrorCode::kMemoryExhausted,
+                              error.what());
+  }
+}
+
 struct TextRunnerPool::Request::Impl {
+  // The request's generation limit, for ReserveRequest. 0 = unknown.
+  std::size_t token_budget{0};
+  bool reserved{false};
   Impl(std::shared_ptr<TextModelRunner> model_runner,
        std::shared_ptr<ContinuationDiskStore> persistent_store,
        ServingCacheLease state_lease,
@@ -1078,6 +1094,27 @@ TextRunnerPool::Request::component_cache_metrics() const {
   return report;
 }
 
+bool TextRunnerPool::Request::ReservationPending() const noexcept {
+  return impl_ != nullptr && !impl_->reserved &&
+         impl_->runner->WantsRequestReservation();
+}
+
+void TextRunnerPool::Request::Reserve() {
+  if (!*this) {
+    throw std::logic_error("text runner request is empty");
+  }
+  auto& state = dynamic_cast<TextRunnerState&>(impl_->lease.state());
+  ReserveRequestOrThrow(*impl_->runner, state, impl_->prompt.size(),
+                        impl_->token_budget);
+  impl_->reserved = true;
+}
+
+void TextRunnerPool::Request::SetTokenBudget(
+    std::size_t max_new_tokens) noexcept {
+  if (impl_ != nullptr)
+    impl_->token_budget = max_new_tokens;
+}
+
 std::size_t TextRunnerPool::Request::prompt_tokens() const noexcept {
   return impl_ != nullptr ? impl_->prompt.size() : 0;
 }
@@ -1205,6 +1242,11 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
         max_input_tokens, impl_->checkpoints.front() - impl_->prefill_offset);
 
   auto& state = dynamic_cast<TextRunnerState&>(impl_->lease.state());
+  // Back the whole prompt before this step changes any request state: on a
+  // shortage the step throws untouched, so the scheduler can retry it later.
+  ReserveRequestOrThrow(*impl_->runner, state, impl_->prompt.size(),
+                        impl_->token_budget);
+  impl_->reserved = true;
   bool in_pass = false;
   if (!impl_->disk_store && !impl_->prompt_snapshot_attempted &&
       impl_->prefill_offset < snapshot_position &&

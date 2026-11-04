@@ -215,6 +215,13 @@ public:
   }
   [[nodiscard]] std::uint32_t Position() const noexcept;
   [[nodiscard]] std::uint32_t ContextSize() const noexcept;
+  /// With demand-paged KV (GUFO_PAGED_KV) backs the first `rows` positions
+  /// now, so a shortage is found here instead of inside a forward pass.
+  /// Always true when paging is off.
+  [[nodiscard]] bool ReserveContext(std::uint32_t rows, std::string* error);
+  /// Gives the demand-paged KV pages back. Only for an invalidated, empty
+  /// session; the next use maps again. No-op with paging off.
+  void ReleaseContextMemory();
   [[nodiscard]] std::span<const std::int32_t> Tokens() const noexcept {
     return valid_ ? std::span<const std::int32_t>(tokens_)
                   : std::span<const std::int32_t>{};

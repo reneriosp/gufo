@@ -897,7 +897,9 @@ void FailedSubmission() {
     failed = true;
   }
   assert(failed && disk.Entries().empty());
-  assert(costs.filesystem_ns && costs.fsync_ns && costs.bytes == 32);
+  // Payload syncs are batched, so the failed write may not have reached one:
+  // the work done before the failure is still accounted.
+  assert(costs.filesystem_ns && costs.bytes == 32);
   assert(ledger.Snapshot().persistence_pinned_bytes == 0);
   disk.ReclaimOrphans();
   disk.WaitForReclamation();

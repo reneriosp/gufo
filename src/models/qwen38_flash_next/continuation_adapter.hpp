@@ -71,6 +71,7 @@ public:
   [[nodiscard]] bool Validate(
       cache::Slot&, std::span<const cache::ComponentPosition>) override;
   [[nodiscard]] bool Invalidate(cache::Slot&) noexcept override;
+  [[nodiscard]] bool ReleaseDeviceMemory(cache::Slot&) noexcept override;
 
 private:
   class State;

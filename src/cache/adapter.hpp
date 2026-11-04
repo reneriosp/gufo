@@ -167,6 +167,12 @@ public:
   // and leave a valid empty slot ready for cold prefill. Destruction instead
   // drains all outstanding slot transfers before the nonthrowing release path.
   [[nodiscard]] virtual bool Invalidate(Slot&) noexcept = 0;
+  // Called on an idle slot that was just invalidated: hand back device memory
+  // the slot can map again on its next use (demand-paged storage). Returns
+  // whether anything was released. The default releases nothing.
+  [[nodiscard]] virtual bool ReleaseDeviceMemory(Slot&) noexcept {
+    return false;
+  }
 };
 
 }  // namespace gufo::cache

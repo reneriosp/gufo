@@ -389,6 +389,12 @@ std::uint32_t Session::Position() const noexcept {
 std::uint32_t Session::ContextSize() const noexcept {
   return session_->max_context();
 }
+void Session::ReleaseContextMemory() {
+  session_->ReleaseKv();
+}
+bool Session::ReserveContext(std::uint32_t rows, std::string* error) {
+  return session_->EnsureKv(rows, session_->mtp_enabled() ? rows : 0, error);
+}
 
 void Session::Reset() {
   ResetImpl(false);

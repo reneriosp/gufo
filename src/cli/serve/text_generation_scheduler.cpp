@@ -118,6 +118,13 @@ struct ScheduledRequest {
   double last_decode_progress_ms{0.0};
   std::optional<TextGenerationScheduler::Clock::time_point> prefill_start;
   bool decode_due{false};
+  // Demand-paged KV: a prefill step that found the device too full is retried
+  // after memory_retry_at, while the scheduler runs other work, until the
+  // wait limit. Only the scheduler thread touches these.
+  std::optional<TextGenerationScheduler::Clock::time_point> memory_wait_start;
+  TextGenerationScheduler::Clock::time_point memory_retry_at{};
+  std::size_t memory_retries{0};
+  std::exception_ptr memory_failure;
   std::optional<TextRunnerToken> preview_token;
   bool advance_pending{false};
   bool preview_stops{false};
@@ -1237,6 +1244,8 @@ struct TextGenerationScheduler::Impl {
             std::move(request->prompt_context), request->cache_prompt,
             request->cache_prefix_tokens, request->stop_at_eos,
             request->cache_persist);
+        if (request->runner_request)
+          request->runner_request.SetTokenBudget(request->token_limit);
         // Each admission may restore or capture a checkpoint of its own.
         progress.fetch_add(1, std::memory_order_relaxed);
         if (!request->runner_request) {
@@ -1277,7 +1286,8 @@ struct TextGenerationScheduler::Impl {
                                  ? TextRequestPhase::kDecodeReady
                                  : TextRequestPhase::kPrefilling,
                              std::memory_order_release);
-        if (request->runner_request.prefill_complete()) {
+        if (request->runner_request.prefill_complete() &&
+            !request->runner_request.ReservationPending()) {
           request->decode_due = true;
           decoding.push_back(std::move(request));
         } else {
@@ -1297,6 +1307,157 @@ struct TextGenerationScheduler::Impl {
     }
   }
 
+  // How long a request refused for lack of KV memory waits for other requests
+  // to finish and free some before it fails with a 503. GUFO_PAGED_KV_WAIT_MS;
+  // 0 fails at once. Only paged KV ever refuses a request this way.
+  static std::chrono::milliseconds MemoryWaitFromEnvironment() {
+    constexpr long kDefaultMs = 30000;
+    long ms = kDefaultMs;
+    if (const char* value = std::getenv("GUFO_PAGED_KV_WAIT_MS")) {
+      char* end = nullptr;
+      const long parsed = std::strtol(value, &end, 10);
+      if (end != value && parsed >= 0)
+        ms = parsed;
+    }
+    return std::chrono::milliseconds(ms);
+  }
+  static constexpr std::chrono::milliseconds kMemoryRetryInterval{50};
+
+  // A request waits for memory only while something else can free some. When
+  // every admitted request is waiting (nothing decoding, capturing or
+  // prefilling) none of them can finish, but a request that just finished may
+  // still be writing its checkpoint before its slot can be reclaimed. So the
+  // scheduler must see that state continuously for this grace (counted from
+  // when it began, not from when each request started waiting) before the
+  // youngest waiter fails and releases what it holds.
+  // GUFO_PAGED_KV_DEADLOCK_GRACE_MS, default 3000.
+  static std::chrono::milliseconds MemoryDeadlockGraceFromEnvironment() {
+    long ms = 3000;
+    if (const char* value = std::getenv("GUFO_PAGED_KV_DEADLOCK_GRACE_MS")) {
+      char* end = nullptr;
+      const long parsed = std::strtol(value, &end, 10);
+      if (end != value && parsed >= 0)
+        ms = parsed;
+    }
+    return std::chrono::milliseconds(ms);
+  }
+
+  // True when it failed one waiter (which may unblock the rest). Called only
+  // when no prefill can run now; any loop iteration that does other work
+  // restarts the grace (see Run).
+  bool BreakMemoryDeadlock(
+      std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
+      const std::deque<std::shared_ptr<ScheduledRequest>>& capturing,
+      const std::deque<std::shared_ptr<ScheduledRequest>>& waiting) {
+    if (prefilling.empty() || !capturing.empty() || !waiting.empty())
+      return false;
+    for (const auto& request : prefilling) {
+      if (!request->memory_wait_start || request->memory_failure == nullptr)
+        return false;
+    }
+    memory_stuck_iteration = true;
+    const auto now = Clock::now();
+    if (!memory_stuck_since) {
+      memory_stuck_since = now;
+      return false;
+    }
+    if (now - *memory_stuck_since < memory_deadlock_grace)
+      return false;
+    const auto victim = std::max_element(
+        prefilling.begin(), prefilling.end(),
+        [](const auto& a, const auto& b) { return a->id < b->id; });
+    auto request = *victim;
+    prefilling.erase(victim);
+    Logger::Info(
+        "scheduler",
+        "event=memory_wait_deadlock request=" + std::to_string(request->id) +
+            " waiters=" + std::to_string(prefilling.size() + 1) + " stuck_ms=" +
+            std::to_string(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - *memory_stuck_since)
+                    .count()));
+    CompleteFailure(request, request->memory_failure);
+    // The victim's memory is free now: the others retry at once and get a
+    // fresh grace before any of them is judged stuck.
+    memory_stuck_since.reset();
+    memory_stuck_iteration = false;
+    for (const auto& peer : prefilling)
+      peer->memory_retry_at = now;
+    return true;
+  }
+
+  // Turns a memory refusal into a wait. True when the request stays in the
+  // scheduler to retry; false when it should fail with the original error
+  // (not a memory refusal, waiting disabled, or the wait ran out).
+  bool DeferForMemory(const std::shared_ptr<ScheduledRequest>& request,
+                      const std::exception_ptr& failure) {
+    if (memory_wait.count() <= 0 || failure == nullptr)
+      return false;
+    try {
+      std::rethrow_exception(failure);
+    } catch (const TextGenerationError& error) {
+      if (error.code() != TextGenerationErrorCode::kMemoryExhausted)
+        return false;
+    } catch (...) {
+      return false;
+    }
+    const auto now = Clock::now();
+    if (!request->memory_wait_start) {
+      request->memory_wait_start = now;
+      Logger::Info(
+          "scheduler",
+          "event=memory_wait_begin request=" + std::to_string(request->id) +
+              " limit_ms=" + std::to_string(memory_wait.count()));
+    }
+    const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now - *request->memory_wait_start);
+    if (waited >= memory_wait) {
+      Logger::Info(
+          "scheduler",
+          "event=memory_wait_timeout request=" + std::to_string(request->id) +
+              " waited_ms=" + std::to_string(waited.count()) +
+              " retries=" + std::to_string(request->memory_retries));
+      return false;
+    }
+    ++request->memory_retries;
+    request->memory_retry_at = now + kMemoryRetryInterval;
+    request->memory_failure = failure;
+    // A refused retry is part of being stuck, not progress: keep the deadlock
+    // grace running through it.
+    memory_stuck_iteration = true;
+    return true;
+  }
+
+  // Moves a prefill that may run now to the front. False when every queued
+  // prefill is waiting for memory.
+  static bool PromoteRunnablePrefill(
+      std::deque<std::shared_ptr<ScheduledRequest>>& prefilling) {
+    const auto now = Clock::now();
+    for (std::size_t count = prefilling.size(); count != 0; --count) {
+      if (prefilling.front()->memory_retry_at <= now)
+        return true;
+      prefilling.push_back(std::move(prefilling.front()));
+      prefilling.pop_front();
+    }
+    return false;
+  }
+
+  // Nothing else can run: sleep until the first waiting prefill retries. A
+  // request finishing elsewhere is noticed at the retry, at most one interval.
+  void WaitForMemoryRetry(
+      const std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
+      const std::stop_token& stop_token) {
+    auto earliest = Clock::time_point::max();
+    for (const auto& request : prefilling)
+      earliest = std::min(earliest, request->memory_retry_at);
+    loop_working.store(false, std::memory_order_relaxed);
+    std::unique_lock<std::mutex> lock(queue_mutex);
+    queue_condition.wait_until(lock, earliest, [&] {
+      return stop_token.stop_requested() || stopping;
+    });
+    loop_working.store(true, std::memory_order_relaxed);
+  }
+
   void StepPrefill(const std::shared_ptr<ScheduledRequest>& request,
                    bool decoder_runnable, bool peer_waiting = false) {
     try {
@@ -1304,6 +1465,21 @@ struct TextGenerationScheduler::Impl {
         return;
       }
 
+      if (request->runner_request.prefill_complete()) {
+        // Served entirely from the cache: only the reservation of its answer
+        // is pending. It waits for memory like a prefill does.
+        request->runner_request.Reserve();
+        if (request->memory_wait_start) {
+          Logger::Info(
+              "scheduler",
+              "event=memory_wait_end request=" + std::to_string(request->id) +
+                  " retries=" + std::to_string(request->memory_retries));
+          request->memory_wait_start.reset();
+        }
+        request->phase.store(TextRequestPhase::kDecodeReady,
+                             std::memory_order_release);
+        return;
+      }
       request->phase.store(TextRequestPhase::kPrefilling,
                            std::memory_order_release);
       last_prefill_request_id = request->id;
@@ -1321,6 +1497,18 @@ struct TextGenerationScheduler::Impl {
       }
       const auto start = Clock::now();
       const auto step = request->runner_request.Prefill(budget);
+      if (request->memory_wait_start) {
+        Logger::Info(
+            "scheduler",
+            "event=memory_wait_end request=" + std::to_string(request->id) +
+                " waited_ms=" +
+                std::to_string(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        Clock::now() - *request->memory_wait_start)
+                        .count()) +
+                " retries=" + std::to_string(request->memory_retries));
+        request->memory_wait_start.reset();
+      }
       const double step_ms =
           std::chrono::duration<double, std::milli>(Clock::now() - start)
               .count();
@@ -1357,7 +1545,7 @@ struct TextGenerationScheduler::Impl {
                            std::memory_order_release);
     } catch (...) {
       const auto failure = std::current_exception();
-      if (!CompleteIfStopped(request)) {
+      if (!CompleteIfStopped(request) && !DeferForMemory(request, failure)) {
         CompleteFailure(request, failure);
       }
     }
@@ -1390,7 +1578,10 @@ struct TextGenerationScheduler::Impl {
       request->result.decode_ms +=
           std::chrono::duration<double, std::milli>(Clock::now() - decode_start)
               .count();
-      CompleteSuccess(request, TextGenerationBackend::FinishReason::kStop);
+      CompleteSuccess(request,
+                      selection.truncated
+                          ? TextGenerationBackend::FinishReason::kLength
+                          : TextGenerationBackend::FinishReason::kStop);
       return std::nullopt;
     }
 
@@ -1563,7 +1754,10 @@ struct TextGenerationScheduler::Impl {
       }
       if (step.stop) {
         PublishTerminalLogprobs(request, step.terminal_logprobs);
-        CompleteSuccess(request, TextGenerationBackend::FinishReason::kStop);
+        CompleteSuccess(request,
+                        step.truncated
+                            ? TextGenerationBackend::FinishReason::kLength
+                            : TextGenerationBackend::FinishReason::kStop);
         return;
       }
       if (request->result.tokens.size() >= request->token_limit) {
@@ -1883,7 +2077,9 @@ struct TextGenerationScheduler::Impl {
         } else if (step.stop) {
           PublishTerminalLogprobs(item.request, step.terminal_logprobs);
           CompleteSuccess(item.request,
-                          TextGenerationBackend::FinishReason::kStop);
+                          step.truncated
+                              ? TextGenerationBackend::FinishReason::kLength
+                              : TextGenerationBackend::FinishReason::kStop);
         } else if (item.request->result.tokens.size() >=
                    item.request->token_limit) {
           CompleteSuccess(item.request,
@@ -1967,6 +2163,10 @@ struct TextGenerationScheduler::Impl {
       if (device_lost.load(std::memory_order_acquire))
         break;
       loop_working.store(true, std::memory_order_relaxed);
+      // The deadlock grace counts only unbroken stuck iterations.
+      if (!memory_stuck_iteration)
+        memory_stuck_since.reset();
+      memory_stuck_iteration = false;
       ProcessQueuedCancellations();
 
       for (std::size_t count = capturing.size(); count != 0; --count) {
@@ -2055,14 +2255,16 @@ struct TextGenerationScheduler::Impl {
                         return request->result.tokens.empty();
                       });
       if (!prefilling.empty() && !decoding.empty() &&
-          (!due_decoder || assemble_initial_batch)) {
+          (!due_decoder || assemble_initial_batch) &&
+          PromoteRunnablePrefill(prefilling)) {
         auto request = std::move(prefilling.front());
         prefilling.pop_front();
         StepPrefill(request, true);
         if (!IsTerminal(request)) {
           if (request->runner_request.SnapshotPending()) {
             capturing.push_back(std::move(request));
-          } else if (request->runner_request.prefill_complete()) {
+          } else if (request->runner_request.prefill_complete() &&
+                     !request->runner_request.ReservationPending()) {
             decoding.push_back(std::move(request));
           } else {
             prefilling.push_back(std::move(request));
@@ -2103,6 +2305,11 @@ struct TextGenerationScheduler::Impl {
         continue;
       }
 
+      if (!PromoteRunnablePrefill(prefilling)) {
+        if (!BreakMemoryDeadlock(prefilling, capturing, waiting))
+          WaitForMemoryRetry(prefilling, stop_token);
+        continue;
+      }
       auto request = std::move(prefilling.front());
       prefilling.pop_front();
       const bool short_peer_waiting = std::any_of(
@@ -2115,7 +2322,8 @@ struct TextGenerationScheduler::Impl {
       if (!IsTerminal(request)) {
         if (request->runner_request.SnapshotPending()) {
           capturing.push_back(std::move(request));
-        } else if (request->runner_request.prefill_complete()) {
+        } else if (request->runner_request.prefill_complete() &&
+                   !request->runner_request.ReservationPending()) {
           request->decode_due = true;
           decoding.push_back(std::move(request));
         } else {
@@ -2150,6 +2358,11 @@ struct TextGenerationScheduler::Impl {
       std::make_exception_ptr(TextGenerationError(
           TextGenerationErrorCode::kDeviceLost, kDeviceLostMessage));
   std::vector<std::shared_ptr<ScheduledRequest>> device_lost_requests;
+  std::chrono::milliseconds memory_wait{MemoryWaitFromEnvironment()};
+  std::chrono::milliseconds memory_deadlock_grace{
+      MemoryDeadlockGraceFromEnvironment()};
+  std::optional<Clock::time_point> memory_stuck_since;
+  bool memory_stuck_iteration{false};
   std::size_t consecutive_active_prefill_chunks{0};
   std::uint64_t last_prefill_request_id{0};
   std::atomic<std::uint64_t> next_request_id{1};

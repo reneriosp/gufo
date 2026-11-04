@@ -2,11 +2,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -177,6 +180,9 @@ struct ComponentTextCache::Impl {
     // Acquisition order; cold assignment replaces the oldest live frontier.
     std::uint64_t used{};
     bool busy{};
+    // The slot has run work since it was created or last reclaimed, so it may
+    // hold demand-paged device memory that ReclaimIdle can give back.
+    bool resident{};
   };
   std::shared_ptr<TextModelRunner> runner;
   cache::ResourceLedger ledger;
@@ -217,6 +223,12 @@ struct ComponentTextCache::Impl {
   // RAM backing committed only to copy captures on their way to disk.
   std::size_t disk_backing{};
   bool ram_enabled{true};
+  // Before giving up a slot whose live frontier no checkpoint covers, capture
+  // it (to disk when it exceeds the RAM budget). GUFO_PAGED_KV_SPILL=0 skips.
+  bool spill_before_reclaim{true};
+  // Nonzero while a disk-only spill waits for its write: persistence then runs
+  // even though the requesting slot is busy.
+  std::atomic<int> urgent_persistence{0};
   cache::ResourceCharge metadata;
 
   Impl(std::shared_ptr<TextModelRunner> runner, std::size_t count,
@@ -381,6 +393,8 @@ struct ComponentTextCache::Impl {
       queue = std::make_unique<cache::PersistenceQueue>(
           ledger, *streaming, kPersistenceDepth, ram,
           [this] {
+            if (urgent_persistence.load(std::memory_order_acquire) > 0)
+              return true;
             const std::lock_guard lock(mutex);
             return std::ranges::none_of(
                 entries, [](const auto& entry) { return entry->busy; });
@@ -968,8 +982,203 @@ ComponentTextCache::ComponentTextCache(
     std::size_t ceiling, bool ram_enabled)
     : impl_(std::make_unique<Impl>(std::move(runner), count, ram,
                                    std::max(ram, ceiling), disk, automatic_ram,
-                                   ram_enabled)) {}
-ComponentTextCache::~ComponentTextCache() = default;
+                                   ram_enabled)) {
+  if (const char* spill = std::getenv("GUFO_PAGED_KV_SPILL");
+      spill != nullptr && std::string_view(spill) == "0")
+    impl_->spill_before_reclaim = false;
+  // A runner with demand-paged memory calls back here when it runs short.
+  impl_->runner->SetMemoryReclaimer([this] { return ReclaimIdle() != 0; });
+}
+ComponentTextCache::~ComponentTextCache() {
+  impl_->runner->SetMemoryReclaimer({});
+}
+
+bool ComponentTextCache::SpillLiveFrontier(
+    std::vector<ContinuationToken> tokens) {
+  // An ordinary request for exactly the live tokens: it hits the live
+  // frontier without prefill, so capture and publish run as at a turn's end.
+  // A capture over the RAM budget goes straight to disk.
+  std::unique_ptr<Lease> lease;
+  try {
+    lease = Acquire(tokens, {}, nullptr, true, 0, true, true);
+  } catch (...) {
+    return false;
+  }
+  if (!lease)
+    return false;
+  bool captured = false;
+  try {
+    if (lease->cache_hit() && lease->cached_tokens() == tokens.size()) {
+      const auto bytes = lease->CaptureBytes();
+      if (lease->TryReserveSnapshot(bytes, tokens.size(), false,
+                                    SnapshotPurpose::kContinuation, {})) {
+        const auto capture_start = Clock::now();
+        std::shared_ptr<const ContinuationSnapshot> snapshot = lease->Capture();
+        // A capture over the RAM budget exists only as discardable live rows
+        // until its write finishes. Releasing the slot first would abandon it
+        // (persistence_incomplete), so wait for the write, with persistence
+        // allowed to run although this request's slot is busy.
+        const auto* component =
+            dynamic_cast<const ComponentSnapshot*>(snapshot.get());
+        const bool disk_only = component && component->durable;
+        struct Urgent {
+          std::atomic<int>& count;
+          explicit Urgent(std::atomic<int>& c, bool on) : count(c), on_(on) {
+            if (on_)
+              count.fetch_add(1, std::memory_order_acq_rel);
+          }
+          ~Urgent() {
+            if (on_)
+              count.fetch_sub(1, std::memory_order_acq_rel);
+          }
+          bool on_;
+        } urgent(impl_->urgent_persistence, disk_only);
+        const auto stats_before =
+            disk_only ? impl_->queue->Stats() : cache::PersistenceQueueStats{};
+        const auto publish_start = Clock::now();
+        (void)lease->PublishSnapshot(tokens, std::move(snapshot), false);
+        const auto publish_end = Clock::now();
+        if (disk_only) {
+          impl_->queue->Drain();
+          // Where the write time goes (milliseconds, this spill only).
+          const auto after = impl_->queue->Stats().timing;
+          const auto& before = stats_before.timing;
+          const auto ms = [](std::uint64_t a, std::uint64_t b) {
+            return std::to_string(static_cast<double>(a - b) / 1e6);
+          };
+          const auto wall = [](auto from, auto to) {
+            return std::to_string(
+                std::chrono::duration<double, std::milli>(to - from).count());
+          };
+          Logger::Info(
+              "cache",
+              "schema=component-cache-v1 event=slot_spill_timing capture_ms=" +
+                  wall(capture_start, publish_start) +
+                  " publish_ms=" + wall(publish_start, publish_end) +
+                  " drain_ms=" + wall(publish_end, Clock::now()) +
+                  " bytes=" + std::to_string(after.bytes - before.bytes) +
+                  " pieces=" + std::to_string(after.pieces - before.pieces) +
+                  " stream_wait_ms=" +
+                  ms(after.stream_wait_ns, before.stream_wait_ns) +
+                  " stream_acquire_ms=" +
+                  ms(after.stream_acquire_ns, before.stream_acquire_ns) +
+                  " filesystem_ms=" +
+                  ms(after.filesystem_ns, before.filesystem_ns) +
+                  " fsync_ms=" + ms(after.fsync_ns, before.fsync_ns) +
+                  " checksum_ms=" + ms(after.checksum_ns, before.checksum_ns) +
+                  " yield_ms=" + ms(after.yield_ns, before.yield_ns) +
+                  " staging_wait_ms=" +
+                  ms(after.staging_wait_ns, before.staging_wait_ns) +
+                  " io_lock_ms=" + ms(after.io_lock_ns, before.io_lock_ns));
+        }
+        captured = true;
+      }
+    }
+  } catch (const std::exception& error) {
+    Logger::Info("cache", std::string("schema=component-cache-v1 "
+                                      "event=slot_spill_failed reason=") +
+                              error.what());
+  }
+  lease->Invalidate();
+  return captured;
+}
+
+std::size_t ComponentTextCache::ReclaimIdle(std::size_t max_slots) {
+  std::size_t released = 0;
+  std::vector<Impl::Entry*> tried, spilled;
+  while (released < max_slots) {
+    Impl::Entry* entry = nullptr;
+    std::size_t live_tokens = 0;
+    bool was_uncovered = false;
+    std::vector<cache::Token> spill_tokens;
+    {
+      const std::lock_guard lock(impl_->mutex);
+      // Same victim order as cold slot selection in Acquire: lose the least
+      // recomputable work first. A frontier far beyond every checkpoint of
+      // its prompt is the only copy of that work, so it goes last.
+      constexpr std::size_t kUncoveredTokens = 4096;
+      const auto uncovered = [&](const Impl::Entry& e) {
+        if (!e.live || e.live_tokens.size() <= kUncoveredTokens)
+          return false;
+        return !impl_->index.HasCheckpoint(
+            {impl_->identity, e.live_tokens,
+             cache::InputIdentity(e.live_tokens.size(), e.live_input)},
+            e.live_tokens.size() - kUncoveredTokens);
+      };
+      using Rank = std::tuple<bool, bool, bool, bool, std::uint64_t>;
+      std::optional<Rank> best;
+      for (auto& candidate : impl_->entries) {
+        if (candidate->busy || !candidate->resident ||
+            std::ranges::find(tried, candidate.get()) != tried.end())
+          continue;
+        const Rank rank{
+            uncovered(*candidate), !candidate->slot->PreservationComplete(),
+            bool(candidate->live),
+            candidate->live_tokens.size() >= kUncoveredTokens, candidate->used};
+        if (!best || rank < *best) {
+          entry = candidate.get();
+          best = rank;
+          was_uncovered = std::get<0>(rank);
+        }
+      }
+      if (!entry)
+        break;
+      live_tokens = entry->live_tokens.size();
+      // The victim holds work no checkpoint covers, and a disk cache can keep
+      // it: capture it first, then pick again with the new coverage.
+      if (was_uncovered && impl_->queue && impl_->spill_before_reclaim &&
+          std::ranges::find(spilled, entry) == spilled.end())
+        spill_tokens = entry->live_tokens;
+      if (spill_tokens.empty()) {
+        // Claim the slot, then drop its live frontier as cold assignment does:
+        // the device state is about to go, checkpoints keep what they cover.
+        entry->busy = true;
+        if (entry->live) {
+          impl_->index.Erase(*entry->live);
+          entry->live.reset();
+          entry->live_tokens.clear();
+        }
+        entry->branch = std::make_shared<const std::uint8_t>(0);
+        entry->durable.reset();
+      }
+    }
+    if (!spill_tokens.empty()) {
+      spilled.push_back(entry);
+      const auto started = Clock::now();
+      const bool done = SpillLiveFrontier(std::move(spill_tokens));
+      Logger::Info(
+          "cache",
+          std::string("schema=component-cache-v1 event=slot_spill result=") +
+              (done ? "captured" : "skipped") +
+              " live_tokens=" + std::to_string(live_tokens) + " ms=" +
+              std::to_string(static_cast<long long>(
+                  std::chrono::duration<double, std::milli>(Clock::now() -
+                                                            started)
+                      .count())));
+      continue;
+    }
+    tried.push_back(entry);
+    bool ok = false;
+    try {
+      ok = entry->slot->ReclaimMemory();
+    } catch (...) {
+    }
+    {
+      const std::lock_guard lock(impl_->mutex);
+      entry->busy = false;
+      if (ok)
+        entry->resident = false;
+    }
+    Logger::Info("cache",
+                 std::string("schema=component-cache-v1 event=slot_") +
+                     (ok ? "reclaimed" : "reclaim_refused") +
+                     " live_tokens=" + std::to_string(live_tokens) +
+                     " uncovered=" + (was_uncovered ? "true" : "false"));
+    if (ok)
+      ++released;
+  }
+  return released;
+}
 std::size_t ComponentTextCache::capacity() const noexcept {
   return impl_->entries.size();
 }
@@ -1097,6 +1306,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     if (!entry)
       throw cache::SlotBusy();
     entry->busy = true;
+    entry->resident = true;
     entry->used = ++impl_->clock;
     if (!live) {
       entry->branch = std::make_shared<const std::uint8_t>(0);
@@ -1141,6 +1351,12 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
       if (restored || (cancelled && cancelled()))
         break;
       if (candidate.live)
+        continue;
+      // Demand-paged KV: a restore maps the rows it loads. Make room first,
+      // giving up idle slots as the prefill path does. If the device still
+      // cannot hold this candidate, try a shallower one or prefill cold.
+      if ((candidate.checkpoint || (candidate.durable && impl_->streaming)) &&
+          !impl_->runner->ReserveRestore(*request.state, candidate.boundary))
         continue;
       try {
         if (candidate.checkpoint) {

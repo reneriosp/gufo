@@ -134,6 +134,7 @@ struct SpillMetrics {
   // reader waits. Includes stream acquisition; excludes slot recreation.
   std::uint64_t residual_wait_ns{};
   std::size_t reassignments{}, idle_failures{};
+  std::size_t reclaims{};
 };
 // One exclusive lease per model slot; distinct slots/leases may run
 // concurrently. Adapter and preservation stream outlive this facade AND all
@@ -156,6 +157,12 @@ public:
 
   // Snapshot only: another acquirer may win before Acquire. Busy slots return
   // false; successful acquisitions still enforce exclusive generation checks.
+  // Gives up an idle slot's live state to free its device memory (see
+  // Adapter::ReleaseDeviceMemory). Every borrower is preserved first, exactly
+  // as when the slot is reassigned, so no checkpoint loses rows. Returns false,
+  // with the slot unchanged, if it is leased or preservation is refused.
+  // The caller must drop the slot's live index entry first.
+  [[nodiscard]] bool ReclaimMemory();
   [[nodiscard]] bool PreservationComplete() const;
   [[nodiscard]] bool ExecutionComplete() const;
   [[nodiscard]] SpillMetrics Metrics() const;

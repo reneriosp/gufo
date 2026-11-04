@@ -37,6 +37,7 @@
 #include "src/cli/serve/sampling_request.hpp"
 #include "src/core/diagnostics/gpu_queues.h"
 #include "src/core/embedding_cache_settings.hpp"
+#include "src/core/platform/env.hpp"
 #include "src/core/platform/shutdown_signal.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -223,6 +224,71 @@ void AddCacheRamOption(gufo::cli::ArgParser& parser,
           *target = *parsed;
         return parsed.has_value();
       });
+}
+
+// Demand-paged KV (Flash-Next on ROCm). Each option sets the environment
+// variable the engine reads, so the flag and the variable are one setting and
+// a flag overrides a variable already in the environment.
+void AddPagedKvOptions(gufo::cli::ArgParser& parser) {
+  const auto number = [&parser](std::string_view flag, const char* variable,
+                                std::string_view hint,
+                                std::string_view description) {
+    parser.AddCustomOption(
+        "", flag, hint, description, "Paged KV",
+        [variable](std::string_view name, std::string_view value,
+                   std::string* error) {
+          if (value.empty() ||
+              value.find_first_not_of("0123456789") != std::string_view::npos) {
+            if (error != nullptr)
+              *error = std::string(name) + " must be a non-negative integer";
+            return false;
+          }
+          return gufo::platform::SetEnv(variable, value);
+        });
+  };
+  const auto toggle = [&parser](std::string_view flag, const char* variable,
+                                std::string_view description) {
+    parser.AddCustomOption(
+        "", flag, "on|off", description, "Paged KV",
+        [variable](std::string_view name, std::string_view value,
+                   std::string* error) {
+          if (value != "on" && value != "off") {
+            if (error != nullptr)
+              *error = std::string(name) + " must be on or off";
+            return false;
+          }
+          return gufo::platform::SetEnv(variable, value == "on" ? "1" : "0");
+        });
+  };
+  toggle("--paged-kv", "GUFO_PAGED_KV",
+         "Map KV memory on demand instead of allocating each session's whole "
+         "context up front (default: off; also GUFO_PAGED_KV=1). Needs ROCm "
+         "virtual memory support");
+  number("--paged-kv-floor-mib", "GUFO_PAGED_KV_FLOOR_MIB", "MIB",
+         "Keep at least this much device memory free; a page that would go "
+         "below it is refused (default: 2048)");
+  number("--paged-kv-reserve-tokens", "GUFO_PAGED_KV_RESERVE_TOKENS", "N",
+         "KV tokens each session is charged at admission (default: 32768)");
+  number("--paged-kv-chunk-kib", "GUFO_PAGED_KV_CHUNK_KIB", "KIB",
+         "Physical page size (default: 2048, rounded to the device "
+         "granularity)");
+  number("--paged-kv-decode-reserve", "GUFO_PAGED_KV_DECODE_RESERVE", "N",
+         "Tokens of each request's answer backed when it starts, all or "
+         "nothing, so it can finish a typical answer or waits at the start "
+         "instead of being cut off (default: 4096; 0 = prompt only)");
+  number("--paged-kv-wait-ms", "GUFO_PAGED_KV_WAIT_MS", "MS",
+         "How long a request refused for lack of KV memory waits for other "
+         "requests to free some before it gets a 503 (default: 30000; 0 = "
+         "fail at once)");
+  number("--paged-kv-deadlock-grace-ms", "GUFO_PAGED_KV_DEADLOCK_GRACE_MS",
+         "MS",
+         "When every admitted request is waiting for memory, the youngest "
+         "fails after this long (default: 3000)");
+  toggle("--paged-kv-reclaim", "GUFO_PAGED_KV_RECLAIM",
+         "Give up idle sessions' memory when KV runs short (default: on)");
+  toggle("--paged-kv-spill", "GUFO_PAGED_KV_SPILL",
+         "Before reclaiming a slot with uncheckpointed work, save it to "
+         "--cache-disk (default: on)");
 }
 
 void AddServerOptions(gufo::cli::ArgParser& parser, std::string* host,
@@ -795,6 +861,7 @@ void PrintServeHelp(std::string_view program_name,
         "Maximum queued stream bytes across requests (default: 262144)",
         "Scheduling", &max_buffered_output_bytes_total);
     AddCacheRamOption(parser, &cache_ram);
+    AddPagedKvOptions(parser);
     parser.AddOption("", "--cache-disk", "DIR",
                      "Opt-in restart-safe continuation cache directory "
                      "(Flash-Next: owned by one process)",
@@ -1480,6 +1547,7 @@ int RunServe(std::span<const char* const> args) {
         "Maximum queued stream bytes across requests (default: 262144)",
         "Scheduling", &max_buffered_output_bytes_total);
     AddCacheRamOption(llm_parser, &cache_ram);
+    AddPagedKvOptions(llm_parser);
     llm_parser.AddOption("", "--cache-disk", "DIR",
                          "Opt-in restart-safe continuation cache directory "
                          "(Flash-Next: owned by one process)",

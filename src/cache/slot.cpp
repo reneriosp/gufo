@@ -857,6 +857,42 @@ SlotLease LeasedSlot::Acquire(std::optional<BorrowedLocation> live,
   }
 }
 
+bool LeasedSlot::ReclaimMemory() {
+  auto& s = *state_;
+  {
+    std::unique_lock lock(s.mutex);
+    if (s.leased)
+      return false;
+    // Claim the slot as Acquire does, so the idle worker stands down.
+    s.leased = true;
+    s.changed.wait(lock, [&] { return !s.spilling; });
+    s.stop = {};
+  }
+  bool released = false;
+  try {
+    s.PrepareReassignment();
+    s.Invalidate();
+    if (!s.slot) {
+      s.slot = s.adapter.CreateSlot(s);
+      s.raw = s.slot.get();
+    }
+    released = s.adapter.ReleaseDeviceMemory(*s.slot);
+  } catch (...) {
+    released = false;
+  }
+  {
+    std::lock_guard lock(s.mutex);
+    s.leased = false;
+    s.idle_next = s.rows.begin();
+    s.changed.notify_all();
+  }
+  if (released) {
+    std::lock_guard lock(s.metrics_mutex);
+    ++s.metrics.reclaims;
+  }
+  return released;
+}
+
 bool LeasedSlot::PreservationComplete() const {
   std::lock_guard lock(state_->mutex);
   if (state_->leased)

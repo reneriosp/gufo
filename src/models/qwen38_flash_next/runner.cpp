@@ -19,6 +19,8 @@
 #include "gufo/ext/experimental/admission_query.hpp"
 #include "gufo/ext/gguf_identity.hpp"
 #include "gufo/ext/host_budget.hpp"
+#include "src/core/hip/lazy_buffer.hpp"
+#include "src/core/logging/logging.hpp"
 #include "src/families/qwen/control_tokens/control_tokens.hpp"
 #include "src/families/qwen/text/chat_template.hpp"
 #include "src/families/qwen/text/tokenizer.hpp"
@@ -436,6 +438,65 @@ public:
     qfn.session().ResetDraftPolicy();
   }
 
+  // Demand-paged KV (GUFO_PAGED_KV): back the whole prompt before any of it
+  // is computed, so a shortage ends the request here, at once and with a
+  // retryable 503, not after minutes of prefill. No-op with paging off.
+  void SetMemoryReclaimer(MemoryReclaimer reclaimer) const override {
+    reclaimer_ = std::move(reclaimer);
+  }
+
+  // Backs `rows` of the request's session. On a shortage it asks the cache to
+  // give up idle slots, one at a time, and retries, so a request only fails
+  // when there is nothing left to take.
+  [[nodiscard]] bool BackRows(QwenFlashNextTextRunnerState& qfn,
+                              std::size_t rows, std::string* error) const {
+    const auto wanted =
+        static_cast<std::uint32_t>(std::min<std::size_t>(rows, max_context_));
+    while (!qfn.session().ReserveContext(wanted, error)) {
+      if (!reclaimer_ || !gufo::hip::LazyBufferSettings::Active().reclaim ||
+          !reclaimer_())
+        return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool ReserveRestore(TextRunnerState& state,
+                                    std::size_t rows) const override {
+    std::string kv_error;
+    return BackRows(RequireQwenFlashNextState(state), rows, &kv_error);
+  }
+
+  [[nodiscard]] bool WantsRequestReservation() const override {
+    return gufo::hip::LazyBufferSettings::Active().enabled;
+  }
+
+  void ReserveRequest(TextRunnerState& state, std::size_t prompt_tokens,
+                      std::size_t max_new_tokens) const override {
+    auto& qfn = RequireQwenFlashNextState(state);
+    // The prompt plus the start of the answer (at most the configured number
+    // of tokens, and no more than the request may generate) plus one decode
+    // step, backed all or nothing: a request that starts can finish a typical
+    // answer, and a shortage is a start-of-request wait instead of an answer
+    // cut off in the middle.
+    constexpr std::size_t kStepRows = 64;
+    const std::size_t answer = std::min<std::size_t>(
+        max_new_tokens,
+        gufo::hip::LazyBufferSettings::Active().decode_reserve_rows);
+    const std::size_t rows =
+        prompt_tokens + (answer != 0 ? answer + kStepRows : 0);
+    std::string kv_error;
+    if (BackRows(qfn, rows, &kv_error)) {
+      return;
+    }
+    server::Logger::Warn("kv", "event=prompt_reservation_failed prompt_tokens=" +
+                           std::to_string(prompt_tokens) + " answer_tokens=" +
+                           std::to_string(answer) + " detail=" + kv_error);
+    throw TextMemoryExhausted(
+        "the server does not have enough free memory for this prompt right "
+        "now; retry later (" +
+            kv_error + ")");
+  }
+
   [[nodiscard]] TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) const override {
@@ -556,11 +617,33 @@ public:
     }
   }
 
+  // Demand-paged KV: back the next stretch of rows before they are used. If
+  // the device cannot, the request ends like a full context (with the text
+  // produced so far) and never fails a kernel launch mid-step.
+  [[nodiscard]] bool BackDecodeRows(QwenFlashNextTextRunnerState& qfn) const {
+    // A step writes at most a speculative batch past the position. Backing
+    // rounds the request up and maps 1024 to 2048 rows beyond it, so this
+    // almost always finds the rows backed already and growth happens ahead of
+    // use, in whole pages, not inside a step.
+    constexpr std::size_t kStepRows = 64;
+    std::string kv_error;
+    if (BackRows(qfn, qfn.position() + kStepRows, &kv_error)) {
+      return true;
+    }
+    server::Logger::Warn("kv", "event=decode_stopped_no_memory position=" +
+                           std::to_string(qfn.position()) +
+                           " detail=" + kv_error);
+    return false;
+  }
+
   [[nodiscard]] TextDecodeSelection SelectNext(
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
     auto& qfn = RequireQwenFlashNextState(state);
     if (qfn.position() >= max_context_) {
       return {.stop = true, .piece = {}};
+    }
+    if (!BackDecodeRows(qfn)) {
+      return {.stop = true, .truncated = true, .piece = {}};
     }
     const auto logits = qfn.session().Logits();
     if (logits.empty()) {
@@ -608,6 +691,9 @@ public:
     auto& qfn = RequireQwenFlashNextState(state);
     if (qfn.position() >= max_context_) {
       return {.selections = {}, .stop = true};
+    }
+    if (!BackDecodeRows(qfn)) {
+      return {.selections = {}, .stop = true, .truncated = true};
     }
     const auto stats_before = qfn.session().Statistics();
     sampling::SamplerState working_sampler = sampler;
@@ -745,6 +831,8 @@ public:
 
 private:
   mutable models::qwen::vision::ImageCache image_cache_;
+  // Installed once by the serving cache before requests run (reclaim).
+  mutable MemoryReclaimer reclaimer_;
   std::shared_ptr<QwenFlashNextModel> model_;
   std::uint32_t max_context_;
   bool use_mtp_;

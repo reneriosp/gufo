@@ -35,6 +35,7 @@ using ext::TextDecodeSelection;
 using ext::TextDecodeStep;
 using ext::TextExecutionPlan;
 using ext::TextExecutionPlanKind;
+using ext::TextMemoryExhausted;
 using ext::TextModelRunner;
 using ext::TextPrefillStep;
 using ext::TextPreparedPrompt;
@@ -94,6 +95,14 @@ public:
     [[nodiscard]] std::optional<ComponentCacheMetrics> component_cache_metrics()
         const;
     [[nodiscard]] std::size_t prompt_tokens() const noexcept;
+    /// The most tokens this request may generate; lets the runner back the
+    /// answer at the start. Unset (0) backs only the prompt.
+    void SetTokenBudget(std::size_t max_new_tokens) noexcept;
+    /// True while the runner wants a reservation this request has not made yet
+    /// (a request that needs prefill makes it there).
+    [[nodiscard]] bool ReservationPending() const noexcept;
+    /// Makes the reservation now; throws as ReserveRequest does.
+    void Reserve();
     [[nodiscard]] bool prefill_complete() const noexcept;
     [[nodiscard]] std::span<const TextRunnerToken> prompt() const noexcept;
     /// Prompt tokens already in model state, restored or prefilled.

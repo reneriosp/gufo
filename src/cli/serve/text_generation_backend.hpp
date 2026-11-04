@@ -35,6 +35,8 @@ enum class TextGenerationErrorCode : std::uint8_t {
   kSchedulerStopping,
   kToolChoiceUnsatisfied,
   kDeviceLost,
+  /// Demand-paged KV could not be backed: the device is too full right now.
+  kMemoryExhausted,
 };
 
 /// Client-facing message for a GPU context that can no longer execute work.
@@ -58,6 +60,7 @@ public:
       case TextGenerationErrorCode::kOutputBackpressure:
       case TextGenerationErrorCode::kSchedulerStopping:
       case TextGenerationErrorCode::kDeviceLost:
+      case TextGenerationErrorCode::kMemoryExhausted:
         return 503;
       case TextGenerationErrorCode::kToolChoiceUnsatisfied:
         return 502;
@@ -82,6 +85,8 @@ public:
         return "tool_choice_unsatisfied";
       case TextGenerationErrorCode::kDeviceLost:
         return "device_lost";
+      case TextGenerationErrorCode::kMemoryExhausted:
+        return "memory_exhausted";
     }
     return "generation_error";
   }

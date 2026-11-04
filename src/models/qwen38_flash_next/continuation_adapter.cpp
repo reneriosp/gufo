@@ -414,6 +414,13 @@ void ContinuationAdapter::BeginRestore(
                         frontier(ContinuationPart::kDraftPooledKeys));
   if (ordered != expected)
     throw std::invalid_argument("inconsistent Flash-Next component frontiers");
+  {
+    // Demand-paged KV (GUFO_PAGED_KV): back the rows about to be restored
+    // before anything copies into them. A no-op when paging is off.
+    std::string kv_error;
+    if (!state.session->session_->EnsureKv(target, draft, &kv_error))
+      throw std::runtime_error(kv_error);
+  }
   // Allocate host capacity and coverage first; any refusal leaves execution
   // valid. Guard all ranges while the original state is still readable.
   state.session->tokens_.reserve(target);
@@ -847,6 +854,17 @@ bool ContinuationAdapter::Validate(
   state.coverage.clear();
   state.expected.clear();
   return true;
+}
+bool ContinuationAdapter::ReleaseDeviceMemory(cache::Slot& slot) noexcept {
+  try {
+    auto& state = As(slot);
+    if (state.pending || state.checkpoint || state.restoring || state.failed)
+      return false;
+    state.session->ReleaseContextMemory();
+    return true;
+  } catch (...) {
+    return false;
+  }
 }
 bool ContinuationAdapter::Invalidate(cache::Slot& slot) noexcept {
   State* resetting = nullptr;

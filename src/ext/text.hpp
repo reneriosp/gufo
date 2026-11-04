@@ -151,6 +151,9 @@ struct TextRunnerNgramRows {
 
 struct TextDecodeSelection {
   bool stop{false};
+  /// With `stop`: the runner ended the request early for lack of resources
+  /// (not at a natural end), so the finish reason is "length".
+  bool truncated{false};
   TextRunnerToken token{0};
   std::string piece;
   std::optional<sampling::TokenLogprobs> logprobs;
@@ -164,9 +167,19 @@ struct TextDecodeStep {
   std::size_t lookup_tokens{0};
   std::size_t lookup_accepted_tokens{0};
   bool stop{false};
+  /// With `stop`: ended early for lack of resources; finish reason "length".
+  bool truncated{false};
   std::optional<sampling::TokenLogprobs> terminal_logprobs;
   TextExecutionPlan execution_plan{};
   std::exception_ptr failure{};
+};
+
+/// Thrown by TextModelRunner::ReserveRequest when demand-paged memory cannot be
+/// backed right now. The host reports a retryable 503 (`memory_exhausted`) and
+/// may retry the step later.
+class TextMemoryExhausted : public std::runtime_error {
+public:
+  using std::runtime_error::runtime_error;
 };
 
 class TextRunnerState : public ContinuationState {
@@ -432,6 +445,43 @@ public:
   [[nodiscard]] virtual bool HasDecodeFrontier(const TextRunnerState&) const {
     return true;
   }
+
+  /// Installed by the serving cache: asks it to give up an idle slot's live
+  /// state and free that slot's device memory. Returns whether anything was
+  /// freed. A runner whose memory is demand-paged calls it on a shortage and
+  /// retries; the default ignores it. Set once before serving, and cleared
+  /// before the cache goes away.
+  using MemoryReclaimer = std::function<bool()>;
+  virtual void SetMemoryReclaimer(MemoryReclaimer) const {}
+
+  /// Called before restoring a checkpoint of `rows` tokens into the request's
+  /// slot. A runner whose memory is demand-paged backs the rows the restore
+  /// will load, giving up idle slots if it must, and returns false if it still
+  /// cannot (the restore is then skipped). The default has nothing to do.
+  [[nodiscard]] virtual bool ReserveRestore(TextRunnerState& state,
+                                            std::size_t rows) const {
+    (void)state;
+    (void)rows;
+    return true;
+  }
+
+  /// Called before each prefill step with the length of the whole prompt and
+  /// the most tokens the request may generate. A runner whose per-request
+  /// memory grows with the sequence (demand-paged KV) backs the prompt and
+  /// the start of the answer here and throws if it cannot, so a shortage ends
+  /// the request before any compute, not in the middle of its answer. The
+  /// default does nothing.
+  virtual void ReserveRequest(TextRunnerState& state, std::size_t prompt_tokens,
+                              std::size_t max_new_tokens) const {
+    (void)state;
+    (void)prompt_tokens;
+    (void)max_new_tokens;
+  }
+
+  /// True if ReserveRequest does something. Then a request served entirely
+  /// from the cache (nothing to prefill) still makes one reservation step
+  /// before it decodes, so its answer is backed too.
+  [[nodiscard]] virtual bool WantsRequestReservation() const { return false; }
 
   [[nodiscard]] virtual std::optional<TextDecodeSelection> PreviewFirstToken(
       TextRunnerState&, sampling::SamplerState&) const {

@@ -228,8 +228,11 @@ endif()
 add_subdirectory(src/cache)
 
 if (ENGINE_ENABLE_HIP)
-  add_library(gufo_hip_host STATIC src/core/hip/host_allocations.cpp)
+  add_library(gufo_hip_host STATIC
+    src/core/hip/host_allocations.cpp
+    src/core/hip/lazy_buffer.cpp)
   target_link_libraries(gufo_hip_host PUBLIC hip::host gufo_platform)
+  target_compile_definitions(gufo_hip_host PRIVATE ENGINE_ENABLE_HIP=1)
   # HIP loads ROCr through libamdhip64's own RUNPATH, so a build tree runs
   # the unpatched runtime unless LD_LIBRARY_PATH names the patched one (the
   # Nix package wraps `gufo` for this). With GUFO_ROCR_LIBRARY_DIR (the Nix
@@ -1351,6 +1354,13 @@ endfunction()
     LABELS "cpu;hipblaslt;cache")
 
   if (ENGINE_ENABLE_HIP)
+    add_executable(lazy_buffer_test tests/core/lazy_buffer_test.hip)
+    target_link_libraries(lazy_buffer_test PRIVATE gufo_hip_host gufo_core hip::host)
+    target_compile_definitions(lazy_buffer_test PRIVATE ENGINE_ENABLE_HIP=1)
+    add_test(NAME lazy_buffer_test COMMAND lazy_buffer_test)
+    add_test(NAME lazy_buffer_floor_test COMMAND lazy_buffer_test floor)
+    set_tests_properties(lazy_buffer_test lazy_buffer_floor_test PROPERTIES
+      LABELS "hip;gpu;core;paged-kv" SKIP_RETURN_CODE 77)
     if (TARGET gufo_qwen3_tts_hip)
     add_executable(qwen3_tts_synthesis_hip_test
       tests/models/qwen3_tts/synthesis_hip_test.cpp)

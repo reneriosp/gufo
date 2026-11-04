@@ -9,7 +9,9 @@ confusion.
 key and value tensors for every prompt token once; decode then appends one K/V
 pair per generated token and attends over the stored set. Without it, each new
 token would re-run attention across the whole sequence. This is intrinsic to
-inference and is not configurable.
+inference and is not configurable. For Qwen3.8-Flash-Next on ROCm, each
+session's buffer can optionally be mapped on demand instead of allocated for
+the whole context: see [PAGED-KV.md](PAGED-KV.md).
 
 **Across requests.** Keeping that state alive after a response finishes, so
 the next turn of the same conversation does not recompute the prefix it shares

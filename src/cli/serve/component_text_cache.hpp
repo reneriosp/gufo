@@ -94,8 +94,16 @@ public:
       std::span<const ContinuationToken>, const TextPromptContext*,
       bool common = false) const;
   [[nodiscard]] std::size_t capacity() const noexcept;
+  // Gives up the live state of up to `max_slots` idle slots to free their
+  // demand-paged device memory, least valuable first. Checkpoints keep
+  // everything they cover; only generated tokens beyond them are lost. Returns
+  // how many slots released memory. Called by the runner on a shortage.
+  [[nodiscard]] std::size_t ReclaimIdle(std::size_t max_slots = 1);
 
 private:
+  // Captures an idle slot's live frontier as a checkpoint (to disk when it
+  // exceeds the RAM budget) before ReclaimIdle gives the slot up.
+  [[nodiscard]] bool SpillLiveFrontier(std::vector<ContinuationToken> tokens);
   std::unique_ptr<Impl> impl_;
 };
 

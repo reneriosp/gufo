@@ -20,6 +20,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "src/core/hip/lazy_buffer.hpp"
 #include "src/families/qwen/kernels/ops/token.hpp"
 #include "src/families/qwen/vision/device_input.hpp"
 #include "src/models/qwen38_flash_next/continuation_hooks.hpp"
@@ -122,6 +123,19 @@ public:
     return mutation_epoch_;
   }
   [[nodiscard]] std::size_t AllocatedBytes() const noexcept;
+  /// Backs the demand-paged KV buffers (GUFO_PAGED_KV) for the first
+  /// `rows` trunk positions and `draft_rows` draft positions; zero leaves
+  /// that side alone. A no-op, and cheap, when paging is off or the rows are
+  /// already backed. Call before anything writes or reads those rows.
+  [[nodiscard]] bool EnsureKv(std::uint32_t rows, std::uint32_t draft_rows,
+                              std::string* error);
+  /// Returns every paged KV page to the system and forgets what was backed.
+  /// The caller must have preserved or retired anything that still reads the
+  /// rows. The next EnsureKv maps again. No-op when paging is off.
+  void ReleaseKv();
+  /// Physical bytes behind the paged KV buffers; zero when paging is off.
+  [[nodiscard]] std::size_t PagedKvMappedBytes() const noexcept;
+  [[nodiscard]] bool paged_kv() const noexcept { return !paged_kv_.empty(); }
   /// PLE rows this session has gathered, including prefetches, since creation.
   [[nodiscard]] NgramTotals NgramRowTotals() const noexcept {
     return ngram_counters_.Load();
@@ -213,6 +227,18 @@ private:
   std::unordered_set<std::uint64_t> warmed_;
   std::vector<void*> allocations_;
   std::size_t allocated_bytes_{0};
+  /// A demand-paged buffer: `buffer` spans the full context, and holds
+  /// `row_bytes` for every `positions_per_row` positions plus `extra_rows`.
+  struct PagedKv {
+    std::unique_ptr<hip::LazyBuffer> buffer;
+    std::size_t row_bytes{0};
+    std::uint32_t positions_per_row{1};
+    std::uint32_t extra_rows{0};
+    bool draft{false};
+  };
+  std::vector<PagedKv> paged_kv_;
+  std::uint32_t kv_ready_{0};        ///< trunk rows backed, slack included
+  std::uint32_t kv_ready_draft_{0};  ///< draft rows backed, slack included
   std::size_t rollback_bytes_{0};
   std::function<bool()> is_cancelled_;
   std::vector<float*> rollback_allocations_;

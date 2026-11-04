@@ -791,7 +791,121 @@ bool Session::CheckCancellation(std::string* error) const {
 }
 
 std::size_t Session::AllocatedBytes() const noexcept {
+  // With paged KV this leaves out the on-demand pages on purpose: the
+  // admission claim covers the fixed state plus a bounded KV reserve, and
+  // measured state must not exceed it. PagedKvMappedBytes() has the rest.
   return allocated_bytes_ + rollback_bytes_ + vision_input_.Bytes();
+}
+
+namespace {
+/// GUFO_PAGED_KV_DEBUG=1 prints paged-KV events to stderr.
+bool PagedKvDebug() {
+  static const bool on = std::getenv("GUFO_PAGED_KV_DEBUG") != nullptr;
+  return on;
+}
+std::size_t DeviceFreeMiB() {
+  std::size_t free_bytes = 0, total_bytes = 0;
+  if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
+    (void)hipGetLastError();
+    return 0;
+  }
+  return free_bytes >> 20;
+}
+}  // namespace
+
+void Session::ReleaseKv() {
+  if (paged_kv_.empty())
+    return;
+  const std::size_t before = PagedKvMappedBytes() >> 20;
+  const std::size_t free_before = PagedKvDebug() ? DeviceFreeMiB() : 0;
+  // Queued kernels may still touch the pages; unmapping does not wait.
+  (void)hipStreamSynchronize(owner_->stream());
+  for (auto& entry : paged_kv_)
+    entry.buffer->Trim(0);
+  kv_ready_ = 0;
+  kv_ready_draft_ = 0;
+  if (PagedKvDebug())
+    std::fprintf(stderr,
+                 "[pagedkv] session=%p released %zu MiB; device free %zu -> "
+                 "%zu MiB\n",
+                 static_cast<void*>(this), before, free_before,
+                 DeviceFreeMiB());
+}
+
+std::size_t Session::PagedKvMappedBytes() const noexcept {
+  std::size_t bytes = 0;
+  for (const auto& entry : paged_kv_)
+    bytes += entry.buffer->mapped();
+  return bytes;
+}
+
+bool Session::EnsureKv(std::uint32_t rows, std::uint32_t draft_rows,
+                       std::string* error) {
+  if (paged_kv_.empty())
+    return true;
+  // Kernels read whole tiles past the last row and gather in blocks, so back
+  // some rows beyond the request. A page is thousands of rows, so this is
+  // almost always free.
+  constexpr std::uint32_t kSlackRows = 1024;
+  // Rounded up to the slack unit, so a decode loop that asks for one more
+  // row each step stays on the cheap path for 1024 steps at a time.
+  const auto target = [&](std::uint32_t wanted) {
+    if (wanted == 0)
+      return 0U;
+    const std::uint64_t rounded =
+        (std::uint64_t{wanted} + 2 * kSlackRows - 1) / kSlackRows * kSlackRows;
+    return static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(max_context_, rounded));
+  };
+  const std::uint32_t trunk = target(rows);
+  const std::uint32_t draft = target(draft_rows);
+  if (trunk <= kv_ready_ && draft <= kv_ready_draft_)
+    return true;
+  const auto stream = owner_->stream();
+  for (auto& entry : paged_kv_) {
+    const std::uint32_t wanted = entry.draft ? draft : trunk;
+    if (wanted == 0)
+      continue;
+    const std::size_t entry_rows =
+        (std::size_t{wanted} + entry.positions_per_row - 1) /
+            entry.positions_per_row +
+        entry.extra_rows;
+    if (!entry.buffer->EnsureMapped(entry_rows * entry.row_bytes, stream,
+                                    error)) {
+      if (error != nullptr)
+        *error = "out of device memory for the KV cache at " +
+                 std::to_string(wanted) + " tokens (" + *error + ")";
+      if (PagedKvDebug())
+        std::fprintf(
+            stderr,
+            "[pagedkv] session=%p refused rows=%u (trunk %u draft %u); "
+            "mapped %zu MiB; device free %zu MiB\n",
+            static_cast<void*>(this), wanted, rows, draft_rows,
+            PagedKvMappedBytes() >> 20, DeviceFreeMiB());
+      // Buffers before this one already grew. A refused request must not keep
+      // part of what it asked for, so take them back to the last backed extent.
+      (void)hipStreamSynchronize(stream);
+      for (auto& other : paged_kv_) {
+        const std::uint32_t ready = other.draft ? kv_ready_draft_ : kv_ready_;
+        const std::size_t ready_rows =
+            ready == 0 ? 0
+                       : (std::size_t{ready} + other.positions_per_row - 1) /
+                                 other.positions_per_row +
+                             other.extra_rows;
+        other.buffer->Trim(ready_rows * other.row_bytes);
+      }
+      return false;
+    }
+  }
+  kv_ready_ = std::max(kv_ready_, trunk);
+  kv_ready_draft_ = std::max(kv_ready_draft_, draft);
+  if (PagedKvDebug())
+    std::fprintf(stderr,
+                 "[pagedkv] session=%p backed trunk %u draft %u rows; mapped "
+                 "%zu MiB; device free %zu MiB\n",
+                 static_cast<void*>(this), kv_ready_, kv_ready_draft_,
+                 PagedKvMappedBytes() >> 20, DeviceFreeMiB());
+  return true;
 }
 
 PrefillCheckpoint::~PrefillCheckpoint() {
@@ -1493,6 +1607,29 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
       static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
   const std::size_t state_elems = static_cast<std::size_t>(c.ssm_num_v_heads) *
                                   c.ssm_head_dim * c.ssm_head_dim;
+  // GUFO_PAGED_KV: K, V and the pooled indexer keys reserve address space
+  // for the whole context but get physical pages only as positions are used
+  // (Session::EnsureKv). Kernels see ordinary contiguous pointers.
+  const auto& paged = hip::LazyBufferSettings::Active();
+  auto paged_alloc = [&](std::size_t rows, std::size_t row_bytes,
+                         std::uint32_t positions_per_row,
+                         std::uint32_t extra_rows, bool draft) -> __half* {
+    std::string error;
+    auto buffer =
+        hip::LazyBuffer::Create(rows * row_bytes, paged.chunk_bytes, &error);
+    if (!buffer) {
+      AssignError(error_msg, "paged KV reservation failed: " + error);
+      a.push_back(nullptr);  // trips the allocation check below
+      return nullptr;
+    }
+    auto* pointer = static_cast<__half*>(buffer->data());
+    s->paged_kv_.push_back(
+        {std::move(buffer), row_bytes, positions_per_row, extra_rows, draft});
+    return pointer;
+  };
+  const std::size_t kv_row_bytes = kv_row * sizeof(__half);
+  const std::size_t pooled_row_bytes = c.indexer_head_dim * sizeof(__half);
+  const std::size_t pooled_rows = max_context / c.compress_ratio + 1;
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     if (c.IsLinearLayer(il)) {
       auto& l = s->linear_[il];
@@ -1501,20 +1638,30 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
       l.state = Alloc<float>(a, state_elems, error_msg, &s->allocated_bytes_);
     } else {
       auto& at = s->attention_[il];
-      at.k_cache =
-          Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
-                        error_msg, &s->allocated_bytes_);
-      at.v_cache =
-          Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
-                        error_msg, &s->allocated_bytes_);
+      if (paged.enabled) {
+        at.k_cache = paged_alloc(max_context, kv_row_bytes, 1, 0, false);
+        at.v_cache = paged_alloc(max_context, kv_row_bytes, 1, 0, false);
+      } else {
+        at.k_cache =
+            Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
+                          error_msg, &s->allocated_bytes_);
+        at.v_cache =
+            Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
+                          error_msg, &s->allocated_bytes_);
+      }
       at.index_k = Alloc<float>(
           a, static_cast<std::size_t>(s->index_capacity_) * c.indexer_head_dim,
           error_msg, &s->allocated_bytes_);
-      at.block_k = Alloc<__half>(
-          a,
-          static_cast<std::size_t>(max_context / c.compress_ratio + 1) *
-              c.indexer_head_dim,
-          error_msg, &s->allocated_bytes_);
+      if (paged.enabled) {
+        at.block_k = paged_alloc(pooled_rows, pooled_row_bytes,
+                                 c.compress_ratio, 1, false);
+      } else {
+        at.block_k = Alloc<__half>(
+            a,
+            static_cast<std::size_t>(max_context / c.compress_ratio + 1) *
+                c.indexer_head_dim,
+            error_msg, &s->allocated_bytes_);
+      }
     }
   }
   if (c.ple_layer >= 0) {
@@ -1531,18 +1678,29 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
                          std::max(options_.max_speculative, max_copy_rows())) *
                          c.HcDim(),
                      error_msg, &s->allocated_bytes_);
-    s->mtp_.k_cache =
-        Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
-                      error_msg, &s->allocated_bytes_);
-    s->mtp_.v_cache =
-        Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
-                      error_msg, &s->allocated_bytes_);
+    if (paged.enabled) {
+      s->mtp_.k_cache = paged_alloc(max_context, kv_row_bytes, 1, 0, true);
+      s->mtp_.v_cache = paged_alloc(max_context, kv_row_bytes, 1, 0, true);
+    } else {
+      s->mtp_.k_cache =
+          Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
+                        error_msg, &s->allocated_bytes_);
+      s->mtp_.v_cache =
+          Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
+                        error_msg, &s->allocated_bytes_);
+    }
     s->mtp_.index_k =
         Alloc<float>(a, std::size_t{s->index_capacity_} * c.indexer_head_dim,
                      error_msg, &s->allocated_bytes_);
-    s->mtp_.block_k = Alloc<__half>(
-        a, std::size_t{max_context / c.compress_ratio + 1} * c.indexer_head_dim,
-        error_msg, &s->allocated_bytes_);
+    if (paged.enabled) {
+      s->mtp_.block_k =
+          paged_alloc(pooled_rows, pooled_row_bytes, c.compress_ratio, 1, true);
+    } else {
+      s->mtp_.block_k = Alloc<__half>(
+          a,
+          std::size_t{max_context / c.compress_ratio + 1} * c.indexer_head_dim,
+          error_msg, &s->allocated_bytes_);
+    }
     s->mtp_.h = Alloc<float>(a, c.HcDim(), error_msg, &s->allocated_bytes_);
     if (!model_->draft_output().empty()) {
       s->mtp_.draft_rows =
@@ -1780,12 +1938,17 @@ std::size_t Executor::SessionBytes(
       std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
   const std::size_t ple =
       c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
+  // With paged KV the claim covers the reserve, not the whole context: the
+  // pages are mapped as sessions grow (see LazyBufferSettings).
+  const auto& paged = hip::LazyBufferSettings::Active();
+  const std::uint32_t kv_context =
+      paged.enabled ? std::min(max_context, paged.reserve_rows) : max_context;
   const std::size_t kv =
-      2 * std::size_t{max_context} * c.AttentionKvDim() * sizeof(__half);
+      2 * std::size_t{kv_context} * c.AttentionKvDim() * sizeof(__half);
   const std::size_t index =
       std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
           c.indexer_head_dim * sizeof(float) +
-      std::size_t{max_context / c.compress_ratio + 1} * c.indexer_head_dim *
+      std::size_t{kv_context / c.compress_ratio + 1} * c.indexer_head_dim *
           sizeof(__half);
   const auto rollback_state =
       rollback_depth == 0
@@ -3731,6 +3894,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     AssignError(error_msg, "session context is full");
     return false;
   }
+  if (!session.EnsureKv(session.position_ + static_cast<std::uint32_t>(n), 0,
+                        error_msg))
+    return false;
   for (auto t : tokens) {
     if (t < 0 || static_cast<std::uint32_t>(t) >= c.vocab_size) {
       AssignError(error_msg, "token out of range");
@@ -4413,6 +4579,10 @@ bool Executor::ForwardPair(Session& session,
     AssignError(error_msg, "two-bank prefill is not available for this chunk");
     return false;
   }
+  if (!session.EnsureKv(
+          session.position_ + static_cast<std::uint32_t>(tokens.size()), 0,
+          error_msg))
+    return false;
   const Config& c = config();
   const auto n = static_cast<std::uint32_t>(tokens.size());
   if (PairDebug())
@@ -5222,6 +5392,9 @@ bool Executor::RestoreSnapshot(Session& session,
     AssignError(error_msg, "unpooled indexer rows exceed the ring capacity");
     return false;
   }
+  if (!session.EnsureKv(h.position, h.has_mtp != 0 ? h.mtp_position : 0,
+                        error_msg))
+    return false;
   if (h.payload_bytes != payload.size() ||
       WalkSnapshot(h, nullptr,
                    [](void*, std::uint64_t, std::uint64_t, const char*,
@@ -5733,6 +5906,8 @@ bool Executor::MtpForward(Session& session,
     AssignError(error_msg, "MTP context is full");
     return false;
   }
+  if (!session.EnsureKv(0, pos + static_cast<std::uint32_t>(n), error_msg))
+    return false;
   if (session.continuation_hooks_)
     session.continuation_hooks_->BeforeWrite(
         true, pos, pos + n, session.mtp_.blocks,
