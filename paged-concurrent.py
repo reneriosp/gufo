@@ -24,7 +24,7 @@ unless an idle slot is reclaimed. Nothing here runs one request at a time. For e
 """
 import concurrent.futures as cf, http.client, json, os, shutil, subprocess, sys, time, urllib.error, urllib.request
 
-D = "/home/user/gufo-paged"; P_ = "/home/user/gufo-port"
+D = os.environ.get("PAGED_TREE", "/home/user/gufo-paged"); P_ = "/home/user/gufo-port"
 W = "/run/media/user/A4EA802BEA7FF7BE/gufo/fn"
 NAME = "gufo-pcc"; PORT = 8094; GPU = "/sys/class/drm/card0/device"
 HEADROOM = float(sys.argv[1]) if len(sys.argv) > 1 else 0.8
@@ -53,7 +53,7 @@ def start(floor_mib, disk=False, ram=2147483648, tiny=False):
             "--group-add", "keep-groups", "--ulimit", "memlock=-1", "-p", f"127.0.0.1:{PORT}:8080",
             "-e", "GUFO_PAGED_KV=1", "-e", "GUFO_PAGED_KV_DEBUG=1"]
     if floor_mib is not None: args += ["-e", f"GUFO_PAGED_KV_FLOOR_MIB={floor_mib}"]
-    args += ["-v", f"{D}/build/paged:/g:ro,Z", "-v", f"{W}:/models:ro"]
+    args += ["-v", f"{D}/build/{os.environ.get("PAGED_BUILD", "paged")}:/g:ro,Z", "-v", f"{W}:/models:ro"]
     if tiny: args += ["--mount", "type=tmpfs,destination=/cachedisk,tmpfs-size=64m"]
     elif disk: args += ["-v", f"{DISK}:/cachedisk:Z"]
     args += ["gufo-fork-build", "/g/gufo", "serve", "--host", "0.0.0.0", "--port", "8080", "llm",

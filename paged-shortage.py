@@ -6,8 +6,8 @@ restarts with GUFO_PAGED_KV_FLOOR_MIB set so only ~HEADROOM_GIB of KV can still 
   c) a long generation ends early, with the text so far, not an error
   d) the server still answers afterwards
 Usage: python3 -I paged-shortage.py [headroom_gib]"""
-import json, subprocess, sys, time, urllib.request, urllib.error
-D="/home/user/gufo-paged"; P="/home/user/gufo-port"; W="/run/media/user/A4EA802BEA7FF7BE/gufo/fn"
+import os, json, subprocess, sys, time, urllib.request, urllib.error
+D = os.environ.get("PAGED_TREE", "/home/user/gufo-paged"); P="/home/user/gufo-port"; W="/run/media/user/A4EA802BEA7FF7BE/gufo/fn"
 NAME="gufo-pc"; PORT=8093; GPU="/sys/class/drm/card0/device"
 HEADROOM=float(sys.argv[1]) if len(sys.argv)>1 else 0.15
 def rd(p): return int(open(f"{GPU}/{p}").read())
@@ -17,7 +17,7 @@ def start(floor_mib):
     subprocess.run(["podman","rm","-f",NAME],capture_output=True)
     env=["-e","GUFO_PAGED_KV=1"]+(["-e",f"GUFO_PAGED_KV_FLOOR_MIB={floor_mib}"] if floor_mib is not None else [])
     subprocess.run(["podman","run","-d","--name",NAME,"--device","/dev/kfd","--device","/dev/dri","--group-add","keep-groups",
-      "--ulimit","memlock=-1","-p",f"127.0.0.1:{PORT}:8080",*env,"-v",f"{D}/build/paged:/g:ro,Z","-v",f"{W}:/models:ro",
+      "--ulimit","memlock=-1","-p",f"127.0.0.1:{PORT}:8080",*env,"-v",f"{D}/build/{os.environ.get("PAGED_BUILD", "paged")}:/g:ro,Z","-v",f"{W}:/models:ro",
       "gufo-fork-build","/g/gufo","serve","--host","0.0.0.0","--port","8080","llm",
       "--model","/models/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf","--speculative","mtp",
       "--mtp-model","/models/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf","--context","49152","--sessions","1",

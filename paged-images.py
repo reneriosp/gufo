@@ -11,9 +11,9 @@ Phase 2 (pressure): paged only, `--sessions 2 --context 49152`, a free-memory fl
   A, then B (forces A's slot to be reclaimed; an image conversation cannot be spilled), then A again, then A and B at
   the same moment. Every response must be 200 with A's first text, or a clean memory 503; none may differ or hang.
 """
-import base64, json, struct, subprocess, sys, time, urllib.error, urllib.request, zlib, concurrent.futures as cf
+import os, base64, json, struct, subprocess, sys, time, urllib.error, urllib.request, zlib, concurrent.futures as cf
 
-D = "/home/user/gufo-paged"; P_ = "/home/user/gufo-port"
+D = os.environ.get("PAGED_TREE", "/home/user/gufo-paged"); P_ = "/home/user/gufo-port"
 W = "/run/media/user/A4EA802BEA7FF7BE/gufo/fn"
 NAME = "gufo-pi"; PORT = 8095; GPU = "/sys/class/drm/card0/device"
 HEADROOM = float(sys.argv[1]) if len(sys.argv) > 1 else 0.8
@@ -53,7 +53,7 @@ def start(paged, floor_mib=None, sessions=1):
             "--group-add", "keep-groups", "--ulimit", "memlock=-1", "-p", f"127.0.0.1:{PORT}:8080",
             "-e", f"GUFO_PAGED_KV={'1' if paged else '0'}", "-e", "GUFO_PAGED_KV_DEBUG=1"]
     if floor_mib is not None: args += ["-e", f"GUFO_PAGED_KV_FLOOR_MIB={floor_mib}"]
-    args += ["-v", f"{D}/build/paged:/g:ro,Z", "-v", f"{W}:/models:ro", "gufo-fork-build",
+    args += ["-v", f"{D}/build/{os.environ.get("PAGED_BUILD", "paged")}:/g:ro,Z", "-v", f"{W}:/models:ro", "gufo-fork-build",
              "/g/gufo", "serve", "--host", "0.0.0.0", "--port", "8080", "llm",
              "--model", "/models/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf", "--speculative", "mtp",
              "--mtp-model", "/models/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", "--mmproj", "/models/mmproj-BF16.gguf",

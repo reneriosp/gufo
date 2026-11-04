@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Startup + growth test: --context 400000 --enable-yarn --sessions 2, GUFO_PAGED_KV off then on.
 Usage: python3 -I paged-400k.py"""
-import json, subprocess, threading, time, urllib.request
-D="/home/user/gufo-paged"; P="/home/user/gufo-port"; W="/run/media/user/A4EA802BEA7FF7BE/gufo/fn"
+import os, json, subprocess, threading, time, urllib.request
+D = os.environ.get("PAGED_TREE", "/home/user/gufo-paged"); P="/home/user/gufo-port"; W="/run/media/user/A4EA802BEA7FF7BE/gufo/fn"
 NAME="gufo-pc"; PORT=8093; GPU="/sys/class/drm/card0/device"
 def gib(p):
     try: return round(int(open(f"{GPU}/{p}").read())/2**30,2)
@@ -20,7 +20,7 @@ def run(paged):
     subprocess.run(["podman","rm","-f",NAME],capture_output=True)
     subprocess.run(["podman","run","-d","--name",NAME,"--device","/dev/kfd","--device","/dev/dri","--group-add","keep-groups",
       "--ulimit","memlock=-1","-p",f"127.0.0.1:{PORT}:8080","-e",f"GUFO_PAGED_KV={'1' if paged else '0'}",
-      "-v",f"{D}/build/paged:/g:ro,Z","-v",f"{W}:/models:ro","gufo-fork-build","/g/gufo","serve","--host","0.0.0.0","--port","8080","llm",
+      "-v",f"{D}/build/{os.environ.get("PAGED_BUILD", "paged")}:/g:ro,Z","-v",f"{W}:/models:ro","gufo-fork-build","/g/gufo","serve","--host","0.0.0.0","--port","8080","llm",
       "--model","/models/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf","--speculative","mtp",
       "--mtp-model","/models/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf","--context","400000","--enable-yarn","--sessions","2",
       "--cache-ram-bytes","2147483648","--served-model-name","fn"],capture_output=True,check=True)

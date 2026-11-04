@@ -6,7 +6,7 @@
 # The clock and NPU power setting are restored on exit, including Ctrl-C. Check afterwards that both read "auto":
 #   cat /sys/class/drm/card*/device/power_dpm_force_performance_level /sys/bus/pci/devices/0000:68:00.1/power/control
 set -u
-D=/home/user/gufo-paged
+D=${PAGED_TREE:-/home/user/gufo-paged}
 NPU_PCI=0000:68:00.1
 FC=$D/tools/npu/fabric-clock.sh
 [ -d /run/media/user/A4EA802BEA7FF7BE/gufo/fn ] || { echo "Windows drive not mounted" >&2; exit 1; }
