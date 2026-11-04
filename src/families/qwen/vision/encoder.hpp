@@ -43,6 +43,13 @@ public:
   [[nodiscard]] static std::shared_ptr<Encoder> Open(
       const std::filesystem::path& target, const std::filesystem::path& sidecar,
       std::uint32_t output_width);
+  /// Process-wide default for the restart-safe embedding tier, used by
+  /// encoders constructed afterwards. `directory` is created on first use and
+  /// the least recently used entries are removed past `budget_bytes`.
+  /// GUFO_VISION_EMBED_CACHE_DIR and GUFO_VISION_EMBED_CACHE_DISK_MIB override
+  /// it; without either, the tier is off.
+  static void ConfigureEmbeddingDiskCache(std::filesystem::path directory,
+                                          std::size_t budget_bytes);
   ~Encoder();
   Encoder(const Encoder&) = delete;
   Encoder& operator=(const Encoder&) = delete;

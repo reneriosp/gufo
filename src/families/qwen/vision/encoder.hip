@@ -572,20 +572,35 @@ std::size_t EmbeddingCacheLimitBytes() {
 /// Restart-safe second tier (GUFO_VISION_EMBED_CACHE_DIR; unset or empty turns
 /// it off). Its size is GUFO_VISION_EMBED_CACHE_DISK_MIB (default 8192): the
 /// least recently used entries are removed once the directory exceeds it.
+struct ConfiguredEmbeddingDisk {
+  std::mutex mutex;
+  std::filesystem::path directory;
+  std::size_t budget_bytes{0};
+};
+
+ConfiguredEmbeddingDisk& ConfiguredDisk() {
+  static ConfiguredEmbeddingDisk configured;
+  return configured;
+}
+
 std::filesystem::path EmbeddingDiskDirectory() {
   const char* env = std::getenv("GUFO_VISION_EMBED_CACHE_DIR");
-  return env != nullptr ? std::filesystem::path(env) : std::filesystem::path();
+  if (env != nullptr && *env != '\0') return std::filesystem::path(env);
+  auto& configured = ConfiguredDisk();
+  std::lock_guard lock(configured.mutex);
+  return configured.directory;
 }
 
 std::size_t EmbeddingDiskLimitBytes() {
-  std::size_t mib = 8192;
   if (const char* env = std::getenv("GUFO_VISION_EMBED_CACHE_DISK_MIB")) {
     char* end = nullptr;
     const auto parsed = std::strtoull(env, &end, 10);
-    if (end != env && *end == '\0')
-      mib = static_cast<std::size_t>(parsed);
+    if (end != env && *end == '\0') return static_cast<std::size_t>(parsed) << 20;
   }
-  return mib << 20;
+  auto& configured = ConfiguredDisk();
+  std::lock_guard lock(configured.mutex);
+  return configured.budget_bytes != 0 ? configured.budget_bytes
+                                      : std::size_t{8192} << 20;
 }
 }  // namespace
 
@@ -818,6 +833,13 @@ std::shared_ptr<Encoder> Encoder::Open(const std::filesystem::path& target,
     directory = directory.parent_path();
   }
   return {};
+}
+void Encoder::ConfigureEmbeddingDiskCache(std::filesystem::path directory,
+                                          std::size_t budget_bytes) {
+  auto& configured = ConfiguredDisk();
+  std::lock_guard lock(configured.mutex);
+  configured.directory = std::move(directory);
+  configured.budget_bytes = budget_bytes;
 }
 const std::string& Encoder::identity() const {
   std::call_once(impl_->identity_once, [&] {

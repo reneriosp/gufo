@@ -33,6 +33,7 @@
 #include "src/cli/serve/http_server.hpp"
 #include "src/cli/serve/image_api.hpp"
 #include "src/cli/serve/inference_backend.hpp"
+#include "src/families/qwen/vision/encoder.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/sampling_request.hpp"
 #include "src/core/diagnostics/gpu_queues.h"
@@ -656,6 +657,7 @@ void PrintServeHelp(std::string_view program_name,
     std::size_t cache_disk_bytes =
         server::TextRunnerDiskCacheOptions::kDefaultCapacityBytes;
     std::size_t cache_disk_staging_bytes = 0;
+    std::size_t vision_cache_disk_bytes = 0;
     bool log_progress = false;
     bool enable_yarn = false;
     std::string trace_path;
@@ -774,6 +776,11 @@ void PrintServeHelp(std::string_view program_name,
                      "Retained disk-cache byte budget (default: " +
                          std::to_string(cache_disk_bytes) + ")",
                      "Cache", &cache_disk_bytes);
+    parser.AddOption("", "--vision-cache-disk-bytes", "N",
+                     "Qwen image embeddings kept under DIR/vision so a restart "
+                     "does not re-encode them (default: 0 = the --cache-disk-bytes "
+                     "value; needs --cache-disk)",
+                     "Cache", &vision_cache_disk_bytes);
     parser.AddOption(
         "", "--cache-disk-staging-bytes", "N",
         "Flash-Next: pinned disk transfer buffer allocated at startup within "
@@ -1310,6 +1317,7 @@ int RunServe(std::span<const char* const> args) {
     std::size_t cache_disk_bytes =
         server::TextRunnerDiskCacheOptions::kDefaultCapacityBytes;
     std::size_t cache_disk_staging_bytes = 0;
+    std::size_t vision_cache_disk_bytes = 0;
     bool log_progress = false;
     bool enable_yarn = false;
     std::string trace_path;
@@ -1436,6 +1444,11 @@ int RunServe(std::span<const char* const> args) {
                          "Retained disk-cache byte budget (default: " +
                              std::to_string(cache_disk_bytes) + ")",
                          "Cache", &cache_disk_bytes);
+    llm_parser.AddOption("", "--vision-cache-disk-bytes", "N",
+                         "Qwen image embeddings kept under DIR/vision so a "
+                         "restart does not re-encode them (default: 0 = the "
+                         "--cache-disk-bytes value; needs --cache-disk)",
+                         "Cache", &vision_cache_disk_bytes);
     llm_parser.AddOption(
         "", "--cache-disk-staging-bytes", "N",
         "Flash-Next: pinned disk transfer buffer allocated at startup within "
@@ -1576,6 +1589,12 @@ int RunServe(std::span<const char* const> args) {
     std::string err;
     ModelLoadLog load_log("text", model);
     backend = std::make_shared<server::InferenceBackend>();
+    if (!cache_disk_directory.empty()) {
+      models::qwen::vision::Encoder::ConfigureEmbeddingDiskCache(
+          cache_disk_directory / "vision",
+          vision_cache_disk_bytes != 0 ? vision_cache_disk_bytes
+                                       : cache_disk_bytes);
+    }
     // The disk snapshot tier is walked during load, which can take minutes.
     // Answer 503 `Loading model` on the port meanwhile, as llama-server does,
     // so supervisors see a loading server rather than a refused connection.
