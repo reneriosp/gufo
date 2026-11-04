@@ -19,10 +19,10 @@ namespace gufo::models::qwen38_flash_next::rocm::npu_platform {
 [[nodiscard]] bool EnsureRuntime(std::string* error);
 
 /// Whether a GPU-visible host buffer can be imported by the NPU as a host
-/// pointer (userptr) with no copy. True on Linux (the amdxdna driver). False
-/// on Windows, where the runtime's support is untested: the engine then uses
-/// NPU-only private buffers and copies, which is what GUFO_NPU_ISOLATE selects
-/// on Linux. GUFO_NPU_HOST_POINTER=1 forces the import for experiments.
+/// pointer (userptr) with no copy. True on Linux (the amdxdna driver) and on
+/// Windows (verified on the pinned runtime). GUFO_NPU_ISOLATE=1 selects
+/// NPU-only private buffers and copies instead. GUFO_NPU_HOST_POINTER=1 forces
+/// the import where a platform reports it unsupported.
 [[nodiscard]] bool SupportsHostPointerImport() noexcept;
 
 /// A durable one-line-at-a-time log for GUFO_NPU_TRACE: each line is written
