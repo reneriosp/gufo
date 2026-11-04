@@ -118,8 +118,8 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
               if (heap_known && heap_free == 0) {
                 if (!frozen->load(std::memory_order_acquire))
                   return true;
-                return refuse(
-                    "device_heap_blind segment_bytes=" + std::to_string(bytes));
+                return refuse("device_heap_blind segment_bytes=" +
+                              std::to_string(bytes));
               }
               if (!limited->charged)
                 return true;
