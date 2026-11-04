@@ -116,6 +116,9 @@ for k in (outs["off"] if outs else ()):
 
 print("\nPHASE 2: image conversation under memory pressure", flush=True)
 assert start(True, None, sessions=2), "measurement server did not start"   # same config as the run, so the headroom means what it says
+# Touch both sessions: each allocates its non-KV state on first use, which the measurement must already exclude.
+with cf.ThreadPoolExecutor(2) as _pool:
+    list(_pool.map(lambda t: post([{"role": "user", "content": t}], 8), ("Say hello.", "Say goodbye.")))
 free_mib = (rd("mem_info_gtt_total") - rd("mem_info_gtt_used")) // 2**20
 subprocess.run(["podman", "rm", "-f", NAME], capture_output=True)
 floor = int(free_mib - HEADROOM * 1024)
