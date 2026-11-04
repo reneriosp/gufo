@@ -1,6 +1,10 @@
 #include "src/families/qwen/vision/prompt.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <exception>
+#include <thread>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -277,6 +281,69 @@ core::Image ResizeImage(const core::Image& image,
   return resized;
 }
 
+namespace {
+struct DecodedImage {
+  std::shared_ptr<const core::Image> pixels;
+  std::exception_ptr error;
+};
+
+/// Worker count for decoding a request's images. GUFO_IMAGE_DECODE_THREADS
+/// overrides it (1 decodes inline, as before). The default is half the
+/// hardware threads, at most 16: each worker holds one decoded image (about
+/// 60 MB for 20 MP) plus its resized copy while it runs.
+unsigned ImageDecodeThreads() {
+  if (const char* env = std::getenv("GUFO_IMAGE_DECODE_THREADS")) {
+    char* end = nullptr;
+    const auto parsed = std::strtoul(env, &end, 10);
+    if (end != env && *end == '\0') return std::max(1UL, parsed);
+  }
+  return std::clamp(std::thread::hardware_concurrency() / 2, 1U, 16U);
+}
+
+/// Decodes and resizes every image of the request concurrently. Results come
+/// back in request order, and a failure is stored with the image that caused
+/// it so Prepare reports it at the same point as the sequential code did.
+std::vector<DecodedImage> DecodeImages(
+    std::span<const tokenization::ChatMessage> messages,
+    ImageCache* image_cache) {
+  struct Source {
+    const std::shared_ptr<const std::vector<std::uint8_t>>* bytes;
+    tokenization::ChatMessage::ImageDetail detail;
+  };
+  std::vector<Source> sources;
+  for (const auto& message : messages)
+    for (const auto& image : message.images)
+      sources.push_back({&image.bytes, image.detail});
+  std::vector<DecodedImage> results(sources.size());
+  const auto decode = [&](std::size_t i) {
+    try {
+      results[i].pixels =
+          image_cache
+              ? image_cache->Get(*sources[i].bytes, sources[i].detail)
+              : std::make_shared<const core::Image>(ResizeImage(
+                    core::DecodeImage(**sources[i].bytes), sources[i].detail));
+    } catch (...) {
+      results[i].error = std::current_exception();
+    }
+  };
+  const auto threads = std::min<std::size_t>(ImageDecodeThreads(), sources.size());
+  if (threads <= 1) {
+    for (std::size_t i = 0; i < sources.size(); ++i) decode(i);
+    return results;
+  }
+  std::atomic<std::size_t> next{0};
+  std::vector<std::thread> pool;
+  pool.reserve(threads - 1);
+  const auto work = [&] {
+    for (std::size_t i; (i = next.fetch_add(1)) < sources.size();) decode(i);
+  };
+  for (std::size_t t = 1; t < threads; ++t) pool.emplace_back(work);
+  work();
+  for (auto& thread : pool) thread.join();
+  return results;
+}
+}  // namespace
+
 Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
                std::span<const tokenization::ChatMessage> messages,
                std::span<const tokenization::ChatTool> tools,
@@ -316,8 +383,17 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
        encoder_identity.size()});
   std::size_t cursor = 0;
   std::size_t index = 0;
+  // The request must name a projector before any image is touched.
+  bool has_images = false;
+  for (const auto& message : messages) has_images |= !message.images.empty();
+  if (has_images && encoder_identity.empty()) {
+    throw std::invalid_argument(
+        "image input requires the model's matching mmproj");
+  }
+  auto decoded = DecodeImages(messages, image_cache);
+  std::size_t decoded_index = 0;
   for (const auto& message : messages) {
-    for (const auto& image : message.images) {
+    for ([[maybe_unused]] const auto& image : message.images) {
       if (encoder_identity.empty()) {
         throw std::invalid_argument(
             "image input requires the model's matching mmproj");
@@ -325,10 +401,9 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
       if (index >= offsets.size())
         throw std::logic_error("image rendering lost a part");
       append(cursor, offsets[index]);
-      auto pixels = image_cache
-                        ? image_cache->Get(image.bytes, image.detail)
-                        : std::make_shared<const core::Image>(ResizeImage(
-                              core::DecodeImage(*image.bytes), image.detail));
+      auto& slot = decoded[decoded_index++];
+      if (slot.error) std::rethrow_exception(slot.error);
+      auto pixels = std::move(slot.pixels);
       const ImageGrid grid{static_cast<std::uint32_t>(prompt.tokens.size()),
                            pixels->height / kResizeFactor,
                            pixels->width / kResizeFactor};
