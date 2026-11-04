@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <filesystem>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
 #include <initializer_list>
@@ -439,6 +440,30 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
   return true;
 }
 
+#ifdef GUFO_NPU
+bool WholeNpuEnabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("GUFO_NPU_WHOLE");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+  }();
+  return enabled;
+}
+#endif
+
+int DeviceModel::NpuProgramFor(std::uint32_t rows,
+                               std::uint32_t* run_tokens) const noexcept {
+  std::uint32_t run = 4096;
+  if (rows < 4096) {
+    if (!npu_m_runtime_) {
+      *run_tokens = 0;
+      return -1;
+    }
+    run = std::clamp<std::uint32_t>((rows + 511) / 512 * 512, 1024, 4096);
+  }
+  *run_tokens = run;
+  return npu_m_program_[run / 512];
+}
+
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const ModelWeights& w, const core::GgufReader& reader,
     const MtpWeights* mtp, const core::GgufReader* mtp_reader,
@@ -463,6 +488,51 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   }
   std::unique_ptr<DeviceModel> m(new DeviceModel());
   m->config_ = w.config;
+#ifdef GUFO_NPU
+  // Wake the NPU before any heavy GPU work starts: resuming it re-initializes
+  // the SMU and PSP, which the GPU shares. A heartbeat then keeps it awake.
+  std::unique_ptr<NpuGemm> early_npu;
+  if (const char* dir = std::getenv("GUFO_NPU_DIR");
+      dir != nullptr && dir[0] != '\0') {
+    NpuGemm::Config cfg;
+    // The runtime-M program serves any group size with one XCLBIN; it needs
+    // an instruction file per size, so it is used only when all are present.
+    const std::string mk = std::string(dir) + "/runtime_mk/";
+    const auto mk_insts = [&](std::uint32_t rows) {
+      return mk + "insts_" + std::to_string(rows) + "x2560x1024_128x64x128.txt";
+    };
+    bool runtime_m =
+        std::getenv("GUFO_NPU_FIXED_M") == nullptr &&
+        std::filesystem::exists(mk + "final_4096xKx1024_128x64x128.xclbin");
+    for (std::uint32_t rows = 1024; rows <= 4096 && runtime_m; rows += 512) {
+      runtime_m = std::filesystem::exists(mk_insts(rows));
+    }
+    if (runtime_m) {
+      cfg.xclbin = mk + "final_4096xKx1024_128x64x128.xclbin";
+      cfg.insts = mk_insts(4096);
+    } else {
+      cfg.xclbin = std::string(dir) + "/final_4096x2560x1024_128x64x128.xclbin";
+      cfg.insts = std::string(dir) + "/insts_4096x2560x1024_128x64x128.txt";
+    }
+    std::string npu_error;
+    early_npu = NpuGemm::Create(cfg, &npu_error);
+    if (early_npu == nullptr) {
+      std::fprintf(stderr, "NPU off: %s\n", npu_error.c_str());
+    } else if (runtime_m) {
+      bool ok = true;
+      for (std::uint32_t rows = 1024; rows < 4096 && ok; rows += 512) {
+        const int id = early_npu->AddProgram(mk_insts(rows), &npu_error);
+        ok = id >= 1;
+        m->npu_m_program_[rows / 512] = id;
+      }
+      m->npu_m_runtime_ = ok;
+      if (!ok) {
+        std::fprintf(stderr, "NPU runtime-M programs unavailable: %s\n",
+                     npu_error.c_str());
+      }
+    }
+  }
+#endif
   const auto regions = reader.GetMappedRegions();
   std::vector<core::GgufMappedRegion> shards(regions.begin(), regions.end());
   const auto shard_count = static_cast<std::uint32_t>(shards.size());
@@ -534,6 +604,172 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     (void)hipFree(c.source);
     m->bytes_ -= c.source_bytes + kTailMargin;
   }
+#ifdef GUFO_NPU
+  // GUFO_NPU_DIR names a directory holding the NPU kernel pair
+  // (final_4096x2560x1024_128x64x128.xclbin and the matching insts file).
+  if (early_npu != nullptr) {
+    std::string npu_error;
+    auto npu = std::move(early_npu);
+    {
+      constexpr std::uint32_t kRows = 16384;
+      // GUFO_NPU_SLICES sets how many 1024-row slices the NPU computes (the
+      // last rows of ssm_in); the GPU does the rest.
+      std::uint32_t kSlices = 6;
+      if (const char* sl = std::getenv("GUFO_NPU_SLICES"); sl != nullptr) {
+        kSlices =
+            std::clamp(static_cast<std::uint32_t>(std::atoi(sl)), 1U, 12U);
+      }
+      const std::uint32_t kZRow0 = kRows - kSlices * npu->n();
+      std::size_t staged = 0;
+      std::uint32_t layers_on = 0;
+      // GUFO_NPU_LAYERS limits how many linear-attention layers use the NPU.
+      std::uint32_t layer_limit = 0xFFFFFFFFu;
+      if (const char* limit = std::getenv("GUFO_NPU_LAYERS");
+          limit != nullptr) {
+        layer_limit = static_cast<std::uint32_t>(std::atoi(limit));
+      }
+      for (auto& l : m->layers_) {
+        if (layers_on >= layer_limit) {
+          break;
+        }
+        if (l.ssm_in.data == nullptr ||
+            l.ssm_in.type != core::GgmlType::kQ8_0 ||
+            l.ssm_in.rows != kZRow0 + kSlices * npu->n() ||
+            l.ssm_in.cols != npu->k()) {
+          continue;
+        }
+        std::vector<int> ids;
+        for (std::uint32_t i = 0; i < kSlices; ++i) {
+          const int id = npu->NewBuffer(npu->BBytes(), &npu_error);
+          if (id < 0) {
+            break;
+          }
+          NpuEncodeWeights(l.ssm_in.data, l.ssm_in.cols, kZRow0 + i * npu->n(),
+                           npu->n(), npu->k(), 0, npu->k(), npu->Device(id),
+                           nullptr);
+          ids.push_back(id);
+          staged += npu->BBytes();
+        }
+        if (hipDeviceSynchronize() != hipSuccess) {
+          ids.clear();
+        }
+        for (int id : ids) {
+          npu->FinalizeWeights(id);
+        }
+        if (ids.size() == kSlices) {
+          l.npu_z = std::move(ids);
+          ++layers_on;
+        }
+      }
+      // GUFO_NPU_SHEXP=0 keeps the shared expert gate and up projections on
+      // the GPU.
+      const char* shexp_env = std::getenv("GUFO_NPU_SHEXP");
+      std::uint32_t shexp_layers = 0;
+      for (auto& l : m->layers_) {
+        if ((shexp_env != nullptr && shexp_env[0] == '0') ||
+            l.shexp_gate.data == nullptr || l.shexp_up.data == nullptr ||
+            l.shexp_gate.type != core::GgmlType::kQ8_0 ||
+            l.shexp_up.type != core::GgmlType::kQ8_0 ||
+            l.shexp_gate.cols != npu->k() || l.shexp_up.cols != npu->k() ||
+            l.shexp_gate.rows != l.shexp_up.rows ||
+            l.shexp_gate.rows > npu->n()) {
+          continue;
+        }
+        std::vector<int> ids;
+        for (const DeviceTensor* w : {&l.shexp_gate, &l.shexp_up}) {
+          const int id = npu->NewBuffer(npu->BBytes(), &npu_error);
+          if (id < 0) {
+            break;
+          }
+          NpuEncodeWeights(w->data, w->cols, 0, w->rows, npu->k(), 0, npu->k(),
+                           npu->Device(id), nullptr);
+          ids.push_back(id);
+          staged += npu->BBytes();
+        }
+        if (hipDeviceSynchronize() != hipSuccess) {
+          ids.clear();
+        }
+        for (int id : ids) {
+          npu->FinalizeWeights(id);
+        }
+        if (ids.size() == 2) {
+          l.npu_shexp = std::move(ids);
+          ++shexp_layers;
+        }
+      }
+      if (shexp_layers != 0) {
+        std::fprintf(stderr, "NPU: shared expert of %u layers\n", shexp_layers);
+      }
+      std::uint32_t whole_layers = 0;
+      if (WholeNpuEnabled()) {
+        for (auto& l : m->layers_) {
+          if (l.linear && l.ssm_in.data != nullptr &&
+              l.ssm_in.type == core::GgmlType::kQ8_0 &&
+              l.ssm_in.rows == 16 * npu->n() && l.ssm_in.cols == npu->k()) {
+            std::vector<int> ids;
+            for (std::uint32_t i = 0; i < 16; ++i) {
+              const int id = npu->NewBuffer(npu->BBytes(), &npu_error);
+              if (id < 0)
+                break;
+              NpuEncodeWeights(l.ssm_in.data, l.ssm_in.cols,
+                               static_cast<std::uint32_t>(i) * npu->n(),
+                               npu->n(), npu->k(), 0, npu->k(), npu->Device(id),
+                               nullptr);
+              ids.push_back(id);
+              staged += npu->BBytes();
+            }
+            if (hipDeviceSynchronize() != hipSuccess)
+              ids.clear();
+            for (int id : ids)
+              npu->FinalizeWeights(id);
+            if (ids.size() == 16) {
+              l.npu_ssm_all = std::move(ids);
+              ++whole_layers;
+            }
+          }
+        }
+        for (auto& l : m->layers_) {
+          if (!l.linear && l.attn_qkv.data != nullptr &&
+              l.attn_qkv.type == core::GgmlType::kQ8_0 &&
+              l.attn_qkv.rows == 13 * npu->n() && l.attn_qkv.cols == npu->k()) {
+            std::vector<int> ids;
+            for (std::uint32_t i = 0; i < 13; ++i) {
+              const int id = npu->NewBuffer(npu->BBytes(), &npu_error);
+              if (id < 0)
+                break;
+              NpuEncodeWeights(l.attn_qkv.data, l.attn_qkv.cols,
+                               static_cast<std::uint32_t>(i) * npu->n(),
+                               npu->n(), npu->k(), 0, npu->k(), npu->Device(id),
+                               nullptr);
+              ids.push_back(id);
+              staged += npu->BBytes();
+            }
+            if (hipDeviceSynchronize() != hipSuccess)
+              ids.clear();
+            for (int id : ids)
+              npu->FinalizeWeights(id);
+            if (ids.size() == 13) {
+              l.npu_qkv_all = std::move(ids);
+              ++whole_layers;
+            }
+          }
+        }
+      }
+      if (hipDeviceSynchronize() != hipSuccess) {
+        if (error_msg != nullptr) {
+          *error_msg = "NPU weight staging failed";
+        }
+        return nullptr;
+      }
+      std::fprintf(stderr, "NPU: z projection of %u layers, %.2f GiB staged\n",
+                   layers_on,
+                   static_cast<double>(staged) / (1024.0 * 1024.0 * 1024.0));
+      if (layers_on != 0 || whole_layers != 0) {
+        m->npu_ = std::move(npu);
+      }
+    }
+  }
+#endif
   return m;
 }
 

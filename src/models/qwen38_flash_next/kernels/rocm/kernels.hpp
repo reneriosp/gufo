@@ -309,7 +309,7 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
                      std::uint32_t channels, std::uint32_t kernel,
                      hipStream_t stream, std::uint32_t checkpoint_tokens = 0,
                      hipStream_t z_stream = nullptr,
-                     hipEvent_t z_start = nullptr);
+                     hipEvent_t z_start = nullptr, bool skip_z = false);
 
 /// Routed expert GEMMs. RoutedCompact sorts the (token, slot) assignments
 /// by expert into `rows_token`/`rows_slot` (RoutedCompactRows(slots,
@@ -702,6 +702,55 @@ std::uint32_t MtpCandidateWorkspaceSize(std::uint32_t vocab);
 void MtpTopCandidates(const float* logits, std::uint32_t* ids,
                       std::uint32_t* scratch_ids, float* scores,
                       std::uint32_t vocab, hipStream_t stream);
+
+/// NPU staging for the block-float GEMM kernel (see kernels.hip.cpp). Buffers
+/// hold 9 bytes per 8 values. Activations: tokens (a multiple of 128) rows of
+/// F16 at pitch ldx, K columns [k_offset, k_offset + k_slice), zero past
+/// k_valid. Weights: Q8_0 rows [row0, row0 + cols) of a K = k_total matrix.
+/// Output: tokens x cols decoded into out (pitch out_pitch) from column col0;
+/// with valid_cols only the first valid_cols columns of the slice are written.
+void NpuEncodeActivations(const __half* x, std::size_t ldx,
+                          std::uint32_t tokens, std::uint32_t k_slice,
+                          std::uint32_t k_offset, std::uint32_t k_valid,
+                          void* dst, hipStream_t stream, bool residual = false);
+void NpuEncodeWeights(const void* q8, std::uint32_t k_total, std::uint32_t row0,
+                      std::uint32_t cols, std::uint32_t k_slice,
+                      std::uint32_t k_offset, std::uint32_t k_valid, void* dst,
+                      hipStream_t stream);
+/// Weights from a quantized GGUF tensor of `type` (a core::GgmlType value) with
+/// rows of k_total elements; otherwise as NpuEncodeWeights.
+void NpuEncodeWeightsQuant(const void* weights, std::uint32_t type,
+                           std::uint32_t k_total, std::uint32_t row0,
+                           std::uint32_t cols, std::uint32_t k_slice,
+                           std::uint32_t k_offset, std::uint32_t k_valid,
+                           void* dst, hipStream_t stream);
+/// Re-encodes `rows` rows of k weights (any K-quant or IQ `type`, a
+/// core::GgmlType value) as Q8_0 into dst (rows * k / 32 * 34 bytes).
+void RequantToQ8_0(const void* src, std::uint32_t type, std::uint32_t k,
+                   std::size_t rows, void* dst, hipStream_t stream);
+void NpuSwiglu(const void* gate, const void* up, const void* gate_lo,
+               const void* up_lo, __half* out, std::uint32_t tokens,
+               std::uint32_t cols, std::uint32_t valid_cols, hipStream_t stream,
+               std::size_t out_pitch = 0, std::uint32_t out_col0 = 0);
+void NpuDecodeOutput(const void* src, float* out, std::uint32_t tokens,
+                     std::uint32_t cols, std::size_t out_pitch,
+                     std::uint32_t col0, bool accumulate, hipStream_t stream,
+                     std::uint32_t valid_cols = 0);
+
+void NpuDecodeStreamRows(const std::uint8_t* const* streams,
+                         std::uint32_t stream_stride,
+                         std::uint32_t stream_tokens, float* out,
+                         std::uint32_t row0, std::uint32_t rows,
+                         std::uint32_t cols, std::size_t out_pitch,
+                         std::uint32_t col0, hipStream_t stream);
+
+/// Convolution of the QKV channels read from the NPU's C streams (see
+/// kernels.hip.cpp); `out` is [n_tokens][channels], history is not written.
+void SsmConv4Streams(const std::uint8_t* const* streams,
+                     std::uint32_t stream_stride, std::uint32_t stream_tokens,
+                     const float* w, const float* conv_state, float* out,
+                     std::uint32_t n_tokens, std::uint32_t channels,
+                     hipStream_t stream);
 
 }  // namespace gufo::models::qwen38_flash_next::rocm
 

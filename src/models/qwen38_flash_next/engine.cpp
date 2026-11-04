@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <gufo/ext/gguf_reader.hpp>
 #include <limits>
@@ -31,7 +32,22 @@ namespace {
 // activations stay cached. Each chunk's n-gram gather grows with it;
 // next-chunk prefetch overlaps that read. Prefill logits do not depend on
 // the chunk size (pre-budget queries always take the dense attention tiles).
-constexpr std::uint32_t kPrefillChunkTokens = 16384;
+constexpr std::uint32_t kDefaultPrefillChunkTokens = 16384;
+
+/// Tokens per prefill chunk. GUFO_PREFILL_CHUNK (at least 1024) overrides the
+/// default; the launcher sets 8192 when context x sessions leaves too little
+/// room for 16,384-row scratch plus the NPU's second bank. Two-bank NPU
+/// prefill needs chunks of at least two 8192-token banks.
+std::uint32_t PrefillChunkTokens() {
+  static const std::uint32_t tokens = [] {
+    if (const char* v = std::getenv("GUFO_PREFILL_CHUNK");
+        v != nullptr && std::atoi(v) >= 1024) {
+      return static_cast<std::uint32_t>(std::atoi(v));
+    }
+    return kDefaultPrefillChunkTokens;
+  }();
+  return tokens;
+}
 // A prompt ending this close past a chunk finishes in that chunk: a separate
 // tail pass costs about as much as this many more chunk rows.
 constexpr std::uint32_t kPrefillTailTokens = 128;
@@ -244,11 +260,11 @@ std::uint32_t Model::VocabSize() const noexcept {
 }
 
 std::uint32_t Model::PrefillCapacity() const noexcept {
-  return std::min(kPrefillChunkTokens, options_.max_context);
+  return std::min(PrefillChunkTokens(), options_.max_context);
 }
 
 std::uint32_t Model::PrefillThroughCapacity() const noexcept {
-  return std::min(kPrefillChunkTokens + kPrefillTailTokens,
+  return std::min(PrefillChunkTokens() + kPrefillTailTokens,
                   options_.max_context);
 }
 
@@ -732,6 +748,12 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
                 model_->config().head_dim, model_->config().compress_ratio)) {
       n = boundary - tokens_.size();
     }
+    // Two-bank prefill wants equal banks (a multiple of 8192 tokens): feed
+    // that multiple now and the remainder as its own chunk.
+    if (prefill && n > 8192 && n % 8192 != 0 && !checkpoint && !consume &&
+        exec.CanForwardPair(*session_, n / 8192 * 8192, 1, nullptr, nullptr)) {
+      n = n / 8192 * 8192;
+    }
     const auto chunk = tokens.subspan(off, n);
     if (MtpEnabled() && !tokens_.empty() &&
         !DraftCatchUp(chunk[0], false, error_msg)) {
@@ -754,8 +776,18 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
         rest.size() <= exec.max_batch() ? exec.max_batch()
                                         : model_->PrefillCapacity(),
         rest.size()));
-    if (!exec.Forward(*session_, chunk, 1, logits_.data(), mode, error_msg,
-                      capture.get(), next)) {
+    bool used_pair = false;
+    if (prefill && capture == nullptr) {
+      std::uint32_t pair_a = 0;
+      std::uint32_t pair_b = 0;
+      if (exec.CanForwardPair(*session_, n, 1, &pair_a, &pair_b)) {
+        if (!exec.ForwardPair(*session_, chunk, 1, logits_.data(), error_msg))
+          return false;
+        used_pair = true;
+      }
+    }
+    if (!used_pair && !exec.Forward(*session_, chunk, 1, logits_.data(), mode,
+                                    error_msg, capture.get(), next)) {
       return false;
     }
     const auto kept = capture && capture->tokens < n ? n - capture->tokens : n;

@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "src/models/qwen38_flash_next/kernels/rocm/npu_gemm.hpp"
 #include "src/models/qwen38_flash_next/weights.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
@@ -59,6 +60,8 @@ struct DeviceLayer {
       shexp_down;
   DeviceTensor nextn_enorm, nextn_hnorm, nextn_fc_embedding, nextn_fc_hidden;
   DeviceMixer nextn_head;
+  /// NPU weight buffer ids (ported from the fork); empty when the NPU is off.
+  std::vector<int> npu_z, npu_shexp, npu_ssm_all, npu_qkv_all;
 };
 
 /// The trunk (and optionally the MTP draft block) uploaded to the GPU. The
@@ -100,6 +103,12 @@ public:
                                    std::string* error_msg);
   const DeviceMixer& hc_head() const noexcept { return hc_head_; }
   const std::vector<DeviceLayer>& layers() const noexcept { return layers_; }
+  /// The NPU GEMM engine, or null when the NPU is not in use.
+  NpuGemm* npu() const noexcept { return npu_.get(); }
+  /// Instruction program and padded token count of an NPU group of `rows`
+  /// rows (see the fork's docs); -1 when only full groups are served.
+  int NpuProgramFor(std::uint32_t rows,
+                    std::uint32_t* run_tokens) const noexcept;
   [[nodiscard]] bool has_mtp() const noexcept { return has_mtp_; }
   const DeviceLayer& mtp() const noexcept { return mtp_; }
   [[nodiscard]] std::size_t resident_bytes() const noexcept { return bytes_; }
@@ -123,6 +132,9 @@ private:
   std::vector<std::int32_t> draft_specials_;
   DeviceMixer hc_head_;
   std::vector<DeviceLayer> layers_;
+  std::unique_ptr<NpuGemm> npu_;
+  int npu_m_program_[9]{-1, -1, -1, -1, -1, -1, -1, -1, 0};
+  bool npu_m_runtime_{false};
   DeviceLayer mtp_;
   bool has_mtp_{false};
   std::vector<void*> allocations_;

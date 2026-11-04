@@ -4,8 +4,10 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <gufo/ext/experimental/admission_query.hpp>
@@ -27,6 +29,22 @@
 
 namespace gufo::models::qwen38_flash_next::rocm {
 namespace {
+bool WholeNpuEnv() {
+  static const bool on = [] {
+    const char* v = std::getenv("GUFO_NPU_WHOLE");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+  }();
+  return on;
+}
+/// GUFO_TWO_BANK=1 enables two-bank prefill (needs GUFO_NPU_WHOLE=1).
+bool TwoBankEnv() {
+  static const bool on = [] {
+    const char* v = std::getenv("GUFO_TWO_BANK");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+  }();
+  return on;
+}
+constexpr std::uint32_t kNpuSlicesMax = 16;  ///< C buffers per NPU group
 
 using core::GgmlType;
 
@@ -953,6 +971,10 @@ void Session::Reset(bool reuse_mtp) {
 }
 
 Executor::~Executor() {
+  for (auto* table : npu_whole_table_) {
+    if (table != nullptr)
+      (void)hipFree(static_cast<void*>(table));
+  }
   // Readers write pinned staging memory; drain them before freeing it,
   // including when a forward failed before reaching PLE.
   if (ple_pending_ || prefetch_.pending) {
@@ -980,6 +1002,179 @@ Executor::~Executor() {
     qfn_mmq_release_stream(stream_);
     (void)hipStreamDestroy(stream_);
   }
+}
+
+bool Executor::AllocateScratch(std::size_t T, Scratch* out,
+                               std::string* error_msg) {
+  const Config& c = model_->config();
+  const DeviceModel& model = *model_;
+  const std::size_t hc_dim = c.HcDim();
+  const std::size_t hidden = c.hidden_size;
+  const std::size_t slots = T * c.num_experts_used;
+  auto& a = allocations_;
+  Scratch& s = *out;
+  auto f32 = [&](std::size_t n) { return Alloc<float>(a, n, error_msg); };
+  s.tokens = Alloc<std::int32_t>(a, T, error_msg);
+  s.x_half = Alloc<std::uint16_t>(a, T * model.max_half_cols(), error_msg);
+  for (void*& slot : s.x_q8) {
+    slot = Alloc<std::uint8_t>(
+        a,
+        qfn_mmq_q8_1_bytes(static_cast<int>(kVecBatch),
+                           static_cast<int>(model.max_q8_cols())),
+        error_msg);
+  }
+  const auto q8_1 = [&](std::size_t k) {
+    return Alloc<std::uint8_t>(
+        a, qfn_mmq_q8_1_bytes(static_cast<int>(kVecBatch), static_cast<int>(k)),
+        error_msg);
+  };
+  s.xn_q8_1 = q8_1(hc_dim);
+  s.lo_q8_1 = q8_1(c.hc_low_rank);
+  s.mixed_q8_1 = q8_1(hidden);
+  s.gdn_q8_1 = q8_1(c.SsmValueDim());
+  s.ctx_q8_1 = q8_1(c.AttentionQDim());
+  s.x_q8t =
+      Alloc<std::uint8_t>(a, Q8TiledBytes(T, model.max_q8_cols()), error_msg);
+  s.res = f32(T * hc_dim);
+  s.xn = f32(T * hc_dim);
+  s.xn_half = Alloc<__half>(a, T * hc_dim, error_msg);
+  s.xn_q8t = Alloc<std::uint8_t>(a, Q8TiledBytes(T, hc_dim), error_msg);
+  s.lo = f32(T * c.hc_low_rank);
+  s.mixed = f32(T * hidden);
+  s.inject = f32(T * c.hc_count * HcInjectParts(hidden));
+  s.block_out = f32(T * hidden);
+  s.hc_defer_w = f32(T * c.hc_count);
+  // HcMixQ8Fused's counters serve only the few-token decode path, never the
+  // wide prefill chunks of bank B, so the primary scratch set owns them.
+  if (out == &s_) {
+    hc_fused_state_ =
+        Alloc<std::uint8_t>(a, HcMixQ8FusedStateBytes(), error_msg);
+  }
+  mask_words_ = c.SparseMaskWords(context_capacity_);
+  const std::size_t linear_projection = std::max<std::size_t>(
+      c.SsmConvChannels() + c.SsmValueDim(), c.ple_layer >= 0 ? hc_dim : 0);
+  const std::size_t linear_floats =
+      T * (linear_projection + 2 * c.ssm_num_v_heads + 2 * c.SsmKeyDim() +
+           2 * c.SsmValueDim()) +
+      (T + c.ssm_conv_kernel) * c.SsmConvChannels();
+  const std::size_t attention_floats =
+      T *
+      (5 * c.AttentionQDim() + 4 * c.AttentionKvDim() +
+       c.indexer_heads * c.indexer_head_dim + c.indexer_head_dim + mask_words_);
+  const std::size_t expert_floats = slots * (2 * c.expert_ff + hidden);
+  // Linear/full attention and routed experts run sequentially on stream_.
+  // Their intermediates die before the next stage, including batched rows,
+  // MTP catch-up and the deferred MoE epilogue consumed by Combine. Keep
+  // stable addresses for graph replay without reserving all three stages.
+  float* const stage =
+      f32(std::max({linear_floats, attention_floats, expert_floats,
+                    T * (linear_projection + hc_dim)}));
+  if (stage == nullptr) {
+    return false;
+  }
+  // Mixer gates die before attention/experts start. PLE also uses this
+  // buffer as its key, so keep it beyond PLE's gated output at stage.
+  s.hc_gate = stage + T * linear_projection;
+  float* cursor = stage;
+  const auto take = [&](std::size_t count) {
+    float* result = cursor;
+    cursor += count;
+    return result;
+  };
+  // Stacked and separate SSM projections are mutually exclusive. MTP's
+  // projected embedding is consumed before attention and reuses this space.
+  s.qkvz = take(T * linear_projection);
+  s.qkv = s.qkvz;
+  s.z = s.qkvz != nullptr ? s.qkvz + T * c.SsmConvChannels() : nullptr;
+  s.alpha_beta = take(T * 2 * c.ssm_num_v_heads);
+  s.conv_scratch = take((T + c.ssm_conv_kernel) * c.SsmConvChannels());
+  s.qn = take(T * c.SsmKeyDim());
+  s.kn = take(T * c.SsmKeyDim());
+  s.gdn_raw = take(T * c.SsmValueDim());
+  s.gdn_out = take(T * c.SsmValueDim());
+  cursor = stage;
+  s.qg = take(T * (2 * c.AttentionQDim() + 2 * c.AttentionKvDim()));
+  s.q = take(T * c.AttentionQDim());
+  s.attn_gate = take(T * c.AttentionQDim());
+  s.k = take(T * c.AttentionKvDim());
+  s.v = take(T * c.AttentionKvDim());
+  s.iq = take(T * c.indexer_heads * c.indexer_head_dim);
+  s.ik = take(T * c.indexer_head_dim);
+  s.mask = reinterpret_cast<std::uint32_t*>(take(T * mask_words_));
+  s.ctx = take(T * c.AttentionQDim());
+  // Keep score/selection traffic near the device cache size. Captured
+  // verification still needs all its rows at the maximum context.
+  const std::size_t score_stride = std::size_t{mask_words_} * 32;
+  if (out == &s_)
+    select_score_floats_ =
+        std::max(kVecBatch * score_stride,
+                 std::min(std::size_t{5 * 1024 * 1024}, 512 * score_stride));
+  s.scores = f32(select_score_floats_);
+  s.attn_partials = f32(static_cast<std::size_t>(kVecBatch) * c.num_heads *
+                        kAttnSplits * (c.head_dim + 2));
+  s.attn_lists = Alloc<std::uint32_t>(
+      a, std::size_t{kVecBatch} * (c.indexer_top_k / c.compress_ratio),
+      error_msg);
+  s.attn_counts = Alloc<std::uint32_t>(a, kVecBatch, error_msg);
+  if (c.ple_layer >= 0) {
+    // PLE finishes before this layer's mixer/SSM. Its gate consumes key
+    // and query before normalization/convolution reuse those two buffers.
+    // The gated input stays separate until PleInject consumes both outputs.
+    s.ple_key = s.hc_gate;
+    s.ple_value = s.block_out;
+    s.ple_query = s.xn;
+    s.ple_gated = s.qkvz;
+    s.ple_norm = s.hc_gate;
+    s.ple_conv = s.xn;
+    s.ple_history_scratch =
+        f32(static_cast<std::size_t>(c.PleConvHistory()) * hc_dim);
+    // The quantizer reads each n-gram row once. On this UMA target it can
+    // consume the coherent reader buffer directly, without another device
+    // allocation or upload. Its address stays fixed for graph replay; the
+    // next-chunk prefetch uses separate storage until this forward finishes.
+    if (out == &s_) {
+      void* pinned = nullptr;
+      if (!Check(host_allocations_.Allocate(
+                     &pinned, T * c.PleEmbeddingDim() * sizeof(float),
+                     hipHostMallocMapped | hipHostMallocCoherent),
+                 "pinned n-gram buffer", error_msg)) {
+        return false;
+      }
+      host_emb_ = static_cast<float*>(pinned);
+      if (!Check(hipHostGetDevicePointer(reinterpret_cast<void**>(&s.ple_emb),
+                                         pinned, 0),
+                 "mapped n-gram buffer", error_msg)) {
+        return false;
+      }
+      host_rows_.resize(T * c.ple_heads);
+      if (ngram_)
+        ngram_->ReserveGather(T * c.ple_heads);
+    }
+  }
+  s.router = f32(T * (c.num_experts + 1));
+  s.ids = Alloc<std::int32_t>(a, slots, error_msg);
+  s.expert_counts = Alloc<std::uint32_t>(a, c.num_experts, error_msg);
+  {
+    const std::size_t compact = RoutedCompactRows(slots, c.num_experts);
+    s.routed_bounds = Alloc<std::int32_t>(a, c.num_experts + 1, error_msg);
+    s.routed_cursors = Alloc<std::int32_t>(a, c.num_experts, error_msg);
+    s.rows_token = Alloc<std::int32_t>(a, compact, error_msg);
+    s.rows_slot = Alloc<std::int32_t>(a, compact, error_msg);
+    s.routed_tiles =
+        Alloc<std::int32_t>(a, 3 * RoutedTileCapacity(slots, c), error_msg);
+  }
+  s.weights = f32(slots);
+  cursor = stage;
+  s.gate_e = take(slots * c.expert_ff);
+  s.up_e = take(slots * c.expert_ff);
+  s.down_e = take(slots * hidden);
+  s.shexp_gate = f32(T * c.shared_expert_ff);
+  s.shexp_up = f32(T * c.shared_expert_ff);
+  s.shexp_out = f32(T * hidden);
+  s.shexp_half = Alloc<__half>(a, T * c.shared_expert_ff, error_msg);
+  s.logits =
+      f32(static_cast<std::size_t>(options_.max_logit_rows) * c.vocab_size);
+  return true;
 }
 
 std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
@@ -1058,161 +1253,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   const std::size_t hidden = c.hidden_size;
   const std::size_t slots = T * c.num_experts_used;
   auto& a = e->allocations_;
-  Scratch& s = e->s_;
-  auto f32 = [&](std::size_t n) { return Alloc<float>(a, n, error_msg); };
-  s.tokens = Alloc<std::int32_t>(a, T, error_msg);
-  s.x_half = Alloc<std::uint16_t>(a, T * model.max_half_cols(), error_msg);
-  for (void*& slot : s.x_q8) {
-    slot = Alloc<std::uint8_t>(
-        a,
-        qfn_mmq_q8_1_bytes(static_cast<int>(kVecBatch),
-                           static_cast<int>(model.max_q8_cols())),
-        error_msg);
-  }
-  const auto q8_1 = [&](std::size_t k) {
-    return Alloc<std::uint8_t>(
-        a, qfn_mmq_q8_1_bytes(static_cast<int>(kVecBatch), static_cast<int>(k)),
-        error_msg);
-  };
-  s.xn_q8_1 = q8_1(hc_dim);
-  s.lo_q8_1 = q8_1(c.hc_low_rank);
-  s.mixed_q8_1 = q8_1(hidden);
-  s.gdn_q8_1 = q8_1(c.SsmValueDim());
-  s.ctx_q8_1 = q8_1(c.AttentionQDim());
-  s.x_q8t =
-      Alloc<std::uint8_t>(a, Q8TiledBytes(T, model.max_q8_cols()), error_msg);
-  s.res = f32(T * hc_dim);
-  s.xn = f32(T * hc_dim);
-  s.xn_half = Alloc<__half>(a, T * hc_dim, error_msg);
-  s.xn_q8t = Alloc<std::uint8_t>(a, Q8TiledBytes(T, hc_dim), error_msg);
-  s.lo = f32(T * c.hc_low_rank);
-  s.mixed = f32(T * hidden);
-  s.inject = f32(T * c.hc_count * HcInjectParts(hidden));
-  s.block_out = f32(T * hidden);
-  s.hc_defer_w = f32(T * c.hc_count);
-  e->hc_fused_state_ =
-      Alloc<std::uint8_t>(a, HcMixQ8FusedStateBytes(), error_msg);
-  e->mask_words_ = c.SparseMaskWords(e->context_capacity_);
-  const std::size_t linear_projection = std::max<std::size_t>(
-      c.SsmConvChannels() + c.SsmValueDim(), c.ple_layer >= 0 ? hc_dim : 0);
-  const std::size_t linear_floats =
-      T * (linear_projection + 2 * c.ssm_num_v_heads + 2 * c.SsmKeyDim() +
-           2 * c.SsmValueDim()) +
-      (T + c.ssm_conv_kernel) * c.SsmConvChannels();
-  const std::size_t attention_floats =
-      T * (5 * c.AttentionQDim() + 4 * c.AttentionKvDim() +
-           c.indexer_heads * c.indexer_head_dim + c.indexer_head_dim +
-           e->mask_words_);
-  const std::size_t expert_floats = slots * (2 * c.expert_ff + hidden);
-  // Linear/full attention and routed experts run sequentially on stream_.
-  // Their intermediates die before the next stage, including batched rows,
-  // MTP catch-up and the deferred MoE epilogue consumed by Combine. Keep
-  // stable addresses for graph replay without reserving all three stages.
-  float* const stage =
-      f32(std::max({linear_floats, attention_floats, expert_floats,
-                    T * (linear_projection + hc_dim)}));
-  if (stage == nullptr) {
+  if (!e->AllocateScratch(T, &e->s_, error_msg))
     return nullptr;
-  }
-  // Mixer gates die before attention/experts start. PLE also uses this
-  // buffer as its key, so keep it beyond PLE's gated output at stage.
-  s.hc_gate = stage + T * linear_projection;
-  float* cursor = stage;
-  const auto take = [&](std::size_t count) {
-    float* result = cursor;
-    cursor += count;
-    return result;
-  };
-  // Stacked and separate SSM projections are mutually exclusive. MTP's
-  // projected embedding is consumed before attention and reuses this space.
-  s.qkvz = take(T * linear_projection);
-  s.qkv = s.qkvz;
-  s.z = s.qkvz != nullptr ? s.qkvz + T * c.SsmConvChannels() : nullptr;
-  s.alpha_beta = take(T * 2 * c.ssm_num_v_heads);
-  s.conv_scratch = take((T + c.ssm_conv_kernel) * c.SsmConvChannels());
-  s.qn = take(T * c.SsmKeyDim());
-  s.kn = take(T * c.SsmKeyDim());
-  s.gdn_raw = take(T * c.SsmValueDim());
-  s.gdn_out = take(T * c.SsmValueDim());
-  cursor = stage;
-  s.qg = take(T * (2 * c.AttentionQDim() + 2 * c.AttentionKvDim()));
-  s.q = take(T * c.AttentionQDim());
-  s.attn_gate = take(T * c.AttentionQDim());
-  s.k = take(T * c.AttentionKvDim());
-  s.v = take(T * c.AttentionKvDim());
-  s.iq = take(T * c.indexer_heads * c.indexer_head_dim);
-  s.ik = take(T * c.indexer_head_dim);
-  s.mask = reinterpret_cast<std::uint32_t*>(take(T * e->mask_words_));
-  s.ctx = take(T * c.AttentionQDim());
-  // Keep score/selection traffic near the device cache size. Captured
-  // verification still needs all its rows at the maximum context.
-  const std::size_t score_stride = std::size_t{e->mask_words_} * 32;
-  e->select_score_floats_ =
-      std::max(kVecBatch * score_stride,
-               std::min(std::size_t{5 * 1024 * 1024}, 512 * score_stride));
-  s.scores = f32(e->select_score_floats_);
-  s.attn_partials = f32(static_cast<std::size_t>(kVecBatch) * c.num_heads *
-                        kAttnSplits * (c.head_dim + 2));
-  s.attn_lists = Alloc<std::uint32_t>(
-      a, std::size_t{kVecBatch} * (c.indexer_top_k / c.compress_ratio),
-      error_msg);
-  s.attn_counts = Alloc<std::uint32_t>(a, kVecBatch, error_msg);
-  if (c.ple_layer >= 0) {
-    // PLE finishes before this layer's mixer/SSM. Its gate consumes key
-    // and query before normalization/convolution reuse those two buffers.
-    // The gated input stays separate until PleInject consumes both outputs.
-    s.ple_key = s.hc_gate;
-    s.ple_value = s.block_out;
-    s.ple_query = s.xn;
-    s.ple_gated = s.qkvz;
-    s.ple_norm = s.hc_gate;
-    s.ple_conv = s.xn;
-    s.ple_history_scratch =
-        f32(static_cast<std::size_t>(c.PleConvHistory()) * hc_dim);
-    // The quantizer reads each n-gram row once. On this UMA target it can
-    // consume the coherent reader buffer directly, without another device
-    // allocation or upload. Its address stays fixed for graph replay; the
-    // next-chunk prefetch uses separate storage until this forward finishes.
-    void* pinned = nullptr;
-    if (!Check(e->host_allocations_.Allocate(
-                   &pinned, T * c.PleEmbeddingDim() * sizeof(float),
-                   hipHostMallocMapped | hipHostMallocCoherent),
-               "pinned n-gram buffer", error_msg)) {
-      return nullptr;
-    }
-    e->host_emb_ = static_cast<float*>(pinned);
-    if (!Check(hipHostGetDevicePointer(reinterpret_cast<void**>(&s.ple_emb),
-                                       pinned, 0),
-               "mapped n-gram buffer", error_msg)) {
-      return nullptr;
-    }
-    e->host_rows_.resize(T * c.ple_heads);
-    if (ngram)
-      ngram->ReserveGather(T * c.ple_heads);
-  }
-  s.router = f32(T * (c.num_experts + 1));
-  s.ids = Alloc<std::int32_t>(a, slots, error_msg);
-  s.expert_counts = Alloc<std::uint32_t>(a, c.num_experts, error_msg);
-  {
-    const std::size_t compact = RoutedCompactRows(slots, c.num_experts);
-    s.routed_bounds = Alloc<std::int32_t>(a, c.num_experts + 1, error_msg);
-    s.routed_cursors = Alloc<std::int32_t>(a, c.num_experts, error_msg);
-    s.rows_token = Alloc<std::int32_t>(a, compact, error_msg);
-    s.rows_slot = Alloc<std::int32_t>(a, compact, error_msg);
-    s.routed_tiles =
-        Alloc<std::int32_t>(a, 3 * RoutedTileCapacity(slots, c), error_msg);
-  }
-  s.weights = f32(slots);
-  cursor = stage;
-  s.gate_e = take(slots * c.expert_ff);
-  s.up_e = take(slots * c.expert_ff);
-  s.down_e = take(slots * hidden);
-  s.shexp_gate = f32(T * c.shared_expert_ff);
-  s.shexp_up = f32(T * c.shared_expert_ff);
-  s.shexp_out = f32(T * hidden);
-  s.shexp_half = Alloc<__half>(a, T * c.shared_expert_ff, error_msg);
-  s.logits =
-      f32(static_cast<std::size_t>(e->options_.max_logit_rows) * c.vocab_size);
+  Scratch& s = e->s_;
   {
     void* control = nullptr;
     void* tokens = nullptr;
@@ -1254,6 +1297,98 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->wide_mixer_ = c.hc_count == 4 && c.hidden_size % 32 == 0 &&
                    !model.layers().empty() &&
                    model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
+  if (NpuGemm* npu = model.npu(); npu != nullptr) {
+    std::string npu_error;
+    constexpr std::uint32_t kMaxGroups = 4;
+    const std::uint32_t groups = std::clamp<std::uint32_t>(
+        e->options_.max_batch / npu->tokens(), 1, kMaxGroups);
+    for (std::uint32_t g = 0; g < groups; ++g) {
+      const int a = npu->NewBuffer(npu->ABytes(), &npu_error);
+      const int a_lo = npu->NewBuffer(npu->ABytes(), &npu_error);
+      bool ok = a >= 0 && a_lo >= 0;
+      std::vector<int> cs;
+      for (std::uint32_t i = 0; i < kNpuSlicesMax && ok; ++i) {
+        const int id = npu->NewBuffer(npu->CBytes(), &npu_error);
+        ok = id >= 0;
+        cs.push_back(id);
+      }
+      if (!ok) {
+        e->npu_a_.clear();
+        e->npu_a_lo_.clear();
+        e->npu_c_.clear();
+        std::fprintf(stderr, "NPU buffers unavailable: %s\n",
+                     npu_error.c_str());
+        break;
+      }
+      e->npu_a_.push_back(a);
+      e->npu_a_lo_.push_back(a_lo);
+      e->npu_c_.insert(e->npu_c_.end(), cs.begin(), cs.end());
+    }
+  }
+  if (NpuGemm* npu = model.npu();
+      npu != nullptr && WholeNpuEnv() && TwoBankEnv()) {
+    std::string npu_error;
+    const std::uint32_t bank_rows = e->options_.max_batch / 2;
+    if (npu->tokens() != 0 && bank_rows >= npu->tokens()) {
+      const std::uint32_t groups =
+          std::clamp<std::uint32_t>(bank_rows / npu->tokens(), 1, 3);
+      bool ok = true;
+      for (std::size_t bank = 0; bank < 2 && ok; ++bank) {
+        for (std::uint32_t g = 0; g < groups && ok; ++g) {
+          const int a = npu->NewBuffer(npu->ABytes(), &npu_error);
+          ok = a >= 0;
+          if (!ok)
+            break;
+          e->npu_whole_a_[bank].push_back(a);
+          for (std::uint32_t i = 0; i < kNpuSlicesMax && ok; ++i) {
+            const int cid = npu->NewBuffer(npu->CBytes(), &npu_error);
+            ok = cid >= 0;
+            e->npu_whole_c_[bank].push_back(cid);
+          }
+        }
+      }
+      if (!ok) {
+        for (auto& v : e->npu_whole_a_)
+          v.clear();
+        for (auto& v : e->npu_whole_c_)
+          v.clear();
+        std::fprintf(stderr, "NPU two-bank buffers unavailable: %s\n",
+                     npu_error.c_str());
+      } else {
+        e->npu_whole_groups_ = groups;
+        e->npu_whole_enabled_ = true;
+        // Device tables of the C streams' GPU pointers, [group][16 slices].
+        for (std::size_t bank = 0; bank < 2 && e->npu_whole_enabled_; ++bank) {
+          std::vector<const std::uint8_t*> table;
+          for (const int cid : e->npu_whole_c_[bank]) {
+            table.push_back(
+                static_cast<const std::uint8_t*>(npu->Staged(nullptr, cid)));
+          }
+          const std::size_t bytes = table.size() * sizeof(table[0]);
+          void* dev = nullptr;
+          if (hipMalloc(&dev, bytes) == hipSuccess &&
+              hipMemcpy(dev, table.data(), bytes, hipMemcpyHostToDevice) ==
+                  hipSuccess) {
+            e->npu_whole_table_[bank] = static_cast<const std::uint8_t**>(dev);
+          } else {
+            if (dev != nullptr)
+              (void)hipFree(dev);
+            e->npu_whole_enabled_ = false;
+          }
+        }
+        // Allocate the second bank now: a failure here disables two-bank
+        // prefill instead of failing a request later.
+        if (e->npu_whole_enabled_) {
+          std::string bank_error;
+          if (!e->EnsureBankBScratch(&bank_error)) {
+            std::fprintf(stderr, "two-bank prefill disabled: %s\n",
+                         bank_error.c_str());
+            e->npu_whole_enabled_ = false;
+          }
+        }
+      }
+    }
+  }
   if (model.has_mtp()) {
     // The trunk's kept rows are session-owned. Its transient residual and
     // mixer buffers are free while MTP constructs its input. The split
@@ -2475,6 +2610,87 @@ bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
   return true;
 }
 
+namespace {
+/// Covers `n` rows with NPU groups: full groups of npu.tokens() rows and, with
+/// the runtime-M program loaded, one partial group run at a padded size. The
+/// padded rows are computed and decoded too, so the buffers must hold them.
+struct NpuGroupPlan {
+  std::uint32_t groups{0};
+  std::uint32_t full{0};
+  std::uint32_t last_rows{0};
+  std::uint32_t last_run{0};
+  int last_program{0};
+  std::uint32_t Rows(std::uint32_t g, std::uint32_t full_rows) const {
+    return g < full ? full_rows : last_rows;
+  }
+  std::uint32_t Run(std::uint32_t g, std::uint32_t full_rows) const {
+    return g < full ? full_rows : last_run;
+  }
+  int Program(std::uint32_t g) const { return g < full ? 0 : last_program; }
+};
+
+constexpr std::uint32_t kNpuPartialMinRows = 1024;
+
+/// Zeroes the F16 activation rows between the last valid row and the padded
+/// end of a partial group, so the NPU never reads stale data.
+void ZeroNpuPadding(void* x_half, const NpuGroupPlan& plan,
+                    std::uint32_t group_tokens, std::uint32_t n,
+                    std::uint32_t cols, hipStream_t stream) {
+  const std::uint32_t end = plan.full * group_tokens + plan.last_run;
+  if (plan.last_rows == 0 || end <= n) {
+    return;
+  }
+  (void)hipMemsetAsync(static_cast<__half*>(x_half) + std::size_t{n} * cols, 0,
+                       std::size_t{end - n} * cols * sizeof(__half), stream);
+}
+
+bool PlanNpuGroups(const DeviceModel& model, const NpuGemm& npu,
+                   std::uint32_t n, std::uint32_t capacity_rows,
+                   std::size_t buffers, NpuGroupPlan* plan) {
+  const std::uint32_t group = npu.tokens();
+  *plan = {};
+  plan->full = n / group;
+  plan->last_rows = n % group;
+  plan->groups = plan->full + (plan->last_rows != 0 ? 1 : 0);
+  if (plan->groups == 0 || plan->groups > buffers) {
+    return false;
+  }
+  if (plan->last_rows != 0) {
+    if (n < kNpuPartialMinRows) {
+      return false;
+    }
+    plan->last_program = model.NpuProgramFor(plan->last_rows, &plan->last_run);
+    if (plan->last_program < 0 ||
+        plan->full * group + plan->last_run > capacity_rows) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// GUFO_NPU_WARMUP_MS=N keeps the NPU out of the first N ms of each burst of
+/// prefill work (a burst starts after 1.5 s without a linear-attention layer),
+/// so the GPU's idle-to-full power and bandwidth step happens alone.
+bool NpuWarm() {
+  static const long warmup_ms = [] {
+    const char* v = std::getenv("GUFO_NPU_WARMUP_MS");
+    return v != nullptr ? std::atol(v) : 0L;
+  }();
+  if (warmup_ms <= 0) {
+    return true;
+  }
+  static std::atomic<std::int64_t> last_call{0};
+  static std::atomic<std::int64_t> burst_start{0};
+  const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                       .count();
+  if (now - last_call.exchange(now) > 1500) {
+    burst_start.store(now);
+  }
+  return now - burst_start.load() >= warmup_ms;
+}
+}  // namespace
+
 bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                                const float* x, float* out,
                                std::uint32_t n_tokens, bool speculative,
@@ -2482,6 +2698,9 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                                bool project_output,
                                GdnCheckpoint checkpoint) const {
   const Config& c = config();
+  // A prepared NPU projection already wrote s_.qkvz (two-bank prefill).
+  const bool npu_ssm = npu_ssm_ready_;
+  npu_ssm_ready_ = false;
   const std::uint32_t channels = c.SsmConvChannels();
   const float* qkv = s_.qkv;
   const float* z = s_.z;
@@ -2502,20 +2721,71 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
   if (!l.ssm_in.empty()) {
     // Wide prefill convolves QKV in the projection's LDS tile. The raw
     // boundary rows remain available for the rolling history update.
-    if (!projections_ready && !speculative && WidePrefill(n_tokens) &&
-        n_tokens <= options_.max_batch && DenseF16Route(l.ssm_in, n_tokens)) {
+    if (!projections_ready && !npu_ssm && !speculative &&
+        WidePrefill(n_tokens) && n_tokens <= options_.max_batch &&
+        DenseF16Route(l.ssm_in, n_tokens)) {
       PrepareHalfInput(x, n_tokens, l.ssm_in.cols);
       // The Z rows feed only the output norm: the side stream computes them
       // beside the convolution boundary, the alpha/beta GEMM and the
       // recurrence; the epilogue waits for them before it reads z. With the
       // shared-expert overlap on ROCm 10.1: pp512 1,287 -> 1,330 tok/s,
       // pp2048 and pp4096 within 1 %.
-      convolved = DenseF16SsmGemm(
-          l.ssm_in.data, static_cast<const __half*>(s_.x_half),
-          l.ssm_conv1d.f32(), s.conv_state, s_.qkvz, s_.conv_scratch, n_tokens,
-          l.ssm_in.rows, l.ssm_in.cols, channels, c.ssm_conv_kernel, stream_,
-          checkpoint.tokens, side_stream_, side_start_);
-      if (convolved) {
+      // NPU offload (ported from the fork): the NPU computes the z rows (the
+      // tail of the stacked projection) while the GPU computes the QKV rows.
+      NpuGemm* npu = model_->npu();
+      NpuGroupPlan plan;
+      bool npu_used = false;
+      if (npu != nullptr && npu->Healthy() && !npu_a_.empty() &&
+          !l.npu_z.empty() && l.ssm_in.cols == npu->k() &&
+          l.ssm_in.rows == channels + l.npu_z.size() * npu->n() &&
+          PlanNpuGroups(*model_, *npu, n_tokens, options_.max_batch,
+                        npu_a_.size(), &plan) &&
+          NpuWarm()) {
+        const std::uint32_t group_tokens = npu->tokens();
+        ZeroNpuPadding(s_.x_half, plan, group_tokens, n_tokens, l.ssm_in.cols,
+                       stream_);
+        for (std::uint32_t g = 0; g < plan.groups; ++g) {
+          NpuEncodeActivations(
+              static_cast<const __half*>(s_.x_half) +
+                  static_cast<std::size_t>(g) * group_tokens * l.ssm_in.cols,
+              l.ssm_in.cols, plan.Run(g, group_tokens), npu->k(), 0, npu->k(),
+              npu->Device(npu_a_[g]), stream_);
+          npu->Submit(
+              stream_, npu_a_[g], l.npu_z.data(),
+              npu_c_.data() + static_cast<std::size_t>(g) * kNpuSlicesMax,
+              static_cast<int>(l.npu_z.size()), plan.Program(g));
+        }
+        convolved = DenseF16SsmGemm(
+            l.ssm_in.data, static_cast<const __half*>(s_.x_half),
+            l.ssm_conv1d.f32(), s.conv_state, s_.qkvz, s_.conv_scratch,
+            n_tokens, l.ssm_in.rows, l.ssm_in.cols, channels, c.ssm_conv_kernel,
+            stream_, checkpoint.tokens, nullptr, nullptr, /*skip_z=*/true);
+        npu->Wait(stream_);
+        if (convolved) {
+          for (std::uint32_t g = 0; g < plan.groups; ++g) {
+            for (std::size_t i = 0; i < l.npu_z.size(); ++i) {
+              NpuDecodeOutput(
+                  npu->Staged(
+                      stream_,
+                      npu_c_[static_cast<std::size_t>(g) * kNpuSlicesMax + i]),
+                  s_.qkvz + channels +
+                      static_cast<std::size_t>(g) * group_tokens *
+                          l.ssm_in.rows,
+                  plan.Run(g, group_tokens), npu->n(), l.ssm_in.rows,
+                  static_cast<std::uint32_t>(i) * npu->n(), false, stream_);
+            }
+          }
+          npu_used = true;
+        }
+      }
+      if (!npu_used) {
+        convolved = DenseF16SsmGemm(
+            l.ssm_in.data, static_cast<const __half*>(s_.x_half),
+            l.ssm_conv1d.f32(), s.conv_state, s_.qkvz, s_.conv_scratch,
+            n_tokens, l.ssm_in.rows, l.ssm_in.cols, channels, c.ssm_conv_kernel,
+            stream_, checkpoint.tokens, side_stream_, side_start_);
+      }
+      if (convolved && !npu_used) {
         if (!Check(hipEventRecord(side_done_, side_stream_), "side stream join",
                    error_msg)) {
           (void)hipStreamSynchronize(side_stream_);
@@ -2525,9 +2795,40 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
         z_join.event = side_done_;
       }
     }
-    if (!projections_ready && !convolved &&
+    if (!projections_ready && !npu_ssm && !convolved &&
         !Dense(l.ssm_in, x, s_.qkvz, n_tokens, error_msg)) {
       return false;
+    }
+    if (npu_ssm) {
+      // Prepared NPU projection: convolve the QKV channels from the streams,
+      // decode the last kernel-1 raw rows (the history update reads them) and
+      // the z rows.
+      NpuGemm* npu = model_->npu();
+      const std::uint32_t stride = l.ssm_in.rows;
+      SsmConv4Streams(npu_table_, kNpuSlicesMax, npu_group_tokens_,
+                      l.ssm_conv1d.f32(), s.conv_state, s_.conv_scratch,
+                      n_tokens, channels, stream_);
+      const std::uint32_t tail =
+          std::min<std::uint32_t>(n_tokens, c.ssm_conv_kernel - 1);
+      NpuDecodeStreamRows(
+          npu_table_, kNpuSlicesMax, npu_group_tokens_,
+          s_.qkvz + static_cast<std::size_t>(n_tokens - tail) * stride,
+          n_tokens - tail, tail, channels, stride, 0, stream_);
+      const std::uint32_t groups =
+          (n_tokens + npu_group_tokens_ - 1) / npu_group_tokens_;
+      for (std::uint32_t g = 0; g < groups; ++g) {
+        for (std::uint32_t i = 10; i < 16; ++i) {
+          NpuDecodeOutput(
+              npu->Staged(
+                  stream_,
+                  npu_c_ids_[static_cast<std::size_t>(g) * kNpuSlicesMax + i]),
+              s_.qkvz + channels +
+                  static_cast<std::size_t>(g) * npu_group_tokens_ * stride,
+              std::min(npu_group_tokens_, n_tokens - g * npu_group_tokens_),
+              npu->n(), stride, (i - 10) * npu->n(), false, stream_);
+        }
+      }
+      convolved = true;
     }
     qkv = s_.qkvz;
     z = s_.qkvz + channels;
@@ -2620,10 +2921,13 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   const std::uint32_t kv_row = c.AttentionKvDim();
   const std::uint32_t index_capacity =
       IndexerCapacity(c, options_.max_batch, max_context);
+  // A prepared NPU projection already wrote s_.qg (two-bank prefill).
+  const bool npu_qkv = npu_qkv_ready_;
+  npu_qkv_ready_ = false;
   bool prepared = false;
   if (!l.attn_qkv.empty()) {
     const bool fused_projection =
-        !projections_ready && WidePrefill(n_tokens) &&
+        !projections_ready && !npu_qkv && WidePrefill(n_tokens) &&
         n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
         l.attn_qkv.rows == 13312 && l.attn_qkv.cols == 2560 &&
         c.num_heads == 24 && c.num_kv_heads == 2 && c.head_dim == 256 &&
@@ -2640,7 +2944,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
         return false;
       }
     } else {
-      if (!projections_ready &&
+      if (!projections_ready && !npu_qkv &&
           !Dense(l.attn_qkv, x, s_.qg, n_tokens, error_msg)) {
         return false;
       }
@@ -2846,10 +3150,54 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   // Only the Q8_0 shared expert overlaps: its kernels take stream_, while
   // the BF16, F16 and F32 routes go through BLAS handles bound to the main
   // stream.
-  const bool overlap = ExpertMatrixRows(n_tokens) && !last_only &&
-                       l.shexp_gate.type == GgmlType::kQ8_0 &&
-                       l.shexp_up.type == GgmlType::kQ8_0 &&
-                       l.shexp_down.type == GgmlType::kQ8_0;
+  // The gate and up projections of the shared expert can run on the NPU
+  // (ported from the fork): queued here, finished after the routed experts,
+  // which hide the NPU run. The epilogue must be deferred to the combine that
+  // follows (WMMA experts, block_out), because the NPU result is folded in
+  // only after MoeExperts returns.
+  NpuGemm* npu = model_->npu();
+  std::uint32_t npu_shexp_groups = 0;
+  std::uint64_t npu_shexp_ticket = 0;
+  NpuGroupPlan shexp_plan;
+  if (npu != nullptr && npu->Healthy() && !npu_a_.empty() &&
+      npu_a_lo_.size() == npu_a_.size() && l.npu_shexp.size() == 2 &&
+      !last_only && n_tokens >= 1024 && n_tokens <= options_.max_batch &&
+      ExpertMatrixRows(n_tokens) && WmmaExperts(l, n_tokens) &&
+      out == s_.block_out && l.shexp_up.cols == npu->k() &&
+      l.shexp_up.rows <= npu->n() && l.shexp_up.rows == l.shexp_gate.rows &&
+      PlanNpuGroups(*model_, *npu, n_tokens, options_.max_batch, npu_a_.size(),
+                    &shexp_plan) &&
+      l.shexp_down.type == GgmlType::kQ8_0 &&
+      DenseF16Route(l.shexp_down, n_tokens) && NpuWarm()) {
+    PrepareHalfInput(x, n_tokens, l.shexp_up.cols);
+    const std::uint32_t group_tokens = npu->tokens();
+    ZeroNpuPadding(s_.x_half, shexp_plan, group_tokens, n_tokens,
+                   l.shexp_up.cols, stream_);
+    for (std::uint32_t g = 0; g < shexp_plan.groups; ++g) {
+      const auto* rows =
+          static_cast<const __half*>(s_.x_half) +
+          static_cast<std::size_t>(g) * group_tokens * l.shexp_up.cols;
+      const std::size_t c0 = static_cast<std::size_t>(g) * kNpuSlicesMax;
+      NpuEncodeActivations(rows, l.shexp_up.cols,
+                           shexp_plan.Run(g, group_tokens), npu->k(), 0,
+                           npu->k(), npu->Device(npu_a_[g]), stream_);
+      npu->Submit(stream_, npu_a_[g], l.npu_shexp.data(), npu_c_.data() + c0, 2,
+                  shexp_plan.Program(g));
+      // The residual of the first encoding runs as a second pass.
+      NpuEncodeActivations(rows, l.shexp_up.cols,
+                           shexp_plan.Run(g, group_tokens), npu->k(), 0,
+                           npu->k(), npu->Device(npu_a_lo_[g]), stream_, true);
+      npu->Submit(stream_, npu_a_lo_[g], l.npu_shexp.data(),
+                  npu_c_.data() + c0 + 2, 2, shexp_plan.Program(g));
+    }
+    npu_shexp_groups = shexp_plan.groups;
+    npu_shexp_ticket = npu->Ticket();
+  }
+  const bool overlap =
+      npu_shexp_groups != 0 || (ExpertMatrixRows(n_tokens) && !last_only &&
+                                l.shexp_gate.type == GgmlType::kQ8_0 &&
+                                l.shexp_up.type == GgmlType::kQ8_0 &&
+                                l.shexp_down.type == GgmlType::kQ8_0);
   const hipStream_t main = stream_;
   if (overlap) {
     if (!Check(hipEventRecord(side_start_, main), "side stream fork",
@@ -2862,6 +3210,34 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   }
   const auto shared_expert = [&] {
     shexp_half_ready_ = false;
+    if (npu_shexp_groups != 0) {
+      // NPU result: SwiGLU of the two passes, then the down projection, all on
+      // the side stream beside the routed experts (stream_ is the side stream
+      // here). The NPU run was submitted before the fork.
+      if (!npu->Wait(stream_, npu_shexp_ticket)) {
+        AssignError(error_msg, "NPU shared expert wait failed");
+        return false;
+      }
+      const std::uint32_t group_tokens = npu->tokens();
+      const std::uint32_t ff = l.shexp_up.rows;
+      for (std::uint32_t g = 0; g < npu_shexp_groups; ++g) {
+        const std::size_t c0 = static_cast<std::size_t>(g) * kNpuSlicesMax;
+        NpuSwiglu(
+            npu->Staged(stream_, npu_c_[c0]),
+            npu->Staged(stream_, npu_c_[c0 + 1]),
+            npu->Staged(stream_, npu_c_[c0 + 2]),
+            npu->Staged(stream_, npu_c_[c0 + 3]),
+            s_.shexp_half + static_cast<std::size_t>(g) * group_tokens * ff,
+            shexp_plan.Run(g, group_tokens), npu->n(), ff, stream_);
+      }
+      if (!DenseF16Gemm(l.shexp_down.data, s_.shexp_half, s_.shexp_out,
+                        n_tokens, l.shexp_down.rows, l.shexp_down.cols,
+                        stream_)) {
+        AssignError(error_msg, "shared expert F16 GEMM failed");
+        return false;
+      }
+      return true;
+    }
     if (!GatedDense(l.shexp_up, l.shexp_gate, x, s_.shexp_up, n_tokens,
                     &l.shexp_down, error_msg)) {
       return false;
@@ -3245,12 +3621,20 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   // synchronize below and need no additional wait.
   struct PinnedInputGuard {
     hipStream_t stream;
+    NpuGemm* npu;
     bool completed{false};
     ~PinnedInputGuard() {
-      if (!completed)
+      if (!completed) {
+        if (npu != nullptr)
+          (void)npu->Wait(stream);
         (void)hipStreamSynchronize(stream);
+      }
     }
-  } pinned_inputs{stream_};
+  } pinned_inputs{stream_, model_->npu()};
+  npu_ssm_ready_ = false;
+  npu_qkv_ready_ = false;
+  const bool npu_ok_at_start =
+      model_->npu() != nullptr && model_->npu()->Healthy();
   // Start the disk rows before protecting checkpoint rows, which can commit
   // device pages: layer 0 alone cannot hide the whole read.
   if (session.continuation_hooks_) {
@@ -3336,6 +3720,11 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   if (!Run(session, key, graph, body, error_msg)) {
     return false;
   }
+  if (npu_ok_at_start && !model_->npu()->Healthy()) {
+    // The failed NPU released its waits and the GPU read garbage: discard.
+    AssignError(error_msg, "the NPU failed during prefill; chunk discarded");
+    return false;
+  }
   if (n_logits > 0 && logits != nullptr) {
     std::copy_n(logits_host_, static_cast<std::size_t>(n_logits) * c.vocab_size,
                 logits);
@@ -3397,8 +3786,14 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            l.linear && DenseF16Route(l.ssm_in, n) &&
                            l.ssm_alpha_beta.type == GgmlType::kF16 &&
                            l.ssm_alpha_beta.cols == l.ssm_in.cols;
-    if (!HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject, n, error_msg,
-               half_only)) {
+    // A prepared layer's mixer input was produced (and sent to the NPU) ahead.
+    const bool prepared_layer =
+        prepared_npu_.valid && prepared_npu_.layer == il;
+    if (!prepared_layer && !HcMix(l.hc_attn, s_.res, normed, s_.mixed,
+                                  s_.inject, n, error_msg, half_only)) {
+      return false;
+    }
+    if (prepared_layer && !FinishPreparedNpu(l, n, error_msg)) {
       return false;
     }
     // The last target layer's query outputs have no later cache consumer.
@@ -3535,6 +3930,450 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       return false;
     }
   }
+  return true;
+}
+
+void Executor::SaveCache(BankCache* b) const {
+  b->moe_pending = moe_pending_;
+  b->defer_residual = defer_residual_;
+  b->res_deferred = res_deferred_;
+  b->shexp_half_ready = shexp_half_ready_;
+  b->q8t_src = q8t_src_;
+  b->q8t_rows = q8t_rows_;
+  b->q8t_cols = q8t_cols_;
+  b->half_src = half_src_;
+  b->half_rows = half_rows_;
+  b->half_cols = half_cols_;
+  b->half_bf16 = half_bf16_;
+  b->xn_half = xn_half_;
+  b->inject_parts = inject_parts_;
+  b->inject_fused = inject_fused_;
+  b->q8_slot = q8_slot_;
+  b->xn_q8_ready = xn_q8_ready_;
+  b->mixed_q8_ready = mixed_q8_ready_;
+}
+
+void Executor::LoadCache(const BankCache& b) const {
+  moe_pending_ = b.moe_pending;
+  defer_residual_ = b.defer_residual;
+  res_deferred_ = b.res_deferred;
+  shexp_half_ready_ = b.shexp_half_ready;
+  q8t_src_ = b.q8t_src;
+  q8t_rows_ = b.q8t_rows;
+  q8t_cols_ = b.q8t_cols;
+  half_src_ = b.half_src;
+  half_rows_ = b.half_rows;
+  half_cols_ = b.half_cols;
+  half_bf16_ = b.half_bf16;
+  xn_half_ = b.xn_half;
+  inject_parts_ = b.inject_parts;
+  inject_fused_ = b.inject_fused;
+  q8_slot_ = b.q8_slot;
+  xn_q8_ready_ = b.xn_q8_ready;
+  mixed_q8_ready_ = b.mixed_q8_ready;
+}
+
+void Executor::SetScratchHost(const Scratch& scratch, Session::Control* control,
+                              std::int32_t* tokens) {
+  UseScratch(scratch);
+  control_host_ = control;
+  tokens_host_ = tokens;
+}
+
+bool Executor::EnsureBankBScratch(std::string* error_msg) {
+  if (bank_b_allocated_)
+    return true;
+  const std::size_t T = options_.max_batch / 2;
+  if (T == 0) {
+    AssignError(error_msg, "two-bank scratch requires max_batch >= 2");
+    return false;
+  }
+  if (!AllocateScratch(T, &bank_b_scratch_, error_msg))
+    return false;
+  // The pinned n-gram rows are shared: each bank consumes them in its own
+  // prefix, one bank after the other, with a synchronization in between.
+  bank_b_scratch_.ple_emb = s_.ple_emb;
+  const Scratch& b = bank_b_scratch_;
+  if (b.res == nullptr || b.mixed == nullptr || b.qkvz == nullptr ||
+      b.qg == nullptr || b.x_half == nullptr || b.tokens == nullptr ||
+      b.logits == nullptr) {
+    AssignError(error_msg, "two-bank scratch allocation failed");
+    return false;
+  }
+  void* control = nullptr;
+  void* tokens = nullptr;
+  if (!Check(host_allocations_.Allocate(&control, sizeof(Session::Control)),
+             "pinned bank B control buffer", error_msg) ||
+      !Check(host_allocations_.Allocate(&tokens, T * sizeof(std::int32_t)),
+             "pinned bank B token buffer", error_msg))
+    return false;
+  bank_b_control_host_ = static_cast<Session::Control*>(control);
+  bank_b_tokens_host_ = static_cast<std::int32_t*>(tokens);
+  bank_b_allocated_ = true;
+  return true;
+}
+
+bool Executor::FinishPreparedNpu(const DeviceLayer& l, std::uint32_t n,
+                                 std::string* error_msg) const {
+  NpuGemm* npu = model_->npu();
+  const PreparedNpu p = prepared_npu_;
+  prepared_npu_.valid = false;
+  if (npu == nullptr || !p.valid || !npu->Wait(stream_, p.ticket)) {
+    AssignError(error_msg, "NPU projection wait failed");
+    return false;
+  }
+  const std::uint32_t group_tokens = npu->tokens();
+  if (p.linear) {
+    // The linear layer convolves straight from the streams and decodes only
+    // the boundary rows and the z rows itself.
+    npu_table_ = p.table;
+    npu_c_ids_ = p.c_ids;
+    npu_group_tokens_ = group_tokens;
+    npu_ssm_ready_ = true;
+    return true;
+  }
+  const std::uint32_t pitch = p.linear ? l.ssm_in.rows : l.attn_qkv.rows;
+  float* dst = p.linear ? s_.qkvz : s_.qg;
+  for (std::uint32_t g = 0; g < p.groups; ++g) {
+    for (std::uint32_t i = 0; i < p.slices; ++i) {
+      NpuDecodeOutput(
+          npu->Staged(stream_,
+                      p.c_ids[static_cast<std::size_t>(g) * kNpuSlicesMax + i]),
+          dst + static_cast<std::size_t>(g) * group_tokens * pitch,
+          std::min(group_tokens, n - g * group_tokens), npu->n(), pitch,
+          i * npu->n(), false, stream_);
+    }
+  }
+  (p.linear ? npu_ssm_ready_ : npu_qkv_ready_) = true;
+  return true;
+}
+
+namespace {
+bool PairDebug() {
+  static const bool on = std::getenv("GUFO_NPU_DEBUG") != nullptr;
+  return on;
+}
+bool PairDeclined(int reason) {
+  if (PairDebug())
+    std::fprintf(stderr, "[two-bank] declined (reason %d)\n", reason);
+  return false;
+}
+}  // namespace
+
+bool Executor::CanForwardPair(const Session& session, std::size_t n,
+                              std::uint32_t n_logits, std::uint32_t* n_a,
+                              std::uint32_t* n_b) const {
+  if (!TwoBankEnv() || !npu_whole_enabled_ || !bank_b_allocated_)
+    return PairDeclined(1);
+  NpuGemm* npu = model_->npu();
+  if (npu == nullptr || !npu->Healthy() || npu->tokens() == 0 ||
+      npu->n() != 1024)
+    return PairDeclined(2);
+  const Config& c = config();
+  // Two equal banks, each a whole number of NPU groups.
+  if (n < 8192 || n % 8192 != 0 || n > options_.max_batch)
+    return PairDeclined(3);
+  const auto a = static_cast<std::uint32_t>(n / 2);
+  const auto b = static_cast<std::uint32_t>(n) - a;
+  if (a % npu->tokens() != 0 || a / npu->tokens() > npu_whole_groups_ ||
+      b > options_.max_batch / 2)
+    return PairDeclined(4);
+  if (session.owner_ != this || session.position_ + n > session.max_context_)
+    return PairDeclined(5);
+  const auto prefix = session.VisionLayout().PrefixLength();
+  if (prefix != 0 && session.position_ < prefix)
+    return PairDeclined(6);
+  if (session.mtp_enabled_ && session.mtp_.position != session.position_)
+    return PairDeclined(7);
+  if (n_logits > b || n_logits > options_.max_logit_rows)
+    return PairDeclined(8);
+  const std::uint32_t first_last =
+      c.ple_layer >= 0 ? static_cast<std::uint32_t>(c.ple_layer) + 1 : 1;
+  if (first_last >= c.num_layers || a <= kVecBatch)
+    return PairDeclined(9);
+  const auto& layers = model_->layers();
+  for (std::uint32_t il = first_last; il < c.num_layers; ++il) {
+    const DeviceLayer& l = layers[il];
+    if (l.linear) {
+      if (l.npu_ssm_all.size() != 16 || l.ssm_in.cols != npu->k() ||
+          l.ssm_in.rows != 16 * npu->n() ||
+          l.ssm_in.cols > model_->max_half_cols())
+        return PairDeclined(10);
+    } else if (l.npu_qkv_all.size() != 13 || l.attn_qkv.cols != npu->k() ||
+               l.attn_qkv.rows != 13 * npu->n() ||
+               l.attn_qkv.cols > model_->max_half_cols()) {
+      return PairDeclined(11);
+    }
+  }
+  if (n_a != nullptr)
+    *n_a = a;
+  if (n_b != nullptr)
+    *n_b = b;
+  return true;
+}
+
+bool Executor::ForwardPair(Session& session,
+                           std::span<const std::int32_t> tokens,
+                           std::uint32_t n_logits, float* logits,
+                           std::string* error_msg) {
+  std::uint32_t nA = 0;
+  std::uint32_t nB = 0;
+  if (!CanForwardPair(session, tokens.size(), n_logits, &nA, &nB)) {
+    AssignError(error_msg, "two-bank prefill is not available for this chunk");
+    return false;
+  }
+  const Config& c = config();
+  const auto n = static_cast<std::uint32_t>(tokens.size());
+  if (PairDebug())
+    std::fprintf(stderr, "[two-bank] ForwardPair %u + %u tokens\n", nA, nB);
+  for (auto t : tokens) {
+    if (t < 0 || static_cast<std::uint32_t>(t) >= c.vocab_size) {
+      AssignError(error_msg, "token out of range");
+      return false;
+    }
+  }
+  if (!session.CheckCancellation(error_msg) || !EnsureBankBScratch(error_msg))
+    return false;
+
+  PrefillPhase phase(true);
+  const Scratch primary_scratch = s_;
+  Session::Control* const primary_control = control_host_;
+  std::int32_t* const primary_tokens = tokens_host_;
+  struct RestoreScratch {
+    Executor* executor;
+    Scratch scratch;
+    Session::Control* control;
+    std::int32_t* tokens;
+    ~RestoreScratch() {
+      executor->SetScratchHost(scratch, control, tokens);
+      executor->prepared_npu_.valid = false;
+      executor->npu_ssm_ready_ = false;
+      executor->npu_qkv_ready_ = false;
+    }
+  } restore{this, primary_scratch, primary_control, primary_tokens};
+  struct PinnedInputGuard {
+    hipStream_t stream;
+    NpuGemm* npu;
+    bool completed{false};
+    ~PinnedInputGuard() {
+      if (!completed) {
+        // Let queued NPU runs finish before the buffers can be reused.
+        if (npu != nullptr)
+          (void)npu->Wait(stream);
+        (void)hipStreamSynchronize(stream);
+      }
+    }
+  } pinned_inputs{stream_, model_->npu()};
+
+  npu_ssm_ready_ = false;
+  npu_qkv_ready_ = false;
+  selected_logits_ = nullptr;
+  DropReadyQ8();
+  const std::uint32_t start_pos = session.position_;
+  if (c.ple_layer >= 0 && ngram_ == nullptr) {
+    AssignError(error_msg, "n-gram table is not open");
+    return false;
+  }
+  if (session.continuation_hooks_) {
+    const std::uint32_t end = start_pos + n;
+    session.continuation_hooks_->BeforeWrite(
+        false, start_pos, end, session.blocks_,
+        end > c.indexer_top_k ? end / c.compress_ratio : session.blocks_);
+  }
+  const auto ngram_before = session.ngram_;
+  try {
+    session.PreserveSnapshots(session.position_, session.mtp_.position);
+  } catch (...) {
+    (void)WaitPle(nullptr);
+    session.ngram_ = ngram_before;
+    throw;
+  }
+  ++session.mutation_epoch_;
+  session.spec_base_ = start_pos;
+  session.spec_tokens_ = 0;
+
+  const std::uint32_t b_start = start_pos + nA;
+  const auto positions = [&](std::uint32_t start, std::uint32_t count,
+                             std::uint32_t prev_blocks, bool* sparse,
+                             std::uint32_t* complete, std::uint32_t* pool) {
+    *sparse = c.compress_ratio > 0 && start + count > c.indexer_top_k;
+    *complete = c.compress_ratio > 0 ? (start + count) / c.compress_ratio : 0;
+    *pool = *sparse && *complete > prev_blocks ? *complete - prev_blocks : 0;
+  };
+  bool sparse[2];
+  std::uint32_t complete[2];
+  std::uint32_t pool[2];
+  positions(start_pos, nA, session.blocks_, &sparse[0], &complete[0], &pool[0]);
+  const std::uint32_t blocks_after_a =
+      sparse[0] ? complete[0] : session.blocks_;
+  positions(b_start, nB, blocks_after_a, &sparse[1], &complete[1], &pool[1]);
+  const std::uint32_t blocks_after_b = sparse[1] ? complete[1] : blocks_after_a;
+
+  const std::span<const std::int32_t> bank_tokens[2] = {tokens.first(nA),
+                                                        tokens.subspan(nA)};
+  const std::uint32_t count[2] = {nA, nB};
+  const std::uint32_t start[2] = {start_pos, b_start};
+  const Scratch* const scratch[2] = {&primary_scratch, &bank_b_scratch_};
+  Session::Control* const control[2] = {primary_control, bank_b_control_host_};
+  std::int32_t* const host_tokens[2] = {primary_tokens, bank_b_tokens_host_};
+  // Pinned inputs the launched work reads: one set per bank.
+  std::copy(bank_tokens[0].begin(), bank_tokens[0].end(), primary_tokens);
+  std::copy(bank_tokens[1].begin(), bank_tokens[1].end(), bank_b_tokens_host_);
+  primary_control->position = start_pos;
+  primary_control->blocks = session.blocks_;
+  bank_b_control_host_->position = b_start;
+  bank_b_control_host_->blocks = blocks_after_a;
+  for (Session::Control* ctl : control) {
+    ctl->mtp_position = session.mtp_.position;
+    ctl->mtp_blocks = session.mtp_.blocks;
+    ctl->hidden_row = -1;
+  }
+
+  BankCache cache[2]{};
+  PreparedNpu prepared[2]{};
+  const std::uint32_t first_last =
+      c.ple_layer >= 0 ? static_cast<std::uint32_t>(c.ple_layer) + 1 : 1;
+  const auto& layers = model_->layers();
+  NpuGemm* npu = model_->npu();
+
+  // Runs layers [first, last) of one bank. Layer 0 uploads the control block
+  // and tokens itself; later ranges re-upload the bank's control block.
+  const auto bank_body = [&](int bank, std::uint32_t first, std::uint32_t last,
+                             std::uint32_t out_logits, bool download) -> bool {
+    SetScratchHost(*scratch[bank], control[bank], host_tokens[bank]);
+    LoadCache(cache[bank]);
+    if (first != 0 && !Check(hipMemcpyAsync(session.control_, control[bank],
+                                            sizeof(Session::Control),
+                                            hipMemcpyHostToDevice, stream_),
+                             "control upload", error_msg))
+      return false;
+    prepared_npu_ = prepared[bank];
+    const bool ok = ForwardBody(session, count[bank], out_logits, download,
+                                false, sparse[bank], start[bank], pool[bank],
+                                first, last, error_msg, nullptr, false);
+    prepared_npu_.valid = false;
+    prepared[bank].valid = false;
+    SaveCache(&cache[bank]);
+    return ok;
+  };
+
+  // Mixes the layer's input, sends the whole projection to the NPU and
+  // records the ticket; the layer finishes it when it runs.
+  const auto prefetch = [&](int bank, std::uint32_t il) -> bool {
+    SetScratchHost(*scratch[bank], control[bank], host_tokens[bank]);
+    LoadCache(cache[bank]);
+    const DeviceLayer& l = layers[il];
+    const std::uint32_t rows = count[bank];
+    const DeviceTensor& w = l.linear ? l.ssm_in : l.attn_qkv;
+    const bool half_only = WidePrefill(rows) && rows <= options_.max_batch &&
+                           l.linear && DenseF16Route(l.ssm_in, rows) &&
+                           l.ssm_alpha_beta.type == GgmlType::kF16 &&
+                           l.ssm_alpha_beta.cols == l.ssm_in.cols;
+    // The previous layer's combine left the next mixer's norm in xn.
+    if (!HcMix(l.hc_attn, s_.res, !c.IsPleLayer(il), s_.mixed, s_.inject, rows,
+               error_msg, half_only))
+      return false;
+    PrepareHalfInput(s_.mixed, rows, w.cols);
+    const std::uint32_t group_tokens = npu->tokens();
+    const std::uint32_t groups = rows / group_tokens;
+    const std::uint32_t slices = l.linear ? 16U : 13U;
+    const int* weight_ids =
+        l.linear ? l.npu_ssm_all.data() : l.npu_qkv_all.data();
+    const int* a_ids = npu_whole_a_[bank].data();
+    const int* c_ids = npu_whole_c_[bank].data();
+    for (std::uint32_t g = 0; g < groups; ++g) {
+      NpuEncodeActivations(
+          static_cast<const __half*>(s_.x_half) +
+              static_cast<std::size_t>(g) * group_tokens * w.cols,
+          w.cols, group_tokens, npu->k(), 0, npu->k(), npu->Device(a_ids[g]),
+          stream_);
+      if (!npu->Submit(stream_, a_ids[g], weight_ids,
+                       c_ids + static_cast<std::size_t>(g) * kNpuSlicesMax,
+                       static_cast<int>(slices))) {
+        AssignError(error_msg, "NPU projection submit failed");
+        return false;
+      }
+    }
+    prepared[bank] = {true,
+                      l.linear,
+                      il,
+                      groups,
+                      slices,
+                      c_ids,
+                      npu_whole_table_[bank],
+                      npu->Ticket()};
+    SaveCache(&cache[bank]);
+    return true;
+  };
+
+  try {
+    // Prefix layers (through the PLE layer) run one bank after the other.
+    for (int bank = 0; bank < 2; ++bank) {
+      if (c.ple_layer >= 0 &&
+          !PleFetch(session, bank_tokens[bank], false, error_msg))
+        return false;
+      if (!bank_body(bank, 0, first_last, 0, false))
+        return false;
+      // Only the prefix consumes the single-buffered PLE staging rows.
+      if (!Check(hipStreamSynchronize(stream_), "two-bank prefix", error_msg))
+        return false;
+    }
+    for (int bank = 0; bank < 2; ++bank) {
+      if (!prefetch(bank, first_last))
+        return false;
+    }
+    for (std::uint32_t il = first_last; il < c.num_layers; ++il) {
+      const bool last_layer = il + 1 == c.num_layers;
+      for (int bank = 0; bank < 2; ++bank) {
+        const bool final_bank = bank == 1;
+        if (!bank_body(bank, il, il + 1,
+                       final_bank && last_layer ? n_logits : 0,
+                       final_bank && last_layer && logits != nullptr))
+          return false;
+        if (!last_layer && !prefetch(bank, il + 1))
+          return false;
+      }
+    }
+  } catch (...) {
+    (void)hipStreamSynchronize(stream_);
+    throw;
+  }
+  if (!Check(hipStreamSynchronize(stream_), "two-bank forward", error_msg))
+    return false;
+  // A timed-out or failed NPU run releases its waits, so the GPU would have
+  // consumed garbage without noticing: discard the chunk instead.
+  if (!npu->Healthy()) {
+    AssignError(error_msg, "the NPU failed during prefill; chunk discarded");
+    return false;
+  }
+  if (n_logits > 0 && logits != nullptr) {
+    std::copy_n(logits_host_, static_cast<std::size_t>(n_logits) * c.vocab_size,
+                logits);
+  }
+
+  restore.executor->SetScratchHost(primary_scratch, primary_control,
+                                   primary_tokens);
+  session.position_ += n;
+  if (sparse[0] || sparse[1]) {
+    session.blocks_ = blocks_after_b;
+  }
+  if (session.mtp_enabled_ && n > 1) {
+    // The drafter reads the whole chunk's trunk residual from the primary
+    // scratch: append bank B's rows after bank A's.
+    if (!Check(
+            hipMemcpyAsync(
+                primary_scratch.res + static_cast<std::size_t>(nA) * c.HcDim(),
+                bank_b_scratch_.res,
+                static_cast<std::size_t>(nB) * c.HcDim() * sizeof(float),
+                hipMemcpyDeviceToDevice, stream_),
+            "two-bank residual join", error_msg))
+      return false;
+    PrefillPhase draft_phase(false);
+    if (!MtpForward(session, tokens.subspan(1), 0, {.kv_only = true}, error_msg,
+                    s_.res))
+      return false;
+  }
+  pinned_inputs.completed = true;
   return true;
 }
 

@@ -67,6 +67,20 @@ if (ENGINE_ENABLE_HIP)
   target_link_libraries(gufo_qwen38_flash_next_mmq PUBLIC hip::host roc::hipblas)
 endif()
 
+# Optional: offload part of the wide-batch dense projections to the XDNA2 NPU
+# through XRT (ported from the mikealanni/gufo fork). Exactly one of the real
+# npu_gemm.cpp (NPU on) or the null-object npu_gemm_stub.cpp is built.
+option(GUFO_ENABLE_NPU "Offload dense prefill work to the XDNA2 NPU" OFF)
+set(QFN_NPU_SOURCE kernels/rocm/npu_gemm_stub.cpp)
+if(ENGINE_ENABLE_HIP AND GUFO_ENABLE_NPU)
+  set(GUFO_XRT_INCLUDE_DIR "" CACHE PATH "Directory holding xrt/xrt_bo.h")
+  set(GUFO_XRT_LIB_DIR "/opt/xilinx/xrt/lib" CACHE PATH "XRT runtime libraries")
+  if(NOT EXISTS "${GUFO_XRT_INCLUDE_DIR}/xrt/xrt_bo.h")
+    message(FATAL_ERROR "GUFO_ENABLE_NPU needs GUFO_XRT_INCLUDE_DIR with xrt/xrt_bo.h")
+  endif()
+  set(QFN_NPU_SOURCE kernels/rocm/npu_gemm.cpp)
+endif()
+
 gufo_extension_target(
   NAME gufo_qwen38_flash_next_hip
   SOURCES
@@ -75,6 +89,7 @@ gufo_extension_target(
     kernels/rocm/device_model.cpp
     kernels/rocm/executor.cpp
     kernels/rocm/batch.cpp
+    ${QFN_NPU_SOURCE}
     engine.cpp
     runner.cpp
     drivers.cpp
@@ -99,6 +114,12 @@ if(TARGET gufo_qwen38_flash_next_hip)
   set_source_files_properties(${QFN_ROCM_DIR}/w8a8_wave64.hip
     PROPERTIES COMPILE_OPTIONS "-mwavefrontsize64")
   target_compile_definitions(gufo_qwen38_flash_next_hip PRIVATE QFN_ROCM_BUILD=1)
+  if(GUFO_ENABLE_NPU)
+    target_include_directories(gufo_qwen38_flash_next_hip PRIVATE ${GUFO_XRT_INCLUDE_DIR})
+    target_compile_definitions(gufo_qwen38_flash_next_hip PUBLIC GUFO_NPU=1)
+    target_link_libraries(gufo_qwen38_flash_next_hip PUBLIC
+      ${GUFO_XRT_LIB_DIR}/libxrt_coreutil.so.2 ${GUFO_XRT_LIB_DIR}/libxrt_core.so.2)
+  endif()
   target_compile_options(gufo_qwen38_flash_next_hip PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O2>
     $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-command-line-argument>)

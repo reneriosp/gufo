@@ -5,6 +5,7 @@
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -268,6 +269,17 @@ public:
       std::uint32_t rollback_depth) const noexcept;
   [[nodiscard]] std::size_t DeferredScratchBytes() const;
 
+  /// Two-bank prefill (ported from the fork): two equal halves of a wide
+  /// prompt chunk run layer by layer in lock-step, so the NPU computes one
+  /// half's projections while the GPU runs the other half's layer.
+  [[nodiscard]] bool CanForwardPair(const Session& session, std::size_t n,
+                                    std::uint32_t n_logits, std::uint32_t* n_a,
+                                    std::uint32_t* n_b) const;
+  [[nodiscard]] bool ForwardPair(Session& session,
+                                 std::span<const std::int32_t> tokens,
+                                 std::uint32_t n_logits, float* logits,
+                                 std::string* error_msg);
+
   enum class ForwardMode { kDecode, kVerify, kPrefill };
   [[nodiscard]] std::unique_ptr<PrefillCheckpoint> MakePrefillCheckpoint(
       Session& session, std::span<const std::int32_t> tokens,
@@ -439,6 +451,11 @@ public:
   [[nodiscard]] bool has_mtp() const noexcept { return model_->has_mtp(); }
 
 private:
+  /// NPU offload buffers (ported from the fork): one A buffer per 4096-token
+  /// group of a chunk and kNpuSlicesMax C buffers per group.
+  std::vector<int> npu_a_;
+  std::vector<int> npu_a_lo_;  ///< residual-pass activations (shared expert)
+  std::vector<int> npu_c_;
   Executor() = default;
 
   /// Visits every device region of a snapshot in payload order with
@@ -772,6 +789,8 @@ private:
     std::vector<std::int32_t> tokens;
     std::vector<float> rows;
   };
+  [[nodiscard]] bool AllocateScratch(std::size_t T, Scratch* out,
+                                     std::string* error_msg);
   mutable PlePrefetch prefetch_;
   mutable std::span<const std::int32_t> prefetch_next_;
   // Pinned host staging the launched (or captured) work reads and writes.
@@ -841,6 +860,65 @@ private:
   };
   mutable PendingCombine pending_combine_;
   void* hc_fused_state_{nullptr};  ///< HcMixQ8Fused's counters (zeroed)
+
+  // ---- Two-bank NPU prefill (ported from the fork) ----
+  /// An NPU projection submitted ahead of its layer (see PrepareNpuLayer).
+  struct PreparedNpu {
+    bool valid{false};
+    bool linear{false};
+    std::uint32_t layer{0};
+    std::uint32_t groups{0};
+    std::uint32_t slices{0};
+    const int* c_ids{nullptr};
+    const std::uint8_t* const* table{nullptr};  ///< device table of C streams
+    std::uint64_t ticket{0};
+  };
+  /// Everything one bank leaves behind between layers that the next layer of
+  /// the same bank reads (the other bank's layers run in between).
+  struct BankCache {
+    bool moe_pending{false};
+    bool defer_residual{false};
+    bool res_deferred{false};
+    bool shexp_half_ready{false};
+    const float* q8t_src{nullptr};
+    std::uint32_t q8t_rows{0};
+    std::size_t q8t_cols{0};
+    const float* half_src{nullptr};
+    std::uint32_t half_rows{0};
+    std::size_t half_cols{0};
+    bool half_bf16{false};
+    bool xn_half{false};
+    std::uint32_t inject_parts{1};
+    const float* inject_fused{nullptr};
+    unsigned q8_slot{0};
+    ReadyRows xn_q8_ready;
+    ReadyRows mixed_q8_ready;
+  };
+  void SaveCache(BankCache* cache) const;
+  void LoadCache(const BankCache& cache) const;
+  void SetScratchHost(const Scratch& scratch, Session::Control* control,
+                      std::int32_t* tokens);
+  [[nodiscard]] bool EnsureBankBScratch(std::string* error_msg);
+  /// Waits for a prepared NPU projection and decodes it into the layer's
+  /// projection buffer, so the layer skips its own projection.
+  [[nodiscard]] bool FinishPreparedNpu(const DeviceLayer& l, std::uint32_t n,
+                                       std::string* error_msg) const;
+  mutable PreparedNpu prepared_npu_;
+  mutable bool npu_ssm_ready_{false};
+  mutable bool npu_qkv_ready_{false};
+  /// C-stream table and group size of the prepared linear projection.
+  mutable const std::uint8_t* const* npu_table_{nullptr};
+  mutable const int* npu_c_ids_{nullptr};
+  mutable std::uint32_t npu_group_tokens_{0};
+  std::array<const std::uint8_t**, 2> npu_whole_table_{};
+  Scratch bank_b_scratch_{};
+  bool bank_b_allocated_{false};
+  Session::Control* bank_b_control_host_{nullptr};
+  std::int32_t* bank_b_tokens_host_{nullptr};
+  std::array<std::vector<int>, 2> npu_whole_a_{};
+  std::array<std::vector<int>, 2> npu_whole_c_{};
+  std::uint32_t npu_whole_groups_{0};
+  bool npu_whole_enabled_{false};
 };
 
 }  // namespace gufo::models::qwen38_flash_next::rocm
