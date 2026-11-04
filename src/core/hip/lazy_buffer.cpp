@@ -8,6 +8,8 @@
 #include <string>
 #include <string_view>
 
+#include "src/core/hip/admission_query.hpp"
+
 namespace gufo::hip {
 namespace {
 
@@ -165,20 +167,17 @@ bool LazyBuffer::EnsureMapped(std::size_t bytes, hipStream_t stream,
   const std::size_t first = mapped_chunks_;
   // Refuse before mapping anything if the pool would drop below the floor.
   {
-    std::size_t free_bytes = 0;
-    std::size_t total_bytes = 0;
     const std::size_t needed = (want_chunks - first) * chunk_;
     const std::size_t floor = LazyBufferSettings::Active().floor_bytes;
-    const bool info_ok = hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess;
-#ifdef _WIN32
-    // On Windows the device heap reads 0 free once the weights are loaded
-    // (the driver oversubscribes it), so 0 means "unknown", not "full". A
-    // mapping the driver cannot back still fails below and is refused.
-    const bool free_known = info_ok && free_bytes != 0;
-#else
-    const bool free_known = info_ok;
-#endif
-    if (free_known && (free_bytes < needed || free_bytes - needed < floor)) {
+    // The same reading the admission checks use. On a Windows iGPU the device
+    // heap reads 0 free once the weights are loaded, so HIP's figure alone
+    // would refuse every page; the OS video-memory budget left (capped by the
+    // host RAM available) is used there. Elsewhere it is HIP's figure.
+    const auto memory = QueryAdmissionMemory(kSnapshotHostMarginBytes);
+    const std::size_t free_bytes =
+        memory.has_value() ? static_cast<std::size_t>(memory->free_bytes) : 0;
+    if (memory.has_value() &&
+        (free_bytes < needed || free_bytes - needed < floor)) {
       if (error != nullptr) {
         *error = "only " + std::to_string(free_bytes >> 20) +
                  " MiB of device memory is free, and a page needs " +
