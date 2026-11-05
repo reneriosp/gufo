@@ -169,8 +169,16 @@ bool LazyBuffer::EnsureMapped(std::size_t bytes, hipStream_t stream,
     std::size_t total_bytes = 0;
     const std::size_t needed = (want_chunks - first) * chunk_;
     const std::size_t floor = LazyBufferSettings::Active().floor_bytes;
-    if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess &&
-        (free_bytes < needed || free_bytes - needed < floor)) {
+    const bool info_ok = hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess;
+#ifdef _WIN32
+    // On Windows the device heap reads 0 free once the weights are loaded
+    // (the driver oversubscribes it), so 0 means "unknown", not "full". A
+    // mapping the driver cannot back still fails below and is refused.
+    const bool free_known = info_ok && free_bytes != 0;
+#else
+    const bool free_known = info_ok;
+#endif
+    if (free_known && (free_bytes < needed || free_bytes - needed < floor)) {
       if (error != nullptr) {
         *error = "only " + std::to_string(free_bytes >> 20) +
                  " MiB of device memory is free, and a page needs " +
