@@ -100,6 +100,9 @@ public:
     [[nodiscard]] explicit operator bool() const noexcept;
     [[nodiscard]] std::uint64_t id() const noexcept;
     [[nodiscard]] TextRequestPhase phase() const noexcept;
+    /// SSE comment text for the stream keepalive while this request waits for
+    /// device memory or is suspended to make room for another; empty otherwise.
+    [[nodiscard]] std::string QueueComment() const;
 
     /// Consumes queued output pieces on the calling thread and waits for the
     /// scheduler-owned request to become terminal. Streaming requests report

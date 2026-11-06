@@ -145,6 +145,37 @@ std::string ChunkedBody(const std::string& response) {
 
 // `--trace` keeps what a text request carried in and out under the id the
 // logs name. Polls and other routes stay out.
+void TestQueueKeepaliveAndRetryAfter() {
+  RunningServer server(
+      {.sse_heartbeat_interval = std::chrono::milliseconds(5)});
+  const auto post = [&](std::string_view route, std::string_view body) {
+    return server.Send("POST " + std::string(route) + " HTTP/1.1\r\n" +
+                       "Content-Length: " + std::to_string(body.size()) +
+                       "\r\n\r\n" + std::string(body));
+  };
+  server.backend->admit = true;
+  server.backend->token_delay = std::chrono::milliseconds(40);
+  // A request that is waiting says so in its keepalive, with its place.
+  server.backend->queue_comment =
+      "queued: waiting for device memory position=2 eta_s=30";
+  const auto queued =
+      post("/v1/completions",
+           R"({"prompt":"queued-prompt","max_tokens":8,"stream":true})");
+  ExpectStatus(queued, 200);
+  assert(ChunkedBody(queued).find(
+             ": queued: waiting for device memory position=2 eta_s=30\n\n") !=
+         std::string::npos);
+  server.backend->queue_comment.clear();
+  server.backend->token_delay = std::chrono::milliseconds(0);
+  // A memory shortage carries its Retry-After estimate.
+  server.backend->failure = 9;
+  const auto refused =
+      post("/v1/completions", R"({"prompt":"too-big","max_tokens":8})");
+  ExpectStatus(refused, 503);
+  assert(refused.find("\r\nRetry-After: 7\r\n") != std::string::npos);
+  server.backend->failure = 0;
+}
+
 void TestContentTrace() {
   namespace fs = std::filesystem;
   using gufo::server::Trace;
@@ -3505,6 +3536,7 @@ int main() {
   // tint around the level tag.
   gufo::platform::SetEnv("NO_COLOR", "1");
   TestRequestLogging();
+  TestQueueKeepaliveAndRetryAfter();
   TestContentTrace();
   TestQuietTiersSuppressLifecycle();
   TestLogLevelFilter();

@@ -86,6 +86,9 @@ struct HttpResponse {
   /// bounded time, so failures before that return a real 5xx while
   /// keepalives still cover prefill and queue waits.
   bool defer_stream_headers{false};
+  /// Text of an SSE comment to send as the keepalive instead of a bare ping
+  /// (empty result = ping). Called from the heartbeat thread.
+  std::function<std::string()> keepalive_comment{};
 };
 
 using Handler =

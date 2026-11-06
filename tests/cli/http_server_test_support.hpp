@@ -37,10 +37,13 @@ class ProgressRequest final : public TextGenerationBackend::GenerationRequest {
 public:
   ProgressRequest(std::shared_ptr<GenerationRequest> inner,
                   std::vector<TextGenerationBackend::PromptProgress> progress,
-                  bool admit = false)
+                  bool admit = false, std::string queue_comment = {})
       : inner_(std::move(inner)),
         progress_(std::move(progress)),
-        admit_(admit) {}
+        admit_(admit),
+        queue_comment_(std::move(queue_comment)) {}
+
+  std::string QueueComment() const override { return queue_comment_; }
 
   TextGenerationBackend::Result Wait(
       const TextGenerationBackend::TokenCallback& on_token,
@@ -62,6 +65,7 @@ private:
   std::shared_ptr<GenerationRequest> inner_;
   std::vector<TextGenerationBackend::PromptProgress> progress_;
   bool admit_;
+  std::string queue_comment_;
 };
 
 class FakeBackend final : public TextGenerationBackend {
@@ -110,7 +114,7 @@ public:
             prompt, max_tokens, sampling, cancellation, stream, false,
             client_id, stop_sequences, return_progress, cache_prompt,
             cache_persist),
-        progress, admit.load());
+        progress, admit.load(), queue_comment);
   }
   std::shared_ptr<GenerationRequest> start_chat(
       const gufo::server::ChatRequest& request, std::size_t max_tokens,
@@ -119,7 +123,7 @@ public:
     return std::make_shared<ProgressRequest>(
         TextGenerationBackend::start_chat(request, max_tokens, sampling,
                                           cancellation, stream),
-        std::vector<PromptProgress>{}, admit.load());
+        std::vector<PromptProgress>{}, admit.load(), queue_comment);
   }
   SamplingDefaults sampling_defaults() const override { return defaults; }
   SamplingDefaults defaults;
@@ -186,6 +190,11 @@ public:
       throw std::runtime_error("unspecified launch failure");
     if (failure == 5)
       throw std::runtime_error("");
+    // Memory shortage with an estimate: the client is told when to retry.
+    if (failure == 9)
+      throw gufo::server::TextGenerationError(
+          gufo::server::TextGenerationErrorCode::kMemoryExhausted,
+          "no memory for this request right now", 7);
     Result result;
     if (wait_for_disconnect) {
       entered.release();
@@ -268,6 +277,8 @@ public:
   std::atomic<bool> admit{false};
   std::chrono::milliseconds token_delay{0};
   std::atomic<int> failure{0};
+  // What a waiting request reports as its stream keepalive (empty: a ping).
+  std::string queue_comment;
   std::atomic<bool> lost{false};
   std::string forced_stop_sequence;
   gufo::ReasoningOptions reasoning;

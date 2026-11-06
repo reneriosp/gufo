@@ -120,6 +120,8 @@ struct InferenceBackend::Impl {
 
     void Cancel() noexcept override { request_.Cancel(); }
 
+    std::string QueueComment() const override { return request_.QueueComment(); }
+
     ext::ReasoningMarkup ReasoningDelimiters() const override {
       return reasoning_;
     }

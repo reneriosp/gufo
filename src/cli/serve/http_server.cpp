@@ -956,6 +956,7 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
   const std::string model = RequestedModel(body, b);
   if (stream) {
     auto stream_log = std::make_shared<HttpResponse::StreamLog>();
+    auto keepalive = QueueKeepalive(generation);
     return {
         .status = 200,
         .reason = "OK",
@@ -1093,6 +1094,7 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
             },
         .stream_log = std::move(stream_log),
         .defer_stream_headers = !return_progress,
+        .keepalive_comment = std::move(keepalive),
     };
   }
 
@@ -2626,11 +2628,21 @@ void HttpServer::handle_connection(int client_fd,
                       last_write + options_.sse_heartbeat_interval) {
                 // SSE comments carry bytes without changing the API event
                 // stream.
-                connected = chunked ? SendChunk(client_fd, ": ping\n\n")
-                                    : SendAll(client_fd, ": ping\n\n");
+                std::string comment;
+                if (resp.keepalive_comment) {
+                  try {
+                    comment = resp.keepalive_comment();
+                  } catch (...) {
+                  }
+                }
+                const std::string beat =
+                    comment.empty() ? std::string(": ping\n\n")
+                                    : ": " + comment + "\n\n";
+                connected = chunked ? SendChunk(client_fd, beat)
+                                    : SendAll(client_fd, beat);
                 last_write = std::chrono::steady_clock::now();
                 if (traced && connected)
-                  traced_stream.append(": ping\n\n");
+                  traced_stream.append(beat);
               }
             }
           });
@@ -2693,7 +2705,7 @@ void HttpServer::handle_connection(int client_fd,
                             "server_error", exception.stable_code());
     resp.headers.emplace_back("X-Request-ID", req.request_id);
     if (exception.retryable()) {
-      resp.headers.emplace_back("Retry-After", "1");
+      resp.headers.emplace_back("Retry-After", exception.retry_after_header());
     }
     Logger::LogRequest(req.request_id, req.method, req.path,
                        response_started ? response_status : resp.status,

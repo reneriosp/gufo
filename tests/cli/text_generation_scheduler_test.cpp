@@ -3570,6 +3570,82 @@ void TestPreemptedRequestCanBeCancelled() {
   SetPreemptEnvironment(false);
 }
 
+// A request that waiting cannot help is refused at once with an estimate: every
+// running request is immune (no preemption allowed) and the soonest finish is
+// beyond the waiter's limit.
+void TestUnrescuableWaitIsRefusedAtOnceWithAnEstimate() {
+  SetPreemptEnvironment(true);
+  gufo::platform::SetEnv("GUFO_PAGED_KV_PREEMPT_MAX_PER_SESSION", "0");
+  gufo::platform::SetEnv("GUFO_PAGED_KV_PREEMPT_WAIT_SMALL_MS", "300");
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 1024;
+  control->snapshots = true;
+  control->reclaim_supported = true;
+  control->advance_delay = std::chrono::microseconds(2000);
+  control->refuse_memory = [&](std::size_t prompt_tokens) {
+    return prompt_tokens == 3;
+  };
+  auto scheduler = MakeScheduler(control, 3);
+  auto big = scheduler->Submit(BigPrompt(100), 800, 0.0F);
+  WaitForAdvances(control, 1, 20);
+  auto small = scheduler->Submit({2, 20, 30}, 4, 0.0F);
+  const auto started = std::chrono::steady_clock::now();
+  bool refused = false;
+  std::size_t retry_after = 0;
+  std::string comment_seen;
+  try {
+    (void)small.Wait();
+  } catch (const TextGenerationError& error) {
+    refused = error.code() == TextGenerationErrorCode::kMemoryExhausted;
+    retry_after = error.retry_after_seconds();
+  }
+  const auto waited = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - started)
+                          .count();
+  Expect(refused, "the unrescuable request is refused with memory_exhausted");
+  Expect(retry_after >= 1, "the refusal carries a Retry-After estimate");
+  Expect(waited < 1.0, "it is refused at once, not after its wait limit");
+  big.Cancel();
+  (void)big.Wait();
+  gufo::platform::SetEnv("GUFO_PAGED_KV_PREEMPT_MAX_PER_SESSION", "");
+  gufo::platform::SetEnv("GUFO_PAGED_KV_PREEMPT_WAIT_SMALL_MS", "");
+  SetPreemptEnvironment(false);
+}
+
+// While a request waits for memory its stream keepalive says so, with its
+// position in the queue.
+void TestWaitingRequestPublishesAKeepaliveComment() {
+  SetPreemptEnvironment(false);
+  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "20000");
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 1024;
+  control->snapshots = true;
+  control->advance_delay = std::chrono::microseconds(2000);
+  std::atomic<bool> big_done{false};
+  control->refuse_memory = [&](std::size_t prompt_tokens) {
+    return prompt_tokens == 3 && !big_done.load();
+  };
+  auto scheduler = MakeScheduler(control, 3);
+  auto big = scheduler->Submit(BigPrompt(100), 300, 0.0F);
+  WaitForAdvances(control, 1, 10);
+  auto small = scheduler->Submit({2, 20, 30}, 4, 0.0F);
+  std::string comment;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (comment.empty() && std::chrono::steady_clock::now() < deadline) {
+    comment = small.QueueComment();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  Expect(comment.find("waiting for device memory") != std::string::npos &&
+             comment.find("position=1") != std::string::npos,
+         "a request waiting for memory reports its position");
+  (void)big.Wait();
+  big_done = true;
+  (void)small.Wait();
+  Expect(small.QueueComment().empty(),
+         "the comment is empty once the request is running");
+  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "");
+}
+
 void TestMemoryWaitRetriesPrefill() {
   gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "5000");
   auto control = std::make_shared<FakeControl>();
@@ -3852,6 +3928,8 @@ int main() {
   TestPreemptionLetsASmallRequestOvertakeABigOne();
   TestWithoutPreemptionTheSmallRequestWaits();
   TestPreemptedRequestCanBeCancelled();
+  TestUnrescuableWaitIsRefusedAtOnceWithAnEstimate();
+  TestWaitingRequestPublishesAKeepaliveComment();
   TestMemoryWaitRetriesPrefill();
   TestMemoryWaitTimesOut();
   TestMemoryWaitDisabled();

@@ -141,6 +141,11 @@ struct ScheduledRequest {
   // The waiter that got memory freed for it: the others' retries stand back.
   bool hol_reserved{false};
   std::size_t victims_taken{0};
+  // Published for the stream keepalive (read from the HTTP thread): 0 not
+  // waiting, 1 waiting for device memory, 2 suspended for another request.
+  std::atomic<std::uint8_t> wait_kind{0};
+  std::atomic<std::uint32_t> wait_position{0};
+  std::atomic<double> wait_eta_ms{-1.0};
   std::optional<TextRunnerToken> preview_token;
   bool advance_pending{false};
   bool preview_stops{false};
@@ -1421,7 +1426,7 @@ struct TextGenerationScheduler::Impl {
   // scheduler to retry; false when it should fail with the original error
   // (not a memory refusal, waiting disabled, or the wait ran out).
   bool DeferForMemory(const std::shared_ptr<ScheduledRequest>& request,
-                      const std::exception_ptr& failure) {
+                      std::exception_ptr& failure) {
     if (memory_wait.count() <= 0 || failure == nullptr)
       return false;
     const auto limit = WaitLimitFor(*request);
@@ -1434,6 +1439,31 @@ struct TextGenerationScheduler::Impl {
       return false;
     }
     const auto now = Clock::now();
+    if (!request->memory_wait_start && preempt_config.enabled) {
+      // Refuse at once, with an estimate, a request that waiting cannot help:
+      // the soonest a running request frees memory is beyond its wait limit
+      // and nothing running could be preempted for it before that.
+      const double expected = ExpectedWaitMs();
+      const double limit_ms = static_cast<double>(limit.count());
+      if (expected < kUnknownMs / 2 && expected > limit_ms &&
+          !Rescuable(*request, limit_ms, now)) {
+        const auto seconds = static_cast<std::size_t>(std::ceil(expected / 1000.0));
+        Logger::Info(
+            "scheduler",
+            "event=memory_wait_refused request=" + std::to_string(request->id) +
+                " expected_wait_ms=" +
+                std::to_string(static_cast<long long>(expected)) +
+                " limit_ms=" + std::to_string(limit.count()));
+        failure = std::make_exception_ptr(TextGenerationError(
+            TextGenerationErrorCode::kMemoryExhausted,
+            "the server cannot free enough memory for this request within " +
+                std::to_string(limit.count() / 1000) +
+                " s (estimated wait " + std::to_string(seconds) +
+                " s); retry later",
+            seconds));
+        return false;
+      }
+    }
     if (!request->memory_wait_start) {
       request->memory_wait_start = now;
       Logger::Info(
@@ -1444,6 +1474,12 @@ struct TextGenerationScheduler::Impl {
     const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
         now - *request->memory_wait_start);
     if (waited >= limit) {
+      if (const double expected = ExpectedWaitMs(); expected < kUnknownMs / 2)
+        failure = std::make_exception_ptr(TextGenerationError(
+            TextGenerationErrorCode::kMemoryExhausted,
+            "the server does not have enough free memory for this request "
+            "right now; retry later",
+            static_cast<std::size_t>(std::ceil(expected / 1000.0))));
       Logger::Info(
           "scheduler",
           "event=memory_wait_timeout request=" + std::to_string(request->id) +
@@ -1526,6 +1562,7 @@ struct TextGenerationScheduler::Impl {
                   " retries=" + std::to_string(request->memory_retries));
           request->memory_wait_start.reset();
           request->hol_reserved = false;
+          request->wait_kind.store(0, std::memory_order_relaxed);
         }
         request->phase.store(TextRequestPhase::kDecodeReady,
                              std::memory_order_release);
@@ -1561,6 +1598,7 @@ struct TextGenerationScheduler::Impl {
                 " retries=" + std::to_string(request->memory_retries));
         request->memory_wait_start.reset();
         request->hol_reserved = false;
+          request->wait_kind.store(0, std::memory_order_relaxed);
       }
       const double step_ms =
           std::chrono::duration<double, std::milli>(Clock::now() - start)
@@ -1598,7 +1636,7 @@ struct TextGenerationScheduler::Impl {
                                              : TextRequestPhase::kPrefilling,
                            std::memory_order_release);
     } catch (...) {
-      const auto failure = std::current_exception();
+      auto failure = std::current_exception();
       if (!CompleteIfStopped(request) && !DeferForMemory(request, failure)) {
         CompleteFailure(request, failure);
       }
@@ -2318,6 +2356,78 @@ struct TextGenerationScheduler::Impl {
     return ms + static_cast<double>(left) / rate * 1000.0;
   }
 
+  // The soonest a running request is expected to free its memory (ms); huge
+  // when nothing running has a usable estimate.
+  [[nodiscard]] double ExpectedWaitMs() const {
+    double soonest = kUnknownMs;
+    for (const auto* queue : {resident_prefilling, resident_decoding}) {
+      if (queue == nullptr)
+        continue;
+      for (const auto& other : *queue)
+        if (!other->memory_wait_start && other->runner_request)
+          soonest = std::min(soonest, RemainingMs(*other));
+    }
+    return soonest;
+  }
+
+  // Whether some running request could be preempted for this one before its
+  // wait limit runs out (its priority keeps rising while it waits).
+  [[nodiscard]] bool Rescuable(const ScheduledRequest& waiter, double limit_ms,
+                               Clock::time_point now) const {
+    const double priority = preempt::WaiterPriority(
+        preempt_config, ClassOf(waiter),
+        ToMs(now - waiter.request_start) + limit_ms);
+    for (const auto* queue : {resident_prefilling, resident_decoding}) {
+      if (queue == nullptr)
+        continue;
+      for (const auto& other : *queue) {
+        if (other->memory_wait_start || !other->runner_request)
+          continue;
+        auto view = ViewOf(other, false, now);
+        view.safe_point = true;
+        view.remaining_ms = kUnknownMs;  // its finishing soon is not a rescue
+        if (preempt::Eligible(preempt_config, priority, view))
+          return true;
+      }
+    }
+    return false;
+  }
+
+  // What each waiting request's client is told by its stream keepalive.
+  void PublishWaitStatus(
+      const std::deque<std::shared_ptr<ScheduledRequest>>& prefilling) {
+    const auto now = Clock::now();
+    std::vector<ScheduledRequest*> waiters;
+    for (const auto& request : prefilling)
+      if (request->memory_wait_start && !IsTerminal(request))
+        waiters.push_back(request.get());
+    if (waiters.empty() && preempted.empty())
+      return;
+    const auto rank = [&](const ScheduledRequest* r) {
+      return preempt_config.enabled
+                 ? -preempt::WaiterPriority(preempt_config, ClassOf(*r),
+                                            ToMs(now - r->request_start))
+                 : static_cast<double>(r->id);
+    };
+    std::sort(waiters.begin(), waiters.end(),
+              [&](const auto* a, const auto* b) { return rank(a) < rank(b); });
+    const double expected = ExpectedWaitMs();
+    for (std::size_t i = 0; i < waiters.size(); ++i) {
+      waiters[i]->wait_position.store(static_cast<std::uint32_t>(i + 1),
+                                      std::memory_order_relaxed);
+      waiters[i]->wait_eta_ms.store(expected < kUnknownMs / 2 ? expected : -1.0,
+                                    std::memory_order_relaxed);
+      waiters[i]->wait_kind.store(1, std::memory_order_relaxed);
+    }
+    std::size_t position = 0;
+    for (const auto& request : preempted) {
+      request->wait_position.store(static_cast<std::uint32_t>(++position),
+                                   std::memory_order_relaxed);
+      request->wait_eta_ms.store(-1.0, std::memory_order_relaxed);
+      request->wait_kind.store(2, std::memory_order_relaxed);
+    }
+  }
+
   // A smaller waiter may run while another holds freed memory only when it is
   // sure to finish before that one would be admitted anyway. Unknown: no.
   [[nodiscard]] bool BackfillAllowed(const ScheduledRequest& r) const {
@@ -2428,6 +2538,7 @@ struct TextGenerationScheduler::Impl {
                                      std::memory_order_relaxed);
     request->restored_at = done;
     request->reserved_for_waiter = 0;
+    request->wait_kind.store(0, std::memory_order_relaxed);
     Logger::Info(
         "scheduler",
         "event=restore_end request=" + std::to_string(request->id) +
@@ -2710,6 +2821,7 @@ struct TextGenerationScheduler::Impl {
       if (device_lost.load(std::memory_order_acquire))
         break;
       ManagePreemption(prefilling, decoding);
+      PublishWaitStatus(prefilling);
       if (prefilling.empty() && decoding.empty() && !preempted.empty() &&
           capturing.empty()) {
         // Everything running is suspended: wait a retry interval, then try
@@ -2919,6 +3031,23 @@ TextGenerationScheduler::Request::operator bool() const noexcept {
 
 std::uint64_t TextGenerationScheduler::Request::id() const noexcept {
   return *this ? impl_->request->id : 0;
+}
+
+std::string TextGenerationScheduler::Request::QueueComment() const {
+  if (!*this)
+    return {};
+  const auto& r = *impl_->request;
+  const auto kind = r.wait_kind.load(std::memory_order_relaxed);
+  if (kind == 0)
+    return {};
+  std::ostringstream out;
+  out << (kind == 1 ? "queued: waiting for device memory"
+                    : "queued: suspended to make room for another request")
+      << " position=" << r.wait_position.load(std::memory_order_relaxed);
+  const double eta = r.wait_eta_ms.load(std::memory_order_relaxed);
+  if (eta >= 0.0)
+    out << " eta_s=" << static_cast<long long>(eta / 1000.0);
+  return out.str();
 }
 
 TextRequestPhase TextGenerationScheduler::Request::phase() const noexcept {

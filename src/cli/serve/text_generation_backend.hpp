@@ -45,8 +45,20 @@ inline constexpr const char* kDeviceLostMessage =
 
 class TextGenerationError final : public std::runtime_error {
 public:
-  TextGenerationError(TextGenerationErrorCode code, const std::string& message)
-      : std::runtime_error(message), code_(code) {}
+  TextGenerationError(TextGenerationErrorCode code, const std::string& message,
+                      std::size_t retry_after_seconds = 0)
+      : std::runtime_error(message),
+        code_(code),
+        retry_after_seconds_(retry_after_seconds) {}
+
+  /// Seconds after which a retry may succeed (0 = no estimate); sent as the
+  /// Retry-After header of a retryable error.
+  [[nodiscard]] std::size_t retry_after_seconds() const noexcept {
+    return retry_after_seconds_;
+  }
+  [[nodiscard]] std::string retry_after_header() const {
+    return std::to_string(retry_after_seconds_ == 0 ? 1 : retry_after_seconds_);
+  }
 
   [[nodiscard]] TextGenerationErrorCode code() const noexcept { return code_; }
   [[nodiscard]] int http_status() const noexcept {
@@ -98,6 +110,7 @@ public:
 
 private:
   TextGenerationErrorCode code_;
+  std::size_t retry_after_seconds_{0};
 };
 
 using ChatRequest = ext::ChatRequest;
@@ -256,6 +269,11 @@ public:
                         const ProgressCallback& on_progress = {},
                         const StartCallback& on_start = {}) = 0;
     virtual void Cancel() noexcept = 0;
+    /// What a waiting request would like its client to know, as the text of an
+    /// SSE comment ("queued: ..."); empty while it is not waiting. Sent as
+    /// the stream's keepalive so proxies do not time out and clients see why
+    /// nothing arrives.
+    [[nodiscard]] virtual std::string QueueComment() const { return {}; }
     /// Effective constrained tool format, including any schema fallback.
     /// Available before Wait and stable for this admitted request. Backends
     /// without this metadata retain the adapter's legacy format detection.
@@ -413,6 +431,14 @@ public:
     return std::nullopt;
   }
 };
+
+/// The keepalive an SSE response sends while its request waits.
+[[nodiscard]] inline std::function<std::string()> QueueKeepalive(
+    std::shared_ptr<TextGenerationBackend::GenerationRequest> generation) {
+  return [generation = std::move(generation)]() -> std::string {
+    return generation ? generation->QueueComment() : std::string{};
+  };
+}
 
 inline std::shared_ptr<TextGenerationBackend::GenerationRequest>
 TextGenerationBackend::start_complete(
