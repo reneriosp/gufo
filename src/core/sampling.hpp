@@ -26,8 +26,13 @@ struct ReasoningBudget {
   std::vector<TokenId> forced;
   std::vector<TokenId> ends;
   std::vector<TokenId> prompt;
+  /// Set when the output opens reasoning itself: the budget starts after this
+  /// token, and never if anything but `blank` tokens precedes it.
+  std::optional<TokenId> opener;
   /// Indexed by token: its text ends inside a UTF-8 character.
   std::shared_ptr<const std::vector<bool>> partial_utf8;
+  /// Indexed by token: its text is only whitespace.
+  std::shared_ptr<const std::vector<bool>> blank;
 };
 
 /// Model-independent controls for selecting a token from a logit row.
@@ -48,7 +53,7 @@ struct SamplingConfig {
   float frequency_penalty{0.0F};
   float presence_penalty{0.0F};
   std::shared_ptr<const TokenConstraint> constraint;
-  /// Set only for requests that start in their reasoning phase.
+  /// Set only for requests whose output starts in, or may open, reasoning.
   std::shared_ptr<const ReasoningBudget> reasoning_budget;
   /// OpenAI logit_bias: additive shifts applied to the raw logits before any
   /// other filter, as llama.cpp orders them. Sorted by token ID with unique
@@ -248,6 +253,7 @@ private:
   void FilterSelected(std::optional<std::size_t> top_p_keep = std::nullopt);
   [[nodiscard]] SamplingDistribution SelectedDistribution();
   void StartReasoning();
+  void OpenReasoning();
   void AdvanceReasoning(TokenId token);
 
   SamplingConfig config_;
@@ -263,6 +269,7 @@ private:
   std::vector<TokenId> suppressed_;
   enum class ReasoningPhase : std::uint8_t {
     kOff,
+    kWaitingOpen,
     kCounting,
     kWaitingUtf8,
     kForcing,
