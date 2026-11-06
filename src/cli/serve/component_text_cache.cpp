@@ -1006,7 +1006,7 @@ ComponentTextCache::~ComponentTextCache() {
 }
 
 bool ComponentTextCache::SpillLiveFrontier(
-    std::vector<ContinuationToken> tokens) {
+    std::vector<ContinuationToken> tokens, std::size_t* captured_bytes) {
   // An ordinary request for exactly the live tokens: it hits the live
   // frontier without prefill, so capture and publish run as at a turn's end.
   // A capture over the RAM budget goes straight to disk.
@@ -1022,6 +1022,8 @@ bool ComponentTextCache::SpillLiveFrontier(
   try {
     if (lease->cache_hit() && lease->cached_tokens() == tokens.size()) {
       const auto bytes = lease->CaptureBytes();
+      if (captured_bytes)
+        *captured_bytes = bytes;
       if (lease->TryReserveSnapshot(bytes, tokens.size(), false,
                                     SnapshotPurpose::kContinuation, {})) {
         const auto capture_start = Clock::now();
@@ -1090,6 +1092,17 @@ bool ComponentTextCache::SpillLiveFrontier(
     Logger::Info("cache", std::string("schema=component-cache-v1 "
                                       "event=slot_spill_failed reason=") +
                               error.what());
+    lease->Invalidate();
+    return captured;
+  }
+  // A frontier that was refused (nothing captured, state untouched) stays
+  // live: dropping it would lose work the caller still means to keep.
+  if (!captured && lease->cache_hit() && lease->cached_tokens() == tokens.size()) {
+    try {
+      (void)lease->Commit({}, {}, tokens);
+      return false;
+    } catch (...) {
+    }
   }
   lease->Invalidate();
   return captured;
@@ -1190,6 +1203,65 @@ std::size_t ComponentTextCache::ReclaimIdle(std::size_t max_slots) {
       ++released;
   }
   return released;
+}
+bool ComponentTextCache::ReleaseFrontier(std::vector<ContinuationToken> tokens,
+                                         std::size_t* captured_bytes) {
+  Impl::Entry* entry = nullptr;
+  {
+    const std::lock_guard lock(impl_->mutex);
+    for (auto& candidate : impl_->entries) {
+      if (!candidate->busy && candidate->resident && candidate->live &&
+          candidate->live_tokens == tokens) {
+        entry = candidate.get();
+        break;
+      }
+    }
+  }
+  if (!entry)
+    return false;
+  const auto started = Clock::now();
+  // Without a durable copy the frontier would be lost: refuse and leave it.
+  if (!SpillLiveFrontier(tokens, captured_bytes)) {
+    Logger::Info("cache",
+                 "schema=component-cache-v1 event=preempt_spill result=failed"
+                 " tokens=" +
+                     std::to_string(tokens.size()));
+    return false;
+  }
+  {
+    const std::lock_guard lock(impl_->mutex);
+    if (entry->busy || !entry->resident)
+      return false;
+    entry->busy = true;
+    if (entry->live) {
+      impl_->index.Erase(*entry->live);
+      entry->live.reset();
+      entry->live_tokens.clear();
+    }
+    entry->branch = std::make_shared<const std::uint8_t>(0);
+    entry->durable.reset();
+  }
+  bool ok = false;
+  try {
+    ok = entry->slot->ReclaimMemory();
+  } catch (...) {
+  }
+  {
+    const std::lock_guard lock(impl_->mutex);
+    entry->busy = false;
+    if (ok)
+      entry->resident = false;
+  }
+  Logger::Info("cache",
+               std::string("schema=component-cache-v1 event=preempt_spill "
+                           "result=") +
+                   (ok ? "released" : "reclaim_refused") +
+                   " tokens=" + std::to_string(tokens.size()) + " ms=" +
+                   std::to_string(static_cast<long long>(
+                       std::chrono::duration<double, std::milli>(
+                           Clock::now() - started)
+                           .count())));
+  return ok;
 }
 std::size_t ComponentTextCache::capacity() const noexcept {
   return impl_->entries.size();

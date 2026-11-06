@@ -98,11 +98,19 @@ public:
   // everything they cover; only generated tokens beyond them are lost. Returns
   // how many slots released memory. Called by the runner on a shortage.
   [[nodiscard]] std::size_t ReclaimIdle(std::size_t max_slots = 1);
+  // Preemption: the idle slot whose live frontier is exactly `tokens` (left by
+  // a suspended request) is captured as a checkpoint (to disk when it exceeds
+  // the RAM budget), then its device memory is released. Returns false, with
+  // the slot and its live frontier untouched, when the capture fails or no
+  // such slot exists; the request can then resume as a plain frontier hit.
+  [[nodiscard]] bool ReleaseFrontier(std::vector<ContinuationToken> tokens,
+                                     std::size_t* captured_bytes = nullptr);
 
 private:
   // Captures an idle slot's live frontier as a checkpoint (to disk when it
   // exceeds the RAM budget) before ReclaimIdle gives the slot up.
-  [[nodiscard]] bool SpillLiveFrontier(std::vector<ContinuationToken> tokens);
+  [[nodiscard]] bool SpillLiveFrontier(std::vector<ContinuationToken> tokens,
+                                       std::size_t* captured_bytes = nullptr);
   std::unique_ptr<Impl> impl_;
 };
 

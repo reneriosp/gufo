@@ -20,7 +20,7 @@ import json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
 
 D = os.environ.get("PAGED_TREE", "/home/user/gufo-paged"); P = "/home/user/gufo-port"
 W = "/run/media/user/A4EA802BEA7FF7BE/gufo/fn"
-NAME = "gufo-pc"; PORT = 8093; GPU = "/sys/class/drm/card0/device"
+NAME = "gufo-pc"; PORT = 8093; GPU = next(__import__("glob").iglob("/sys/class/drm/card*/device/mem_info_gtt_total")).rsplit("/",1)[0]
 HEADROOM = float(sys.argv[1]) if len(sys.argv) > 1 else 0.8
 DISK = f"{D}/cache-disk-test"
 

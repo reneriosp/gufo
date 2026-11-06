@@ -19,6 +19,33 @@ inline std::atomic<std::uint64_t>& DeviceLostTotal() {
   static std::atomic<std::uint64_t> count{0};
   return count;
 }
+// Preemption (docs: gufo-preemption-plan.md): counts, how many requests are
+// suspended now, bytes written to the cache tier, and what the server believes
+// about its storage speed.
+inline std::atomic<std::uint64_t>& PreemptionsTotal() {
+  static std::atomic<std::uint64_t> count{0};
+  return count;
+}
+inline std::atomic<std::uint64_t>& PreemptRestoresTotal() {
+  static std::atomic<std::uint64_t> count{0};
+  return count;
+}
+inline std::atomic<std::uint64_t>& PreemptedNow() {
+  static std::atomic<std::uint64_t> count{0};
+  return count;
+}
+inline std::atomic<std::uint64_t>& PreemptWrittenBytesTotal() {
+  static std::atomic<std::uint64_t> count{0};
+  return count;
+}
+inline std::atomic<double>& PreemptWriteGibps() {
+  static std::atomic<double> value{0.0};
+  return value;
+}
+inline std::atomic<double>& PreemptReadGibps() {
+  static std::atomic<double> value{0.0};
+  return value;
+}
 inline std::atomic<std::uint64_t>& TotalPromptTokens() {
   static std::atomic<std::uint64_t> count{0};
   return count;
@@ -162,6 +189,8 @@ inline std::string GenerationLogDetails(
       << " cache_restore_ms=" << result.cache_restore_ms
       << " queue_depth=" << result.queue_depth_at_submit
       << " resident_at_admission=" << result.resident_requests_at_admission
+      << " preemptions=" << result.preemptions
+      << " preempted_ms=" << result.preempted_ms
       << " queue_ms=" << result.queue_ms
       << " shared_prefix_wait_ms=" << result.shared_prefix_wait_ms
       << " ttft_ms=" << result.ttft_ms

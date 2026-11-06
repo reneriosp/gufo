@@ -765,6 +765,14 @@ struct TextRunnerPool::Request::Impl {
   // a request cancelled between steps keeps the frontier it reached.
   CancellationCheck cancelled;
   bool stopped{false};
+  // Set by TextRunnerPool::Suspend: the tokens of the saved frontier. The
+  // lease is gone while this is set. Acquire options kept to re-lease with.
+  std::optional<std::vector<TextRunnerToken>> suspended_tokens;
+  std::size_t suspend_bytes{0};
+  double suspend_ms{0.0};
+  bool reuse_prompt{true};
+  bool stop_at_eos{true};
+  bool persist{true};
   std::optional<TextDecodeSelection> pending_selection;
   sampling::SamplerState sampler;
   std::shared_ptr<const TextPromptContext> context;
@@ -1544,6 +1552,159 @@ void TextRunnerPool::Request::Invalidate() noexcept {
   }
 }
 
+bool TextRunnerPool::Request::suspended() const noexcept {
+  return impl_ != nullptr && impl_->suspended_tokens.has_value();
+}
+
+bool TextRunnerPool::Request::CanSuspend() const noexcept {
+  if (!*this)
+    return false;
+  const auto& impl = *impl_;
+  if (impl.pending_selection || impl.stopped || !impl.state_reusable ||
+      impl.snapshot_future.valid() || impl.boundary_capture ||
+      impl.suspended_tokens)
+    return false;
+  // A prefill frontier must sit where a pass may end.
+  if (!impl.decode_ready && impl.prefill_offset % impl.alignment != 0)
+    return false;
+  // Inputs beyond the text (images) are not rebuilt from tokens: not handled.
+  if (impl.context) {
+    const auto full = impl.prompt.size();
+    if (!std::ranges::equal(impl.context->CacheIdentity(impl.prefill_offset),
+                            impl.context->CacheIdentity(full)))
+      return false;
+  }
+  return true;
+}
+
+std::size_t TextRunnerPool::Request::suspend_bytes() const noexcept {
+  return impl_ != nullptr ? impl_->suspend_bytes : 0;
+}
+double TextRunnerPool::Request::suspend_ms() const noexcept {
+  return impl_ != nullptr ? impl_->suspend_ms : 0.0;
+}
+
+std::size_t TextRunnerPool::Request::resident_tokens() const noexcept {
+  if (impl_ == nullptr)
+    return 0;
+  return impl_->prefill_offset +
+         (impl_->decode_ready ? impl_->generated.size() : 0);
+}
+
+bool TextRunnerPool::Suspend(Request& request) {
+  if (!request.CanSuspend())
+    return false;
+  auto& impl = *request.impl_;
+  const auto capabilities = impl.runner->Descriptor().capabilities;
+  if (!capabilities.prefix_reuse)
+    return false;
+  auto& state = dynamic_cast<TextRunnerState&>(impl.lease->state());
+  std::vector<ContinuationToken> frontier(
+      impl.prompt.begin(), impl.prompt.begin() + impl.prefill_offset);
+  if (impl.decode_ready)
+    frontier.insert(frontier.end(), impl.generated.begin(),
+                    impl.generated.end());
+  try {
+    state.SetCancellationCheck({});
+    if (impl.decode_ready)
+      impl.runner->PrepareCancellation(state);
+    // Only an exact frontier resumes without recomputation: every selected
+    // token must have been executed already.
+    if (impl.runner->CheckpointPosition(state) != frontier.size()) {
+      state.SetCancellationCheck(impl.cancelled);
+      return false;
+    }
+  } catch (...) {
+    state.SetCancellationCheck(impl.cancelled);
+    return false;
+  }
+  try {
+    // Publishes the prompt snapshot (if one is pending) and leaves the
+    // frontier live in the idle slot.
+    impl.snapshot_metrics.snapshot_bytes += impl.lease->Commit(
+        std::move(impl.snapshot_tokens), std::move(impl.prompt_snapshot),
+        frontier);
+  } catch (...) {
+    // The lease is in an unknown state; nothing was released. Treat it as a
+    // failed request for the caller (it will be cancelled or failed there).
+    state.SetCancellationCheck(impl.cancelled);
+    return false;
+  }
+  impl.lease.reset();
+  impl.suspended_tokens = frontier;
+  const auto started = std::chrono::steady_clock::now();
+  std::size_t captured_bytes = 0;
+  const bool released =
+      impl_->component_cache->ReleaseFrontier(frontier, &captured_bytes);
+  impl.suspend_bytes = captured_bytes;
+  impl.suspend_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - started)
+                        .count();
+  if (!released) {
+    // Not captured or not reclaimed: carry on from the live frontier, which
+    // is still in the idle slot, as a plain hit.
+    try {
+      Resume(request, impl.cancelled, nullptr, true);
+    } catch (...) {
+      // Stays suspended; the scheduler resumes it when memory allows.
+    }
+  }
+  return released;
+}
+
+void TextRunnerPool::Resume(Request& request,
+                            const CancellationCheck& is_cancelled,
+                            std::size_t* restored_tokens, bool allow_degraded) {
+  if (!request.suspended())
+    throw std::logic_error("text runner request is not suspended");
+  auto& old = *request.impl_;
+  std::unique_lock admission(impl_->admission_mutex, std::defer_lock);
+  while (!admission.try_lock_for(std::chrono::milliseconds(10))) {
+    if (is_cancelled && is_cancelled())
+      return;
+  }
+  // The saved frontier is the new prompt; the sampler and every host-side
+  // counter carry over unchanged.
+  std::vector<TextRunnerToken> full = *old.suspended_tokens;
+  auto lease = impl_->component_cache->Acquire(
+      full, is_cancelled, old.context, old.reuse_prompt, 0, old.stop_at_eos,
+      old.persist);
+  if (!lease)
+    return;  // cancelled while waiting; stays suspended
+  const auto restored = lease->cached_tokens();
+  // The exact checkpoint exists but was skipped (no room to load it yet):
+  // recomputing would be correct but slow and not bit-identical, so wait.
+  if (!allow_degraded && restored < full.size() &&
+      lease->lookup().checkpoint_tokens >= full.size()) {
+    lease.reset();
+    throw TextGenerationError(TextGenerationErrorCode::kMemoryExhausted,
+                              "not enough device memory to restore a "
+                              "suspended request yet");
+  }
+  auto fresh = std::make_unique<Request::Impl>(
+      impl_->validated.runner, std::move(lease), std::move(full),
+      sampling::SamplingConfig{}, old.context, 0, capacity() > 1);
+  fresh->sampler = std::move(old.sampler);
+  fresh->cancelled = is_cancelled ? is_cancelled : old.cancelled;
+  // The answer already generated is part of the saved frontier: reserve only
+  // what is left, or the resumed request would need more than it ever held.
+  fresh->token_budget =
+      old.decode_ready && old.token_budget > old.generated.size()
+          ? old.token_budget - old.generated.size()
+          : (old.decode_ready ? 0 : old.token_budget);
+  fresh->reuse_prompt = old.reuse_prompt;
+  fresh->stop_at_eos = old.stop_at_eos;
+  fresh->persist = old.persist;
+  fresh->snapshot_metrics = old.snapshot_metrics;
+  fresh->suspend_bytes = old.suspend_bytes;
+  fresh->suspend_ms = old.suspend_ms;
+  fresh->reserved = false;
+  fresh->prompt_snapshot_attempted = fresh->prefill_offset >= fresh->prompt.size();
+  if (restored_tokens)
+    *restored_tokens = restored;
+  request.impl_ = std::move(fresh);
+}
+
 TextRunnerPool::TextRunnerPool(
     std::shared_ptr<TextModelRunner> runner, std::size_t state_count,
     std::optional<TextRunnerDiskCacheOptions> disk_cache,
@@ -1763,6 +1924,9 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
         sampling_config, std::move(context), cache_prefix_tokens,
         capacity() > 1));
     request.impl_->cancelled = is_cancelled;
+    request.impl_->reuse_prompt = reuse_prompt;
+    request.impl_->stop_at_eos = stop_at_eos;
+    request.impl_->persist = persist;
     if (reuse_prompt) {
       const auto common = impl_->component_cache->CachedPrefixTokens(
           request.prompt(), request.impl_->context.get(), true);

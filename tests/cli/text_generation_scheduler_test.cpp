@@ -232,6 +232,11 @@ struct FakeControl {
   std::function<void()> snapshot_callback;
   // Demand-paged KV stand-in: true refuses a request's prompt reservation.
   std::function<bool(std::size_t prompt_tokens)> refuse_memory;
+  // Preemption: a slot can give its device memory back (counted), and decode
+  // can be slowed so a request is still running when a waiter arrives.
+  std::atomic<bool> reclaim_supported{false};
+  std::atomic<std::size_t> device_releases{0};
+  std::chrono::microseconds advance_delay{0};
   // What the runner was told a request may generate (0 = never told).
   std::atomic<std::size_t> last_reserved_budget{0};
   [[nodiscard]] bool Retains() const {
@@ -255,6 +260,12 @@ public:
       gufo::cache::MutationGuard& guard) override {
     control_->states_created.fetch_add(1, std::memory_order_relaxed);
     return FakeAdapter::CreateSlot(guard);
+  }
+  bool ReleaseDeviceMemory(gufo::cache::Slot&) noexcept override {
+    if (!control_->reclaim_supported.load())
+      return false;
+    control_->device_releases.fetch_add(1, std::memory_order_relaxed);
+    return true;
   }
   bool Invalidate(gufo::cache::Slot& slot) noexcept override {
     // Assigning a cold slot also resets it; only discarded work counts.
@@ -544,6 +555,8 @@ public:
   }
 
   void Advance(TextRunnerState& state, TextRunnerToken token) const override {
+    if (control_->advance_delay.count() > 0)
+      std::this_thread::sleep_for(control_->advance_delay);
     const auto started = std::chrono::steady_clock::now();
     auto& fake = RequireFakeState(state);
     if (!fake.frontier.has_value() || token != *fake.frontier) {
@@ -3425,6 +3438,138 @@ void TestBackendRejectsInvalidSamplingDefaults() {
 #endif
 
 // A prefill refused for lack of KV memory waits and retries instead of failing.
+// ---- Preemption (src/cli/serve/preempt_policy.hpp) ------------------------
+
+// Polls the event log until `label` has advanced at least `count` times.
+void WaitForAdvances(const std::shared_ptr<FakeControl>& control,
+                     TextRunnerToken label, std::size_t count) {
+  const auto deadline = std::chrono::steady_clock::now() + kTestTimeout;
+  while (std::chrono::steady_clock::now() < deadline) {
+    std::size_t seen = 0;
+    for (const auto& event : control->Events())
+      if (event.kind == EventKind::kAdvance && event.label == label)
+        ++seen;
+    if (seen >= count)
+      return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  throw std::runtime_error("timed out waiting for decode advances");
+}
+
+void SetPreemptEnvironment(bool on) {
+  const char* value = on ? "1" : "";
+  gufo::platform::SetEnv("GUFO_PAGED_KV_PREEMPT", value);
+  gufo::platform::SetEnv("GUFO_PAGED_KV_PREEMPT_AFTER_MS", on ? "100" : "");
+  gufo::platform::SetEnv("GUFO_PAGED_KV_PREEMPT_SMALL_AFTER_MS",
+                         on ? "100" : "");
+  gufo::platform::SetEnv("GUFO_PAGED_KV_PREEMPT_SMALL_TOKENS", on ? "64" : "");
+  gufo::platform::SetEnv("GUFO_PAGED_KV_PREEMPT_MEDIUM_TOKENS", on ? "128" : "");
+  gufo::platform::SetEnv("GUFO_PAGED_KV_PREEMPT_FINISH_SOON_MS", on ? "0" : "");
+  gufo::platform::SetEnv("GUFO_PAGED_KV_PREEMPT_IMMUNE_GRACE_MS",
+                         on ? "0" : "");
+  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", on ? "20000" : "");
+}
+
+std::vector<TextRunnerToken> BigPrompt(std::size_t tokens) {
+  std::vector<TextRunnerToken> prompt{1};
+  for (std::size_t i = 1; i < tokens; ++i)
+    prompt.push_back(1000 + static_cast<TextRunnerToken>(i));
+  return prompt;
+}
+
+// A big request holds the (fake) device memory a small arrival needs. With
+// preemption the small one overtakes it; the big one resumes and ends with
+// exactly the tokens an uninterrupted run produces.
+void TestPreemptionLetsASmallRequestOvertakeABigOne() {
+  SetPreemptEnvironment(true);
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 1024;
+  control->snapshots = true;
+  control->reclaim_supported = true;
+  control->advance_delay = std::chrono::microseconds(2000);
+  control->refuse_memory = [&](std::size_t prompt_tokens) {
+    return prompt_tokens == 3 && control->device_releases.load() == 0;
+  };
+  auto scheduler = MakeScheduler(control, 3);
+  auto big = scheduler->Submit(BigPrompt(100), 600, 0.0F);
+  WaitForAdvances(control, 1, 5);
+  auto small = scheduler->Submit({2, 20, 30}, 4, 0.0F);
+  const auto small_result = small.Wait();
+  Expect(small_result.tokens == ExpectedTokens(2, 4),
+         "the small request overtakes the big one");
+  const auto big_result = big.Wait();
+  Expect(big_result.tokens == ExpectedTokens(1, 600),
+         "the preempted request ends with the uninterrupted tokens");
+  Expect(big_result.preemptions >= 1 && big_result.preempted_ms > 0.0,
+         "the big request records that it was preempted");
+  Expect(control->device_releases.load() >= 1,
+         "preemption released the victim's device memory");
+  const auto events = control->Events();
+  std::size_t last_small = 0, last_big = 0;
+  for (std::size_t i = 0; i < events.size(); ++i) {
+    if (events[i].kind == EventKind::kAdvance && events[i].label == 2)
+      last_small = i;
+    if (events[i].kind == EventKind::kAdvance && events[i].label == 1)
+      last_big = i;
+  }
+  Expect(last_small < last_big,
+         "the small request finished while the big one was still going");
+  SetPreemptEnvironment(false);
+}
+
+// The same arrival without preemption waits for the big request to finish.
+void TestWithoutPreemptionTheSmallRequestWaits() {
+  SetPreemptEnvironment(false);
+  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "20000");
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 1024;
+  control->snapshots = true;
+  control->reclaim_supported = true;
+  control->advance_delay = std::chrono::microseconds(1000);
+  std::atomic<bool> big_done{false};
+  control->refuse_memory = [&](std::size_t prompt_tokens) {
+    return prompt_tokens == 3 && !big_done.load();
+  };
+  auto scheduler = MakeScheduler(control, 3);
+  auto big = scheduler->Submit(BigPrompt(200), 120, 0.0F);
+  WaitForAdvances(control, 1, 5);
+  auto small = scheduler->Submit({2, 20, 30}, 4, 0.0F);
+  const auto big_result = big.Wait();
+  big_done = true;
+  Expect(big_result.preemptions == 0, "nothing was preempted");
+  Expect(small.Wait().tokens == ExpectedTokens(2, 4),
+         "the small request completes after memory frees");
+  Expect(control->device_releases.load() == 0, "no memory was released early");
+  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "");
+}
+
+// A request cancelled while suspended ends cleanly and frees its place.
+void TestPreemptedRequestCanBeCancelled() {
+  SetPreemptEnvironment(true);
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 1024;
+  control->snapshots = true;
+  control->reclaim_supported = true;
+  control->advance_delay = std::chrono::microseconds(2000);
+  std::atomic<bool> hold{true};
+  control->refuse_memory = [&](std::size_t prompt_tokens) {
+    return prompt_tokens == 3 && hold.load() &&
+           control->device_releases.load() == 0;
+  };
+  auto scheduler = MakeScheduler(control, 3);
+  auto big = scheduler->Submit(BigPrompt(100), 800, 0.0F);
+  WaitForAdvances(control, 1, 5);
+  auto small = scheduler->Submit({2, 20, 30}, 4, 0.0F);
+  (void)small.Wait();
+  big.Cancel();
+  const auto result = big.Wait();
+  Expect(result.cancelled, "a request cancelled after preemption is cancelled");
+  auto after = scheduler->Submit({3, 5, 6}, 3, 0.0F);
+  Expect(after.Wait().tokens == ExpectedTokens(3, 3),
+         "the scheduler keeps serving afterwards");
+  SetPreemptEnvironment(false);
+}
+
 void TestMemoryWaitRetriesPrefill() {
   gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "5000");
   auto control = std::make_shared<FakeControl>();
@@ -3704,6 +3849,9 @@ int main() {
   TestStreamStartPrecedesPrefill();
   TestPromptProgressCancellation();
   TestIgnoreEosIsRequestScoped();
+  TestPreemptionLetsASmallRequestOvertakeABigOne();
+  TestWithoutPreemptionTheSmallRequestWaits();
+  TestPreemptedRequestCanBeCancelled();
   TestMemoryWaitRetriesPrefill();
   TestMemoryWaitTimesOut();
   TestMemoryWaitDisabled();

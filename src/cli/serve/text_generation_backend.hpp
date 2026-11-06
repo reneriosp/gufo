@@ -205,6 +205,10 @@ public:
     std::size_t queue_depth_at_submit{0};
     std::size_t client_queue_depth_at_submit{0};
     std::size_t resident_requests_at_admission{0};
+    /// Times preemption suspended this request to the cache tier, and the
+    /// time it spent suspended (both 0 with preemption off).
+    std::size_t preemptions{0};
+    double preempted_ms{0.0};
     std::size_t requested_logical_concurrency{1};
     std::size_t physical_execution_width{1};
     std::size_t max_buffered_output_bytes{0};

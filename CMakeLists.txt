@@ -987,6 +987,9 @@ endfunction()
   set_tests_properties(logit_sampler_test PROPERTIES
     LABELS "cpu;server;sampling")
 
+  add_executable(preempt_policy_test tests/cli/preempt_policy_test.cpp)
+  target_include_directories(preempt_policy_test PRIVATE ${CMAKE_SOURCE_DIR})
+  add_test(NAME preempt_policy_test COMMAND preempt_policy_test)
   add_executable(text_generation_scheduler_test
     tests/cli/text_generation_scheduler_test.cpp)
   target_link_libraries(text_generation_scheduler_test PRIVATE gufo_cache_fake

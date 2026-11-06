@@ -289,6 +289,63 @@ void AddPagedKvOptions(gufo::cli::ArgParser& parser) {
   toggle("--paged-kv-spill", "GUFO_PAGED_KV_SPILL",
          "Before reclaiming a slot with uncheckpointed work, save it to "
          "--cache-disk (default: on)");
+  toggle("--paged-kv-preempt", "GUFO_PAGED_KV_PREEMPT",
+         "When a request cannot get KV memory, suspend a running request to "
+         "the cache tier (--cache-disk, --cache-ram-bytes off for large "
+         "states) and bring it back afterwards, with aging so nothing "
+         "starves (default: off)");
+  number("--paged-kv-preempt-after-ms", "GUFO_PAGED_KV_PREEMPT_AFTER_MS", "MS",
+         "How long a waiting request must have waited before it may preempt "
+         "(default: 8000; small requests: 2000)");
+  number("--paged-kv-preempt-small-after-ms",
+         "GUFO_PAGED_KV_PREEMPT_SMALL_AFTER_MS", "MS",
+         "Same for small requests (default: 2000)");
+  number("--paged-kv-preempt-small-tokens",
+         "GUFO_PAGED_KV_PREEMPT_SMALL_TOKENS", "N",
+         "Requests below this many tokens (prompt plus budget) are small "
+         "(default: 16384)");
+  number("--paged-kv-preempt-medium-tokens",
+         "GUFO_PAGED_KV_PREEMPT_MEDIUM_TOKENS", "N",
+         "Requests below this are medium, above it big (default: 98304)");
+  number("--paged-kv-preempt-aging-ms", "GUFO_PAGED_KV_PREEMPT_AGING_MS", "MS",
+         "Waiting time worth one priority point (default: 2000)");
+  number("--paged-kv-preempt-margin", "GUFO_PAGED_KV_PREEMPT_MARGIN", "N",
+         "A waiter must outrank a victim by more than this (default: 30)");
+  number("--paged-kv-preempt-max-per-session",
+         "GUFO_PAGED_KV_PREEMPT_MAX_PER_SESSION", "N",
+         "Most times one request may be preempted (default: 2)");
+  number("--paged-kv-preempt-max-paused-s",
+         "GUFO_PAGED_KV_PREEMPT_MAX_PAUSED_S", "S",
+         "Most total seconds one request may spend suspended (default: 90)");
+  number("--paged-kv-preempt-immune-grace-ms",
+         "GUFO_PAGED_KV_PREEMPT_IMMUNE_GRACE_MS", "MS",
+         "A restored request cannot be preempted again for this long "
+         "(default: 30000)");
+  number("--paged-kv-preempt-finish-soon-ms",
+         "GUFO_PAGED_KV_PREEMPT_FINISH_SOON_MS", "MS",
+         "Never preempt a request estimated to finish within this (default: "
+         "10000)");
+  number("--paged-kv-preempt-max-per-min", "GUFO_PAGED_KV_PREEMPT_MAX_PER_MIN",
+         "N", "Most preemptions server-wide per minute (default: 6)");
+  number("--paged-kv-preempt-max-victims", "GUFO_PAGED_KV_PREEMPT_MAX_VICTIMS",
+         "N", "Most requests suspended for one waiter (default: 2)");
+  number("--paged-kv-preempt-wait-small-ms",
+         "GUFO_PAGED_KV_PREEMPT_WAIT_SMALL_MS", "MS",
+         "Memory-wait limit for small requests with preemption on (default: "
+         "120000)");
+  number("--paged-kv-preempt-wait-medium-ms",
+         "GUFO_PAGED_KV_PREEMPT_WAIT_MEDIUM_MS", "MS",
+         "Memory-wait limit for medium requests (default: 600000)");
+  number("--paged-kv-preempt-wait-big-ms", "GUFO_PAGED_KV_PREEMPT_WAIT_BIG_MS",
+         "MS", "Memory-wait limit for big requests (default: 3600000)");
+  number("--paged-kv-preempt-max-spill-gib",
+         "GUFO_PAGED_KV_PREEMPT_MAX_SPILL_GIB", "GIB",
+         "Space suspended states may use; 0 disables preemption (default: "
+         "unlimited)");
+  number("--paged-kv-preempt-max-write-gib-per-day",
+         "GUFO_PAGED_KV_PREEMPT_MAX_WRITE_GIB_PER_DAY", "GIB",
+         "Wear budget: most GiB preemption writes per 24 hours (default: "
+         "unlimited)");
 }
 
 void AddServerOptions(gufo::cli::ArgParser& parser, std::string* host,

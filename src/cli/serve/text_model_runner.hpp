@@ -79,7 +79,21 @@ public:
     Request(Request&&) noexcept;
     Request& operator=(Request&&) noexcept;
 
+    /// True while the request holds a runner lease. A suspended request has
+    /// none (device memory released); see TextRunnerPool::Suspend.
     [[nodiscard]] explicit operator bool() const noexcept;
+    /// True between a successful TextRunnerPool::Suspend and Resume.
+    [[nodiscard]] bool suspended() const noexcept;
+    /// True when TextRunnerPool::Suspend could succeed right now: a safe point
+    /// (nothing selected but not advanced, no capture in flight) of a request
+    /// with no inputs beyond its text prompt.
+    [[nodiscard]] bool CanSuspend() const noexcept;
+    /// Bytes captured and wall time of the last Suspend (0 before one).
+    [[nodiscard]] std::size_t suspend_bytes() const noexcept;
+    [[nodiscard]] double suspend_ms() const noexcept;
+    /// Tokens the request occupies in model state (restored, prefilled and
+    /// decoded); the size of its memory footprint in rows.
+    [[nodiscard]] std::size_t resident_tokens() const noexcept;
     [[nodiscard]] bool cache_hit() const noexcept;
     [[nodiscard]] ContinuationLookup cache_lookup() const noexcept;
     [[nodiscard]] std::size_t cached_prompt_tokens() const noexcept;
@@ -186,6 +200,27 @@ public:
       bool stop_at_eos = true, bool persist = true);
   [[nodiscard]] Request Acquire(std::vector<TextRunnerToken> prompt,
                                 const CancellationCheck& is_cancelled = {});
+  /// Preemption of a running request at a safe point. Publishes its executed
+  /// state (prompt plus generated tokens) as a live frontier, captures that to
+  /// the cache (disk when over the RAM budget) and releases its device memory,
+  /// keeping the request object with its sampler and every other host-side
+  /// state. Returns true when memory was released and the request is
+  /// suspended. Returns false when nothing changed or the request is running
+  /// again (not at a safe point, the capture failed, or its state does not
+  /// match the executed tokens yet).
+  [[nodiscard]] bool Suspend(Request& request);
+  /// Re-leases state for a suspended request from its saved frontier (a
+  /// checkpoint hit) and continues exactly where it stopped. Throws like
+  /// Acquire when memory is short (TextGenerationError kMemoryExhausted); the
+  /// request then stays suspended. `restored_tokens` (optional) receives the
+  /// tokens the restore covered; less than the saved frontier means the
+  /// checkpoint was evicted and the rest is prefilled again.
+  /// A restore that finds the saved checkpoint but cannot load it yet (the
+  /// device is full) throws kMemoryExhausted and leaves the request suspended,
+  /// unless `allow_degraded`: then the request recomputes from what it has.
+  void Resume(Request& request, const CancellationCheck& is_cancelled = {},
+              std::size_t* restored_tokens = nullptr,
+              bool allow_degraded = false);
   /// Longest RAM-retained prefix of prompt that Acquire could reuse, without
   /// leasing a state. An upper bound: Acquire may still prefer a shorter one.
   [[nodiscard]] std::size_t CachedPrefixTokens(

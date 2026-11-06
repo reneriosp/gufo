@@ -466,6 +466,39 @@ void TestBoundedPrefillDecodeAndPrefixReuse() {
          "runner receives one decode advance per emitted token");
 }
 
+void TestSuspendResumeContinuesFromTheSameFrontier() {
+  auto stats = std::make_shared<FakeStats>();
+  auto runner = std::make_shared<SnapshotRunner>(stats);
+  TextRunnerPool pool(runner, 1);
+  auto request = pool.Acquire({1, 2, 3, 4});
+  Expect(request.CanSuspend(), "a fresh request is at a safe point");
+  const auto first = request.Prefill(8);
+  Expect(first.decode_ready, "prefill completes");
+  const auto token_0 = request.SelectNext();
+  Expect(!token_0.stop && token_0.token == 90, "first token selected");
+  Expect(!request.CanSuspend(), "a selected but unadvanced token is not a safe point");
+  request.Advance();
+  Expect(request.CanSuspend(), "after Advance the request is at a safe point");
+  const bool released = pool.Suspend(request);
+  std::cerr << "suspend released=" << released
+            << " suspended=" << request.suspended() << "\n";
+  if (request.suspended()) {
+    Expect(!static_cast<bool>(request), "a suspended request holds no lease");
+    std::size_t restored = 0;
+    pool.Resume(request, {}, &restored);
+    Expect(restored == 5, "resume restores the whole saved frontier");
+  }
+  Expect(static_cast<bool>(request) && !request.suspended(),
+         "the request is running again");
+  Expect(request.prefill_complete(), "it resumes at the decode frontier");
+  const auto token_1 = request.SelectNext();
+  Expect(!token_1.stop && token_1.token == 91,
+         "decoding continues with the next token");
+  request.Advance();
+  Expect(request.SelectNext().stop, "and ends where an uninterrupted run ends");
+  request.Commit();
+}
+
 void TestAbandonedRequestRollsBackState() {
   auto stats = std::make_shared<FakeStats>();
   auto runner = std::make_shared<FakeRunner>(stats);
@@ -1300,6 +1333,7 @@ int main() {
   TestProviderToolDialectSelection();
   TestPreparedConstraintVocabularyKeepsGrammarBehavior();
   TestBoundedPrefillDecodeAndPrefixReuse();
+  TestSuspendResumeContinuesFromTheSameFrontier();
   TestAbandonedRequestRollsBackState();
   TestRequestBindsAndClearsCancellation();
   TestBatchedAdvancePreservesIndependentRequests();
