@@ -2,39 +2,39 @@
 # run-gufo.sh - launcher for the Gufo text server (Qwen3.8 Flash-Next Q4_K_XL, MTP drafting) in a container.
 #
 # USAGE
-#   run-gufo.sh [--npu] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
+#   run-gufo.sh [--npu|--no-npu] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
 #
 #   The old form `run-gufo.sh [--npu] [context] [sessions]` still works (the context default is unchanged; sessions now default to 3).
 #   Every setting is an environment variable with the default shown below; a variable that is unset is simply
 #   not passed, so the server's own default applies. 
 #   Examples:
-#     run-gufo.sh                                  everything on: preempt-partial, vision, MTP, 131072 context, 3 sessions
+#     run-gufo.sh                                  everything on: NPU, preempt-partial, vision, MTP, 131072 context, 3 sessions
 #     run-gufo.sh plain 131072 1                   upstream behaviour, nothing paged
-#     run-gufo.sh --npu 131072 1                   with the NPU path (as before)
+#     run-gufo.sh --no-npu                         the same without the NPU (no root needed)
 #     run-gufo.sh preempt 262144 3                 paged KV + preemption, 3 sessions
 #     PREEMPT_MARGIN=10 run-gufo.sh preempt-partial 131072 3
 #     THINK=off TEMPERATURE=0 run-gufo.sh
 #
 # PROFILES  (name as an argument, or PROFILE=...)
-#   plain            Upstream behaviour: every session allocates its whole context up front. [default with --npu]
+#   plain            Upstream behaviour: every session allocates its whole context up front.
 #   paged            + paged KV: KV memory is mapped on demand, idle sessions give it back, a request that does
 #                    not fit waits (PAGED_WAIT_MS) and then gets a 503 with Retry-After.
 #   preempt          + preemption: a waiting request may suspend a running one (whole session saved to the disk
 #                    cache, restored later). Uses CACHE_DISK_DIR and turns the RAM cache off (see CACHE_RAM).
 #   preempt-partial  [DEFAULT] everything on. + partial swap: only the tail KV pages the waiter needs go to disk and the victim keeps its
 #                    slot (measured: 53 ms out / 71 ms in for 136 MB; whole suspend 190 / 183 ms for 247 MB).
-#   With --npu and no profile named, plain is used (the NPU build has no paged-KV flags).
 #   paged, preempt and preempt-partial need the paged-merge build (branch `preempt`).
 #
-# NPU  (--npu)
-#   Holds the fabric clock and keeps the NPU awake only while the server runs; both are restored on exit (asks
-#   for root via pkexec). Passes /dev/accel/accel0 and GUFO_NPU_DIR=/npu GUFO_NPU_WHOLE=1 GUFO_TWO_BANK=1
-#   GUFO_PREFILL_CHUNK=<16384, or 8192 when CONTEXT x SESSIONS > 524288: two-bank prefill needs a bigger scratch
-#   footprint and the load fails otherwise>. Without --npu the NPU is not used and no root is needed.
-#   --npu needs an NPU-enabled build: GUFO_BUILD defaults to $NPU_DIR/build/npu with --npu. That build has no
-#   paged-KV or preemption flags, so --npu with paged/preempt profiles is refused unless you set GUFO_BUILD to an
-#   NPU-enabled build of the preempt branch (none exists yet). --npu cannot be combined with --detach.
-#   NPU_DIR      tree with build/npu and tools/npu                         default /home/user/gufo-port
+# NPU  (on by default when /dev/accel/accel0 exists; --no-npu turns it off)
+#   Dense prefill work is offloaded to the XDNA2 NPU. The same binary as everything else (the build has
+#   GUFO_ENABLE_NPU=ON), so the NPU works together with paged KV, preemption and vision.
+#   While the server runs the fabric clock is held and the NPU kept awake; both are restored on stop/exit.
+#   That needs root: via pkexec when you run it, or directly when this script is started as root.
+#   Passes /dev/accel/accel0 and GUFO_NPU_DIR=/npu GUFO_NPU_WHOLE=1 GUFO_TWO_BANK=1 GUFO_PREFILL_CHUNK=<16384,
+#   or 8192 when CONTEXT x SESSIONS > 524288: two-bank prefill needs a bigger scratch footprint and the load fails
+#   otherwise>. With --detach the clock stays held until `run-gufo.sh --stop`.
+#   --npu        require the NPU (error if the device is missing); --no-npu  GPU only, no root needed
+#   NPU_DIR      tree with tools/npu (fabric-clock.sh, NPU kernels)        default /home/user/gufo-port
 #   NPU_PCI      NPU PCI address (power control)                           default 0000:68:00.1
 #
 # CONTAINER / PATHS
@@ -43,8 +43,8 @@
 #                udisksctl mount -b /dev/disk/by-uuid/A4EA802BEA7FF7BE -o ro)
 #   MODEL        file in MODEL_DIR            default Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
 #   MMPROJ       vision sidecar in MODEL_DIR                   default mmproj-BF16.gguf when that file exists; MMPROJ=off disables
-#   GUFO_BUILD   directory with the `gufo` binary (mounted read-only at /g)
-#                default /home/user/gufo-paged-merge/build/base  ($NPU_DIR/build/npu with --npu)
+#   GUFO_BUILD   directory with the `gufo` binary (mounted read-only at /g); NPU-enabled
+#                default /home/user/gufo-paged-merge/build/base
 #   IMAGE        container image                                          default localhost/gufo-fork-build
 #   NAME         container name; only this exact name is ever replaced or stopped    default gufo-port
 #   PORT         host port, bound to 127.0.0.1 only                       default 8080
@@ -55,7 +55,7 @@
 #   CONTEXT      context tokens per session; 0 = model native (262144). Above 262144 --enable-yarn is added
 #                (a session stays native until it holds more than 262144 tokens)           default 131072
 #   SESSIONS     preallocated GPU sessions = requests decoding at once (-j). Each costs fixed non-KV state
-#                (~120-250 MiB) plus its KV (all of it up front on plain)                  default 3 (1 with --npu)
+#                (~120-250 MiB) plus its KV (all of it up front on plain)                  default 3
 #   SERVED_NAME  model id in the API                                       default "Qwen3.8 Flash Next"
 #
 # SPECULATIVE DECODING
@@ -75,7 +75,7 @@
 #   REASONING_BUDGET tokens before </think> is forced: -1 unlimited, 0 none (server default -1)
 #
 # SCHEDULING / LIMITS
-#   PREFILL_CHUNK prompt tokens between decode rounds (server default 512). With --npu the chunk comes from
+#   PREFILL_CHUNK prompt tokens between decode rounds (server default 512). With the NPU the chunk comes from
 #                 GUFO_PREFILL_CHUNK; do not set this.
 #   MAX_PENDING (16)  MAX_PENDING_PER_CLIENT  REQUEST_TIMEOUT_MS (0 = off)  STALL_TIMEOUT_MS (0 = off, else
 #   >= 60000; exits as device_lost when nothing progresses)  MAX_OUTPUT_BYTES (1048576)
@@ -144,12 +144,13 @@
 #   is reported and left alone. Warns when the GPU is already busy (two servers will not both fit the model).
 set -u
 
-DETACH=0; STOP=0; NPU=0; NUMS=0
+DETACH=0; STOP=0; NPU=auto; NUMS=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --detach|-d) DETACH=1 ;;
     --stop) STOP=1 ;;
     --npu) NPU=1 ;;
+    --no-npu) NPU=0 ;;
     -h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     plain|paged|preempt|preempt-partial) PROFILE=$1 ;;
     [0-9]*) NUMS=$((NUMS + 1))
@@ -161,18 +162,34 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-# Rootless podman storage belongs to the user, not root.
+NPU_DIR=${NPU_DIR:-/home/user/gufo-port}
+NPU_PCI=${NPU_PCI:-0000:68:00.1}
+if [ "$NPU" = auto ]; then if [ -e /dev/accel/accel0 ]; then NPU=1; else NPU=0; echo "note: no /dev/accel/accel0, running without the NPU" >&2; fi; fi
+[ "$NPU" = 1 ] && [ ! -e /dev/accel/accel0 ] && { echo "--npu: /dev/accel/accel0 not found" >&2; exit 1; }
+FC=$NPU_DIR/tools/npu/fabric-clock.sh
+as_root() { if [ "$(id -u)" = 0 ]; then sh -c "$1"; else pkexec sh -c "$1"; fi; }
+npu_hold() { as_root "sh $FC hold && echo on > /sys/bus/pci/devices/$NPU_PCI/power/control"; }
+npu_release() { as_root "sh $FC release; echo auto > /sys/bus/pci/devices/$NPU_PCI/power/control"; }
+
+# Rootless podman storage belongs to the user, not root. A root parent keeps the NPU power state itself and runs
+# the real work as that user (NPU_POWER_DONE=1 tells the child not to do it again).
 RUN_AS=${RUN_AS:-user}
-if [ "$(id -u)" = 0 ] && [ "$RUN_AS" != root ]; then
-  exec runuser -u "$RUN_AS" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$RUN_AS")" \
+if [ "$(id -u)" = 0 ] && [ "$RUN_AS" != root ] && [ -z "${NPU_POWER_DONE:-}" ]; then
+  child() { runuser -u "$RUN_AS" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$RUN_AS")" NPU_POWER_DONE=1 NPU="$NPU" \
     PROFILE="${PROFILE:-}" CONTEXT="${CONTEXT:-}" SESSIONS="${SESSIONS:-}" "$0" \
-    $( [ $DETACH = 1 ] && echo --detach ) $( [ $STOP = 1 ] && echo --stop ) $( [ $NPU = 1 ] && echo --npu )
+    $( [ $DETACH = 1 ] && echo --detach ) $( [ $STOP = 1 ] && echo --stop ) $( [ "$NPU" = 1 ] && echo --npu || echo --no-npu ); }
+  if [ "$NPU" != 1 ]; then child; exit $?; fi
+  if [ $STOP = 1 ]; then child; rc=$?; npu_release; exit $rc; fi
+  npu_hold || exit 1
+  if [ $DETACH = 1 ]; then child; rc=$?; [ $rc != 0 ] && npu_release; exit $rc; fi
+  trap npu_release EXIT; trap 'exit 130' INT TERM
+  child; exit $?
 fi
 
 NAME=${NAME:-gufo-port}
-if [ $STOP = 1 ]; then podman rm -f "$NAME"; exit $?; fi
+if [ $STOP = 1 ]; then podman rm -f "$NAME"; rc=$?; [ "$NPU" = 1 ] && [ -z "${NPU_POWER_DONE:-}" ] && npu_release; exit $rc; fi
 
-if [ -z "${PROFILE:-}" ]; then if [ $NPU = 1 ]; then PROFILE=plain; echo "note: --npu uses profile plain (the NPU build has no paged-KV flags)" >&2; else PROFILE=preempt-partial; fi; fi
+PROFILE=${PROFILE:-preempt-partial}
 case "$PROFILE" in
   plain) PAGED=0; PREEMPT=0; PARTIAL=0; : "${CACHE_RAM:=2147483648}" ;;
   paged) PAGED=1; PREEMPT=0; PARTIAL=0; : "${CACHE_RAM:=2147483648}" ;;
@@ -189,21 +206,11 @@ MODEL=${MODEL:-Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf}
 MTP_MODEL=${MTP_MODEL:-mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf}
 SPECULATIVE=${SPECULATIVE:-mtp}
 CONTEXT=${CONTEXT:-131072}
-if [ $NPU = 1 ]; then SESSIONS=${SESSIONS:-1}; else SESSIONS=${SESSIONS:-3}; fi
+SESSIONS=${SESSIONS:-3}
 SERVED_NAME=${SERVED_NAME:-Qwen3.8 Flash Next}
 PORT=${PORT:-8080}
 IMAGE=${IMAGE:-localhost/gufo-fork-build}
-NPU_DIR=${NPU_DIR:-/home/user/gufo-port}
-NPU_PCI=${NPU_PCI:-0000:68:00.1}
-if [ $NPU = 1 ]; then
-  [ $DETACH = 1 ] && { echo "--npu cannot be combined with --detach (the clock/power restore needs this script to stay alive)" >&2; exit 2; }
-  if [ $PAGED = 1 ] && [ -z "${GUFO_BUILD:-}" ]; then
-    echo "--npu with profile '$PROFILE' needs an NPU-enabled build that has the paged-KV flags; $NPU_DIR/build/npu does not. Set GUFO_BUILD, or use profile plain." >&2; exit 2
-  fi
-  GUFO_BUILD=${GUFO_BUILD:-$NPU_DIR/build/npu}
-else
-  GUFO_BUILD=${GUFO_BUILD:-/home/user/gufo-paged-merge/build/base}
-fi
+GUFO_BUILD=${GUFO_BUILD:-/home/user/gufo-paged-merge/build/base}
 if [ $PREEMPT = 1 ]; then CACHE_DISK_DIR=${CACHE_DISK_DIR:-/home/user/.cache/gufo-paged}; else CACHE_DISK_DIR=${CACHE_DISK_DIR:-}; fi
 
 [ -d "$MODEL_DIR" ] || { echo "model directory not found: $MODEL_DIR (mount the Windows drive read-only: udisksctl mount -b /dev/disk/by-uuid/A4EA802BEA7FF7BE -o ro)" >&2; exit 1; }
@@ -292,13 +299,11 @@ fi
 echo "profile=$PROFILE npu=$NPU context=$CONTEXT sessions=$SESSIONS port=127.0.0.1:$PORT cache-ram=$CACHE_RAM disk=${CACHE_DISK_DIR:-none} build=$GUFO_BUILD" >&2
 
 podman rm -f "$NAME" >/dev/null 2>&1   # our own name only
-if [ $NPU = 1 ]; then
-  FC=$NPU_DIR/tools/npu/fabric-clock.sh
-  restore() { podman rm -f "$NAME" >/dev/null 2>&1; pkexec sh -c "sh $FC release; echo auto > /sys/bus/pci/devices/$NPU_PCI/power/control"; }
-  trap restore EXIT
-  trap 'exit 130' INT TERM
-  pkexec sh -c "sh $FC hold && echo on > /sys/bus/pci/devices/$NPU_PCI/power/control" || exit 1
-  "$@"
-  exit $?
+if [ $NPU = 1 ] && [ -z "${NPU_POWER_DONE:-}" ]; then
+  # started by the user directly: hold the clock here and restore it when the server stops
+  npu_hold || exit 1
+  if [ $DETACH = 1 ]; then "$@"; rc=$?; [ $rc != 0 ] && npu_release; exit $rc; fi
+  trap 'podman rm -f "$NAME" >/dev/null 2>&1; npu_release' EXIT; trap 'exit 130' INT TERM
+  "$@"; exit $?
 fi
 exec "$@"
