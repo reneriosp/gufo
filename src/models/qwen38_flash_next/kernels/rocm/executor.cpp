@@ -4976,7 +4976,7 @@ bool Executor::NpuPassFailed(std::string* error_msg) const {
   unsigned bits = NpuInvalidRead();
   // Test hook: GUFO_NPU_TEST_INVALID_PASS=k reports an invalid result on the
   // k-th NPU pass of the process (counted from 0), as if a kernel had flagged
-  // it (see failure-test.sh).
+  // it.
   static const long test_pass = [] {
     const char* v = std::getenv("GUFO_NPU_TEST_INVALID_PASS");
     return v != nullptr ? std::atol(v) : -1L;
