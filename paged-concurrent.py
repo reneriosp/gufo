@@ -28,7 +28,7 @@ D = os.environ.get("PAGED_TREE", "/home/user/gufo-paged"); P_ = "/home/user/gufo
 W = "/run/media/user/A4EA802BEA7FF7BE/gufo/fn"
 NAME = "gufo-pcc"; PORT = 8094; GPU = next(__import__("glob").iglob("/sys/class/drm/card*/device/mem_info_gtt_total")).rsplit("/",1)[0]
 HEADROOM = float(sys.argv[1]) if len(sys.argv) > 1 else 0.5
-DISK = f"{D}/cache-disk-test-cc"
+DISK = "/home/user/.cache/gufo-paged-tests/concurrent"
 
 TEXT = open(f"{P_}/test-prompt.txt").read()
 A_PROMPT = "Session A.\n" + TEXT[0:36000] + "\n\nSummarize the text above in one sentence."

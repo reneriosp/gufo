@@ -11,7 +11,7 @@ MODE = sys.argv[1] if len(sys.argv) > 1 else "on"
 BIGS = int(sys.argv[2]) if len(sys.argv) > 2 else 4
 SMALL_AFTER = float(sys.argv[3]) if len(sys.argv) > 3 else 60.0
 D = "/home/user/gufo-paged-merge"; W = "/run/media/user/A4EA802BEA7FF7BE/gufo/fn"
-NAME = "gufo-p240"; PORT = 8096; DISK = f"{D}/preempt-240k-disk"
+NAME = "gufo-p240"; PORT = 8096; DISK = "/home/user/.cache/gufo-paged-tests/preempt-240k"
 TEXT = open("/home/user/gufo-port/test-prompt.txt").read()
 IMAGE = "localhost/gufo-fork-build"
 

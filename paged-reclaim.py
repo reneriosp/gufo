@@ -22,7 +22,7 @@ D = os.environ.get("PAGED_TREE", "/home/user/gufo-paged"); P = "/home/user/gufo-
 W = "/run/media/user/A4EA802BEA7FF7BE/gufo/fn"
 NAME = "gufo-pc"; PORT = 8093; GPU = next(__import__("glob").iglob("/sys/class/drm/card*/device/mem_info_gtt_total")).rsplit("/",1)[0]
 HEADROOM = float(sys.argv[1]) if len(sys.argv) > 1 else 0.8
-DISK = f"{D}/cache-disk-test"
+DISK = "/home/user/.cache/gufo-paged-tests/reclaim"
 
 TEXT = open(f"{P}/test-prompt.txt").read()
 A_PROMPT = "Session A.\n" + TEXT[0:36000] + "\n\nSummarize the text above in one sentence."

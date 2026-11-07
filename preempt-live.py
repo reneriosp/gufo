@@ -17,7 +17,7 @@ W = "/run/media/user/A4EA802BEA7FF7BE/gufo/fn"
 NAME = "gufo-pre"; PORT = 8095; GPU = "/sys/class/drm/card0/device"
 HEADROOM = float(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1][0].isdigit() else 0.45
 MODES = [a for a in sys.argv[1:] if not a[0].isdigit()] or ["I", "C", "X"]
-DISK = f"{D}/preempt-disk"
+DISK = "/home/user/.cache/gufo-paged-tests/preempt-live"
 TEXT = open("/home/user/gufo-port/test-prompt.txt").read()
 A_PROMPT = "Session A.\n" + TEXT[0:8000] + "\n\nCounting upward, one number per line:\n1\n2\n3\n"
 A_TOKENS = 12000
