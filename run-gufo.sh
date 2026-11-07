@@ -4,24 +4,26 @@
 # USAGE
 #   run-gufo.sh [--npu] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
 #
-#   The old form `run-gufo.sh [--npu] [context] [sessions]` still works (defaults 131072 and 1).
+#   The old form `run-gufo.sh [--npu] [context] [sessions]` still works (the context default is unchanged; sessions now default to 3).
 #   Every setting is an environment variable with the default shown below; a variable that is unset is simply
 #   not passed, so the server's own default applies. 
 #   Examples:
-#     run-gufo.sh                                  plain server, GPU only, 131072 context, 1 session
+#     run-gufo.sh                                  everything on: preempt-partial, vision, MTP, 131072 context, 3 sessions
+#     run-gufo.sh plain 131072 1                   upstream behaviour, nothing paged
 #     run-gufo.sh --npu 131072 1                   with the NPU path (as before)
 #     run-gufo.sh preempt 262144 3                 paged KV + preemption, 3 sessions
 #     PREEMPT_MARGIN=10 run-gufo.sh preempt-partial 131072 3
 #     THINK=off TEMPERATURE=0 run-gufo.sh
 #
 # PROFILES  (name as an argument, or PROFILE=...)
-#   plain            Upstream behaviour: every session allocates its whole context up front.            [default]
+#   plain            Upstream behaviour: every session allocates its whole context up front. [default with --npu]
 #   paged            + paged KV: KV memory is mapped on demand, idle sessions give it back, a request that does
 #                    not fit waits (PAGED_WAIT_MS) and then gets a 503 with Retry-After.
 #   preempt          + preemption: a waiting request may suspend a running one (whole session saved to the disk
 #                    cache, restored later). Uses CACHE_DISK_DIR and turns the RAM cache off (see CACHE_RAM).
-#   preempt-partial  + partial swap: only the tail KV pages the waiter needs go to disk and the victim keeps its
+#   preempt-partial  [DEFAULT] everything on. + partial swap: only the tail KV pages the waiter needs go to disk and the victim keeps its
 #                    slot (measured: 53 ms out / 71 ms in for 136 MB; whole suspend 190 / 183 ms for 247 MB).
+#   With --npu and no profile named, plain is used (the NPU build has no paged-KV flags).
 #   paged, preempt and preempt-partial need the paged-merge build (branch `preempt`).
 #
 # NPU  (--npu)
@@ -40,7 +42,7 @@
 #                default /run/media/user/A4EA802BEA7FF7BE/gufo/fn  (mount the Windows drive read-only by UUID:
 #                udisksctl mount -b /dev/disk/by-uuid/A4EA802BEA7FF7BE -o ro)
 #   MODEL        file in MODEL_DIR            default Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
-#   MMPROJ       vision sidecar (BF16) in MODEL_DIR; auto-found beside the model when unset
+#   MMPROJ       vision sidecar in MODEL_DIR                   default mmproj-BF16.gguf when that file exists; MMPROJ=off disables
 #   GUFO_BUILD   directory with the `gufo` binary (mounted read-only at /g)
 #                default /home/user/gufo-paged-merge/build/base  ($NPU_DIR/build/npu with --npu)
 #   IMAGE        container image                                          default localhost/gufo-fork-build
@@ -53,7 +55,7 @@
 #   CONTEXT      context tokens per session; 0 = model native (262144). Above 262144 --enable-yarn is added
 #                (a session stays native until it holds more than 262144 tokens)           default 131072
 #   SESSIONS     preallocated GPU sessions = requests decoding at once (-j). Each costs fixed non-KV state
-#                (~120-250 MiB) plus its KV (all of it up front on plain)                  default 1
+#                (~120-250 MiB) plus its KV (all of it up front on plain)                  default 3 (1 with --npu)
 #   SERVED_NAME  model id in the API                                       default "Qwen3.8 Flash Next"
 #
 # SPECULATIVE DECODING
@@ -170,7 +172,7 @@ fi
 NAME=${NAME:-gufo-port}
 if [ $STOP = 1 ]; then podman rm -f "$NAME"; exit $?; fi
 
-PROFILE=${PROFILE:-plain}
+if [ -z "${PROFILE:-}" ]; then if [ $NPU = 1 ]; then PROFILE=plain; echo "note: --npu uses profile plain (the NPU build has no paged-KV flags)" >&2; else PROFILE=preempt-partial; fi; fi
 case "$PROFILE" in
   plain) PAGED=0; PREEMPT=0; PARTIAL=0; : "${CACHE_RAM:=2147483648}" ;;
   paged) PAGED=1; PREEMPT=0; PARTIAL=0; : "${CACHE_RAM:=2147483648}" ;;
@@ -187,7 +189,7 @@ MODEL=${MODEL:-Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf}
 MTP_MODEL=${MTP_MODEL:-mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf}
 SPECULATIVE=${SPECULATIVE:-mtp}
 CONTEXT=${CONTEXT:-131072}
-SESSIONS=${SESSIONS:-1}
+if [ $NPU = 1 ]; then SESSIONS=${SESSIONS:-1}; else SESSIONS=${SESSIONS:-3}; fi
 SERVED_NAME=${SERVED_NAME:-Qwen3.8 Flash Next}
 PORT=${PORT:-8080}
 IMAGE=${IMAGE:-localhost/gufo-fork-build}
@@ -246,7 +248,8 @@ set -- "$@" "$IMAGE" /g/gufo serve --host 0.0.0.0 --port 8080 -j "$SESSIONS"
 set -- "$@" llm --model "/models/$MODEL" --context "$CONTEXT" --served-model-name "$SERVED_NAME" \
   --cache-ram-bytes "$CACHE_RAM" --speculative "$SPECULATIVE"
 [ "$CONTEXT" -gt 262144 ] 2>/dev/null && set -- "$@" --enable-yarn
-[ -n "${MMPROJ:-}" ] && set -- "$@" --mmproj "/models/$MMPROJ"
+if [ -z "${MMPROJ:-}" ] && [ -f "$MODEL_DIR/mmproj-BF16.gguf" ]; then MMPROJ=mmproj-BF16.gguf; fi
+[ -n "${MMPROJ:-}" ] && [ "$MMPROJ" != off ] && set -- "$@" --mmproj "/models/$MMPROJ"
 [ "$SPECULATIVE" = mtp ] && set -- "$@" --mtp-model "/models/$MTP_MODEL"
 [ -n "${DFLASH_MODEL:-}" ] && set -- "$@" --dflash-model "/models/$DFLASH_MODEL"
 [ -n "${DSPARK_MODEL:-}" ] && set -- "$@" --dspark-model "/models/$DSPARK_MODEL"
