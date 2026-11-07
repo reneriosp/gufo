@@ -4,7 +4,8 @@
 # 127.0.0.1 (never on a public interface).
 #
 # USAGE
-#   run-gufo.sh [--dry-run] [--detach] [--stop] [--help] [PROFILE]
+#   run-gufo.sh [--npu] [--dry-run] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
+#   (the old `run-gufo.sh [--npu] [context] [sessions]` form still works)
 #   Settings are environment variables (below); every one has a default, so `run-gufo.sh` alone works.
 #
 # PROFILES  (choose with the PROFILE argument or the PROFILE variable; any variable you set still wins)
@@ -15,6 +16,19 @@
 #                    the disk cache and restored later). Needs a disk cache (CACHE_DISK_DIR, set below).
 #   preempt-partial  preempt + partial swap: only the tail KV pages the waiter needs are written to disk and
 #                    the victim keeps its slot. Fastest (about 0.05 s out / 0.07 s back for ~135 MB, measured).
+#
+# NPU  (--npu; the old run-gufo.sh behaviour, restored)
+#   --npu            Use the NPU path: holds the fabric clock and keeps the NPU awake only while the server runs
+#                    (asks for root via pkexec; both are restored on exit), passes /dev/accel/accel0 and the NPU
+#                    environment (GUFO_NPU_DIR=/npu, GUFO_NPU_WHOLE=1, GUFO_TWO_BANK=1, GUFO_PREFILL_CHUNK).
+#                    Without --npu the NPU is off and no root is needed (upstream behaviour).
+#                    Needs an NPU-enabled build: GUFO_BUILD defaults to $NPU_DIR/build/npu with --npu.
+#                    The paged-merge tree has no NPU build yet. This path is NOT tested since the rewrite.
+#   NPU_DIR          Tree holding build/npu and tools/npu. default /home/user/gufo-port
+#   NPU_PCI          NPU PCI address for the power control.                                  default 0000:68:00.1
+#   Prefill chunk with --npu is 16384, or 8192 when CONTEXT x SESSIONS > 524288 (two-bank prefill needs more
+#   scratch; measured: load fails otherwise). --enable-yarn is added above 262144 context as before.
+#   --npu cannot be used with --detach (the clock/power restore needs this script to stay alive).
 #
 # CORE
 #   MODEL_DIR        Directory with the GGUF files, mounted read-only at /models.
@@ -110,14 +124,16 @@
 #   - --dry-run prints the exact podman command and exits.  --detach runs in the background (stop with --stop).
 set -u
 
-DRY=0; DETACH=0; STOP=0
+DRY=0; DETACH=0; STOP=0; NPU=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY=1 ;;
     --detach|-d) DETACH=1 ;;
     --stop) STOP=1 ;;
+    --npu) NPU=1 ;;
     -h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     plain|paged|preempt|preempt-partial) PROFILE=$1 ;;
+    [0-9]*) if [ -z "${CONTEXT_SET:-}" ]; then CONTEXT=$1; CONTEXT_SET=1; else SESSIONS=$1; fi ;;   # old style: run-gufo.sh [context] [sessions]
     *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
   esac
   shift
@@ -126,8 +142,8 @@ done
 # --- rootless podman storage belongs to the user, not root ---
 RUN_AS=${RUN_AS:-user}
 if [ "$(id -u)" = 0 ] && [ "$RUN_AS" != root ]; then
-  exec runuser -u "$RUN_AS" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$RUN_AS")" PROFILE="${PROFILE:-}" "$0" \
-    $( [ $DRY = 1 ] && echo --dry-run ) $( [ $DETACH = 1 ] && echo --detach ) $( [ $STOP = 1 ] && echo --stop )
+  exec runuser -u "$RUN_AS" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$RUN_AS")" PROFILE="${PROFILE:-}" CONTEXT="${CONTEXT:-}" SESSIONS="${SESSIONS:-}" "$0" \
+    $( [ $DRY = 1 ] && echo --dry-run ) $( [ $DETACH = 1 ] && echo --detach ) $( [ $STOP = 1 ] && echo --stop ) $( [ $NPU = 1 ] && echo --npu )
 fi
 
 NAME=${NAME:-gufo-paged}
@@ -146,7 +162,10 @@ SESSIONS=${SESSIONS:-3}
 SERVED_NAME=${SERVED_NAME:-fn}
 PORT=${PORT:-8080}
 IMAGE=${IMAGE:-localhost/gufo-fork-build}
-GUFO_BUILD=${GUFO_BUILD:-/home/user/gufo-paged-merge/build/base}
+NPU_DIR=${NPU_DIR:-/home/user/gufo-port}
+NPU_PCI=${NPU_PCI:-0000:68:00.1}
+if [ $NPU = 1 ]; then GUFO_BUILD=${GUFO_BUILD:-$NPU_DIR/build/npu}; else GUFO_BUILD=${GUFO_BUILD:-/home/user/gufo-paged-merge/build/base}; fi
+[ $NPU = 1 ] && [ $DETACH = 1 ] && { echo "--npu cannot be combined with --detach" >&2; exit 2; }
 CACHE_DISK_BYTES=${CACHE_DISK_BYTES:-8589934592}
 LOG_LEVEL=${LOG_LEVEL:-info}
 
@@ -181,6 +200,12 @@ fi
 set -- podman run --name "$NAME" --device /dev/kfd --device /dev/dri --group-add keep-groups \
   --ulimit memlock=-1 -p "127.0.0.1:$PORT:8080" \
   -v "$GUFO_BUILD":/g:ro,Z -v "$MODEL_DIR":/models:ro -v "$CACHE_DISK_DIR":/cachedisk:Z
+if [ $NPU = 1 ]; then
+  CHUNK=16384; [ $((CONTEXT * SESSIONS)) -gt 524288 ] && CHUNK=8192
+  PREFILL_CHUNK=${PREFILL_CHUNK_NPU:-$CHUNK}
+  set -- "$@" --device /dev/accel/accel0 -v "$NPU_DIR/tools/npu":/npu:ro,Z \
+    -e GUFO_NPU_DIR=/npu -e GUFO_NPU_WHOLE=1 -e GUFO_TWO_BANK=1 -e "GUFO_PREFILL_CHUNK=$CHUNK"
+fi
 [ $DETACH = 1 ] && set -- "$@" -d || set -- "$@" --rm
 [ "$PAGED" = 1 ] && [ -n "${PAGED_DEBUG:-}" ] && set -- "$@" -e "GUFO_PAGED_KV_DEBUG=$PAGED_DEBUG"
 [ -n "${PREEMPT_PARTIAL_MAX_SHARE:-}" ] && set -- "$@" -e "GUFO_PAGED_KV_PREEMPT_PARTIAL_MAX_SHARE=$PREEMPT_PARTIAL_MAX_SHARE"
@@ -219,4 +244,13 @@ fi
 echo "profile=$PROFILE context=$CONTEXT sessions=$SESSIONS port=127.0.0.1:$PORT cache-ram=$CACHE_RAM disk=$CACHE_DISK_DIR" >&2
 if [ $DRY = 1 ]; then printf '%s\n' "$*"; exit 0; fi
 podman rm -f "$NAME" >/dev/null 2>&1   # our own name only
+if [ $NPU = 1 ]; then
+  FC=$NPU_DIR/tools/npu/fabric-clock.sh
+  restore() { podman rm -f "$NAME" >/dev/null 2>&1; pkexec sh -c "sh $FC release; echo auto > /sys/bus/pci/devices/$NPU_PCI/power/control"; }
+  trap restore EXIT
+  trap 'exit 130' INT TERM
+  pkexec sh -c "sh $FC hold && echo on > /sys/bus/pci/devices/$NPU_PCI/power/control" || exit 1
+  "$@"
+  exit $?
+fi
 exec "$@"
