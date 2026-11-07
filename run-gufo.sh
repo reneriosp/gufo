@@ -56,7 +56,8 @@
 #                (a session stays native until it holds more than 262144 tokens)           default 131072
 #   SESSIONS     preallocated GPU sessions = requests decoding at once (-j). Each costs fixed non-KV state
 #                (~120-250 MiB) plus its KV (all of it up front on plain)                  default 3
-#   SERVED_NAME  model id in the API                                       default "Qwen3.8 Flash Next"
+#   SERVED_NAME  model id in the API (clients must use it)  default "Qwen3.8 Flash Next <context>", e.g.
+#                "Qwen3.8 Flash Next 128k" for 131072, "... 400k" for 400000, "... 400" for 400 tokens
 #
 # SPECULATIVE DECODING
 #   SPECULATIVE  mtp | dspark | dflash2 | off                                               default mtp
@@ -207,7 +208,14 @@ MTP_MODEL=${MTP_MODEL:-mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf}
 SPECULATIVE=${SPECULATIVE:-mtp}
 CONTEXT=${CONTEXT:-131072}
 SESSIONS=${SESSIONS:-3}
-SERVED_NAME=${SERVED_NAME:-Qwen3.8 Flash Next}
+if [ -z "${SERVED_NAME:-}" ]; then
+  # name carries the context so clients and logs show what this server was started with: 131072 -> 128k, 400000 -> 400k
+  c=$CONTEXT; [ "$c" = 0 ] && c=262144
+  if [ "$c" -ge 1000 ] 2>/dev/null; then
+    if [ $((c % 1024)) = 0 ]; then ctxname="$((c / 1024))k"; elif [ $((c % 1000)) = 0 ]; then ctxname="$((c / 1000))k"; else ctxname="${c}"; fi
+  else ctxname="${c}"; fi
+  SERVED_NAME="Qwen3.8 Flash Next $ctxname"
+fi
 PORT=${PORT:-8080}
 IMAGE=${IMAGE:-localhost/gufo-fork-build}
 GUFO_BUILD=${GUFO_BUILD:-/home/user/gufo-paged-merge/build/base}
