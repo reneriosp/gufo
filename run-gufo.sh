@@ -2,17 +2,17 @@
 # run-gufo.sh - launcher for the Gufo text server (Qwen3.8 Flash-Next Q4_K_XL, MTP drafting) in a container.
 #
 # USAGE
-#   run-gufo.sh [--npu] [--dry-run] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
+#   run-gufo.sh [--npu] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
 #
 #   The old form `run-gufo.sh [--npu] [context] [sessions]` still works (defaults 131072 and 1).
 #   Every setting is an environment variable with the default shown below; a variable that is unset is simply
-#   not passed, so the server's own default applies. `--dry-run` prints the exact podman command and exits.
+#   not passed, so the server's own default applies. 
 #   Examples:
 #     run-gufo.sh                                  plain server, GPU only, 131072 context, 1 session
 #     run-gufo.sh --npu 131072 1                   with the NPU path (as before)
 #     run-gufo.sh preempt 262144 3                 paged KV + preemption, 3 sessions
 #     PREEMPT_MARGIN=10 run-gufo.sh preempt-partial 131072 3
-#     THINK=off TEMPERATURE=0 run-gufo.sh --dry-run
+#     THINK=off TEMPERATURE=0 run-gufo.sh
 #
 # PROFILES  (name as an argument, or PROFILE=...)
 #   plain            Upstream behaviour: every session allocates its whole context up front.            [default]
@@ -142,10 +142,9 @@
 #   is reported and left alone. Warns when the GPU is already busy (two servers will not both fit the model).
 set -u
 
-DRY=0; DETACH=0; STOP=0; NPU=0; NUMS=0
+DETACH=0; STOP=0; NPU=0; NUMS=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --dry-run) DRY=1 ;;
     --detach|-d) DETACH=1 ;;
     --stop) STOP=1 ;;
     --npu) NPU=1 ;;
@@ -165,8 +164,7 @@ RUN_AS=${RUN_AS:-user}
 if [ "$(id -u)" = 0 ] && [ "$RUN_AS" != root ]; then
   exec runuser -u "$RUN_AS" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$RUN_AS")" \
     PROFILE="${PROFILE:-}" CONTEXT="${CONTEXT:-}" SESSIONS="${SESSIONS:-}" "$0" \
-    $( [ $DRY = 1 ] && echo --dry-run ) $( [ $DETACH = 1 ] && echo --detach ) \
-    $( [ $STOP = 1 ] && echo --stop ) $( [ $NPU = 1 ] && echo --npu )
+    $( [ $DETACH = 1 ] && echo --detach ) $( [ $STOP = 1 ] && echo --stop ) $( [ $NPU = 1 ] && echo --npu )
 fi
 
 NAME=${NAME:-gufo-port}
@@ -209,16 +207,14 @@ if [ $PREEMPT = 1 ]; then CACHE_DISK_DIR=${CACHE_DISK_DIR:-/home/user/.cache/guf
 [ -d "$MODEL_DIR" ] || { echo "model directory not found: $MODEL_DIR (mount the Windows drive read-only: udisksctl mount -b /dev/disk/by-uuid/A4EA802BEA7FF7BE -o ro)" >&2; exit 1; }
 [ -x "$GUFO_BUILD/gufo" ] || { echo "no gufo binary at $GUFO_BUILD/gufo" >&2; exit 1; }
 
-if [ $DRY = 0 ]; then
-  if ss -ltn 2>/dev/null | awk '{print $4}' | grep -q "^127.0.0.1:$PORT\$" && ! podman ps -q -f "name=^$NAME\$" | grep -q .; then
-    echo "port $PORT is in use by something that is not container '$NAME'. Not touching it." >&2
-    podman ps --format '{{.Names}} {{.Ports}}' | grep ":$PORT->" >&2
-    exit 1
-  fi
-  busy=$(cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null | sort -n | tail -1)
-  [ "${busy:-0}" -gt 20 ] 2>/dev/null && echo "warning: GPU is ${busy}% busy; another server may be using it." >&2
-  [ -n "$CACHE_DISK_DIR" ] && mkdir -p "$CACHE_DISK_DIR"
+if ss -ltn 2>/dev/null | awk '{print $4}' | grep -q "^127.0.0.1:$PORT\$" && ! podman ps -q -f "name=^$NAME\$" | grep -q .; then
+  echo "port $PORT is in use by something that is not container '$NAME'. Not touching it." >&2
+  podman ps --format '{{.Names}} {{.Ports}}' | grep ":$PORT->" >&2
+  exit 1
 fi
+busy=$(cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null | sort -n | tail -1)
+[ "${busy:-0}" -gt 20 ] 2>/dev/null && echo "warning: GPU is ${busy}% busy; another server may be using it." >&2
+[ -n "$CACHE_DISK_DIR" ] && mkdir -p "$CACHE_DISK_DIR"
 
 # ---- container arguments ----
 set -- podman run --name "$NAME" --device /dev/kfd --device /dev/dri --group-add keep-groups \
@@ -291,7 +287,6 @@ fi
 [ -n "${EXTRA_ARGS:-}" ] && set -- "$@" $EXTRA_ARGS
 
 echo "profile=$PROFILE npu=$NPU context=$CONTEXT sessions=$SESSIONS port=127.0.0.1:$PORT cache-ram=$CACHE_RAM disk=${CACHE_DISK_DIR:-none} build=$GUFO_BUILD" >&2
-if [ $DRY = 1 ]; then printf '%s\n' "$*"; exit 0; fi
 
 podman rm -f "$NAME" >/dev/null 2>&1   # our own name only
 if [ $NPU = 1 ]; then
