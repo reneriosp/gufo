@@ -33,7 +33,7 @@ SMALL = "Short question.\n" + TEXT[10000:30000] + "\n\nSummarize the text above 
 def start():
     pod("rm", "-f", NAME); shutil.rmtree(DISK, ignore_errors=True); os.makedirs(DISK)
     flags = ["--paged-kv", "on", "--paged-kv-wait-ms", "3600000"]
-    if MODE == "on": flags += ["--paged-kv-preempt", "on"]
+    if MODE == "on": flags += ["--paged-kv-preempt", "on"] + (["--paged-kv-preempt-partial", "on"] if os.environ.get("PREEMPT_PARTIAL") else [])
     r = pod("run", "-d", "--name", NAME, "--device", "/dev/kfd", "--device", "/dev/dri", "--group-add", "keep-groups",
             "--ulimit", "memlock=-1", "-p", f"127.0.0.1:{PORT}:8080", "-e", "GUFO_PAGED_KV_DEBUG=0",
             "-v", f"{D}/build/base:/g:ro,Z", "-v", f"{W}:/models:ro", "-v", f"{DISK}:/cachedisk:Z", IMAGE, "/g/gufo",
