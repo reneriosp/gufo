@@ -42,8 +42,8 @@
 #   CONTEXT          Context tokens per session. 0 = model native (262144). Above 262144 --enable-yarn is added
 #                    automatically.                                                          default 131072
 #   SESSIONS         Preallocated GPU sessions = most requests decoding at once. Each costs fixed non-KV state
-#                    (~120-250 MiB) plus its KV.                                              default 3
-#   SERVED_NAME      Model id the API reports.                                               default fn
+#                    (~120-250 MiB) plus its KV.                                              default 1
+#   SERVED_NAME      Model id the API reports.                                               default "Qwen3.8 Flash Next" (the live test scripts use fn)
 #   PORT             Host port (bound to 127.0.0.1 only).                                    default 8080
 #   NAME             Container name. Only a container with this exact name is ever replaced. default gufo-paged
 #   IMAGE            Container image.                                                        default localhost/gufo-fork-build
@@ -56,7 +56,7 @@
 #                    skew the memory floor), 2147483648 otherwise.
 #   CACHE_DISK_DIR   --cache-disk directory (restart-safe cache; also where suspended states and partial-swap
 #                    files go, under <dir>/swap). Required for the preempt profiles.
-#                    default /home/user/.cache/gufo-paged (created; one server process owns it)
+#                    preempt profiles: /home/user/.cache/gufo-paged (created; one server process owns it). Plain/paged profiles use no disk cache unless you set this.
 #   CACHE_DISK_BYTES --cache-disk-bytes: disk cache budget.                                 default 8589934592 (8 GiB)
 #                    Suspended states live here too: size it above the biggest KV you expect to suspend.
 #
@@ -158,8 +158,8 @@ MTP_MODEL=${MTP_MODEL:-mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf}
 SPECULATIVE=${SPECULATIVE:-mtp}
 DRAFT_TOKENS=${DRAFT_TOKENS:-7}
 CONTEXT=${CONTEXT:-131072}
-SESSIONS=${SESSIONS:-3}
-SERVED_NAME=${SERVED_NAME:-fn}
+SESSIONS=${SESSIONS:-1}
+SERVED_NAME=${SERVED_NAME:-Qwen3.8 Flash Next}
 PORT=${PORT:-8080}
 IMAGE=${IMAGE:-localhost/gufo-fork-build}
 NPU_DIR=${NPU_DIR:-/home/user/gufo-port}
@@ -176,8 +176,7 @@ case "$PROFILE" in
   preempt-partial) PAGED=1; PREEMPT=1; PARTIAL=1; : "${CACHE_RAM:=off}" ;;
 esac
 [ -n "${PREEMPT_PARTIAL:-}" ] && { [ "$PREEMPT_PARTIAL" = on ] && PARTIAL=1 || PARTIAL=0; }
-CACHE_DISK_DIR=${CACHE_DISK_DIR:-/home/user/.cache/gufo-paged}
-if [ "$PREEMPT" = 1 ] && [ -z "$CACHE_DISK_DIR" ]; then echo "preemption needs CACHE_DISK_DIR" >&2; exit 2; fi
+if [ "$PREEMPT" = 1 ]; then CACHE_DISK_DIR=${CACHE_DISK_DIR:-/home/user/.cache/gufo-paged}; else CACHE_DISK_DIR=${CACHE_DISK_DIR:-}; fi
 
 [ -d "$MODEL_DIR" ] || { echo "model directory not found: $MODEL_DIR (mount the Windows drive read-only: udisksctl mount -b /dev/disk/by-uuid/A4EA802BEA7FF7BE -o ro)" >&2; exit 1; }
 [ -x "$GUFO_BUILD/gufo" ] || { echo "no gufo binary at $GUFO_BUILD/gufo" >&2; exit 1; }
@@ -193,16 +192,16 @@ if [ $DRY = 0 ]; then
   fi
   busy=$(cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null | sort -n | tail -1)
   [ "${busy:-0}" -gt 20 ] 2>/dev/null && echo "warning: GPU is ${busy}% busy; another server may be using it." >&2
-  mkdir -p "$CACHE_DISK_DIR"
+  [ -n "$CACHE_DISK_DIR" ] && mkdir -p "$CACHE_DISK_DIR"
 fi
 
 # --- build the command ---
 set -- podman run --name "$NAME" --device /dev/kfd --device /dev/dri --group-add keep-groups \
   --ulimit memlock=-1 -p "127.0.0.1:$PORT:8080" \
-  -v "$GUFO_BUILD":/g:ro,Z -v "$MODEL_DIR":/models:ro -v "$CACHE_DISK_DIR":/cachedisk:Z
+  -v "$GUFO_BUILD":/g:ro,Z -v "$MODEL_DIR":/models:ro
+[ -n "$CACHE_DISK_DIR" ] && set -- "$@" -v "$CACHE_DISK_DIR":/cachedisk:Z
 if [ $NPU = 1 ]; then
   CHUNK=16384; [ $((CONTEXT * SESSIONS)) -gt 524288 ] && CHUNK=8192
-  PREFILL_CHUNK=${PREFILL_CHUNK_NPU:-$CHUNK}
   set -- "$@" --device /dev/accel/accel0 -v "$NPU_DIR/tools/npu":/npu:ro,Z \
     -e GUFO_NPU_DIR=/npu -e GUFO_NPU_WHOLE=1 -e GUFO_TWO_BANK=1 -e "GUFO_PREFILL_CHUNK=$CHUNK"
 fi
@@ -219,9 +218,11 @@ done
 set -- "$@" "$IMAGE" /g/gufo serve --host 0.0.0.0 --port 8080 -j "$SESSIONS" --log-level "$LOG_LEVEL" llm \
   --model "/models/$MODEL" --context "$CONTEXT" --served-model-name "$SERVED_NAME" \
   --speculative "$SPECULATIVE" --draft-tokens "$DRAFT_TOKENS" \
-  --cache-ram-bytes "$CACHE_RAM" --cache-disk /cachedisk --cache-disk-bytes "$CACHE_DISK_BYTES" \
-  --prefill-chunk "${PREFILL_CHUNK:-512}" --max-pending "${MAX_PENDING:-16}" \
-  --request-timeout-ms "${REQUEST_TIMEOUT_MS:-0}"
+  --cache-ram-bytes "$CACHE_RAM"
+[ -n "$CACHE_DISK_DIR" ] && set -- "$@" --cache-disk /cachedisk --cache-disk-bytes "$CACHE_DISK_BYTES"
+[ -n "${PREFILL_CHUNK:-}" ] && set -- "$@" --prefill-chunk "$PREFILL_CHUNK"
+[ -n "${MAX_PENDING:-}" ] && set -- "$@" --max-pending "$MAX_PENDING"
+[ -n "${REQUEST_TIMEOUT_MS:-}" ] && set -- "$@" --request-timeout-ms "$REQUEST_TIMEOUT_MS"
 [ "$SPECULATIVE" = mtp ] && set -- "$@" --mtp-model "/models/$MTP_MODEL"
 [ "$CONTEXT" -gt 262144 ] 2>/dev/null && set -- "$@" --enable-yarn
 [ -n "${TRACE_FILE:-}" ] && set -- "$@" --trace "$TRACE_FILE"
