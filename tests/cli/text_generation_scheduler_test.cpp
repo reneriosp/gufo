@@ -237,6 +237,7 @@ struct FakeControl {
   std::atomic<bool> reclaim_supported{false};
   std::atomic<std::size_t> device_releases{0};
   std::chrono::microseconds advance_delay{0};
+  std::chrono::microseconds prefill_delay{0};
   // What the runner was told a request may generate (0 = never told).
   std::atomic<std::size_t> last_reserved_budget{0};
   [[nodiscard]] bool Retains() const {
@@ -455,6 +456,8 @@ public:
   [[nodiscard]] TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) const override {
+    if (control_->prefill_delay.count() > 0)
+      std::this_thread::sleep_for(control_->prefill_delay);
     auto& fake = RequireFakeState(state);
     if (offset != fake.position || prompt.empty()) {
       throw std::logic_error("invalid scheduler fake prefill");
@@ -3543,6 +3546,46 @@ void TestWithoutPreemptionTheSmallRequestWaits() {
   gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "");
 }
 
+// A request preempted while it is still reading its prompt must go on reading
+// the whole prompt after it resumes (it once resumed with the saved frontier as
+// its entire prompt and answered a question it had not finished reading).
+void TestPreemptionDuringPrefillKeepsTheWholePrompt() {
+  SetPreemptEnvironment(true);
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 4096;
+  control->snapshots = true;
+  control->reclaim_supported = true;
+  control->prefill_capacity = 40;
+  control->prefill_delay = std::chrono::microseconds(8000);
+  control->refuse_memory = [&](std::size_t prompt_tokens) {
+    return prompt_tokens == 3 && control->device_releases.load() == 0;
+  };
+  auto scheduler = MakeScheduler(control, 3);
+  auto big = scheduler->Submit(BigPrompt(2000), 5, 0.0F);
+  for (int i = 0; i < 2000; ++i) {   // its first prefill chunk has started
+    const auto events = control->Events();
+    if (EventIndex(events, EventKind::kPrefill, 1) < events.size())
+      break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  auto small = scheduler->Submit({2, 20, 30}, 4, 0.0F);
+  const auto small_result = small.Wait();
+  Expect(small_result.tokens == ExpectedTokens(2, 4),
+         "the small request overtakes the one still reading its prompt");
+  const auto big_result = big.Wait();
+  Expect(big_result.tokens == ExpectedTokens(1, 5),
+         "the preempted request still produces its answer");
+  Expect(big_result.preemptions >= 1,
+         "it was preempted during its prefill");
+  std::size_t reached = 0;
+  for (const auto& event : control->Events())
+    if (event.kind == EventKind::kPrefill && event.label == 1)
+      reached = std::max(reached, event.index + event.count);
+  Expect(reached == 2000,
+         "its prefill went on to the end of the whole prompt after resuming");
+  SetPreemptEnvironment(false);
+}
+
 // A request cancelled while suspended ends cleanly and frees its place.
 void TestPreemptedRequestCanBeCancelled() {
   SetPreemptEnvironment(true);
@@ -3927,6 +3970,7 @@ int main() {
   TestIgnoreEosIsRequestScoped();
   TestPreemptionLetsASmallRequestOvertakeABigOne();
   TestWithoutPreemptionTheSmallRequestWaits();
+  TestPreemptionDuringPrefillKeepsTheWholePrompt();
   TestPreemptedRequestCanBeCancelled();
   TestUnrescuableWaitIsRefusedAtOnceWithAnEstimate();
   TestWaitingRequestPublishesAKeepaliveComment();

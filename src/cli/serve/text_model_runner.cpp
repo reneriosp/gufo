@@ -768,6 +768,11 @@ struct TextRunnerPool::Request::Impl {
   // Set by TextRunnerPool::Suspend: the tokens of the saved frontier. The
   // lease is gone while this is set. Acquire options kept to re-lease with.
   std::optional<std::vector<TextRunnerToken>> suspended_tokens;
+  // What the resumed request is built from: the whole prompt, plus the answer
+  // so far when decoding had started. (The saved frontier alone is only the
+  // part already executed; a request suspended during prefill still has the
+  // rest of its prompt to read.)
+  std::vector<TextRunnerToken> resume_prompt;
   std::size_t suspend_bytes{0};
   double suspend_ms{0.0};
   bool reuse_prompt{true};
@@ -1632,6 +1637,10 @@ bool TextRunnerPool::Suspend(Request& request) {
   }
   impl.lease.reset();
   impl.suspended_tokens = frontier;
+  impl.resume_prompt = impl.prompt;
+  if (impl.decode_ready)
+    impl.resume_prompt.insert(impl.resume_prompt.end(), impl.generated.begin(),
+                              impl.generated.end());
   const auto started = std::chrono::steady_clock::now();
   std::size_t captured_bytes = 0;
   const bool released =
@@ -1665,7 +1674,8 @@ void TextRunnerPool::Resume(Request& request,
   }
   // The saved frontier is the new prompt; the sampler and every host-side
   // counter carry over unchanged.
-  std::vector<TextRunnerToken> full = *old.suspended_tokens;
+  std::vector<TextRunnerToken> full = old.resume_prompt;
+  const std::size_t frontier_size = old.suspended_tokens->size();
   auto lease = impl_->component_cache->Acquire(
       full, is_cancelled, old.context, old.reuse_prompt, 0, old.stop_at_eos,
       old.persist);
@@ -1674,8 +1684,8 @@ void TextRunnerPool::Resume(Request& request,
   const auto restored = lease->cached_tokens();
   // The exact checkpoint exists but was skipped (no room to load it yet):
   // recomputing would be correct but slow and not bit-identical, so wait.
-  if (!allow_degraded && restored < full.size() &&
-      lease->lookup().checkpoint_tokens >= full.size()) {
+  if (!allow_degraded && restored < frontier_size &&
+      lease->lookup().checkpoint_tokens >= frontier_size) {
     lease.reset();
     throw TextGenerationError(TextGenerationErrorCode::kMemoryExhausted,
                               "not enough device memory to restore a "
@@ -1699,7 +1709,10 @@ void TextRunnerPool::Resume(Request& request,
   fresh->suspend_bytes = old.suspend_bytes;
   fresh->suspend_ms = old.suspend_ms;
   fresh->reserved = false;
-  fresh->prompt_snapshot_attempted = fresh->prefill_offset >= fresh->prompt.size();
+  // Fully restored (decode ready): the prompt snapshot was published already.
+  // A request with prompt left keeps the constructor's own bookkeeping.
+  if (fresh->prefill_offset >= fresh->prompt.size())
+    fresh->prompt_snapshot_attempted = true;
   if (restored_tokens)
     *restored_tokens = restored;
   request.impl_ = std::move(fresh);
