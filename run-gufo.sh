@@ -11,7 +11,7 @@
 #     run-gufo.sh                                  everything on: NPU, preempt-partial, vision, MTP, 131072 context, 3 sessions
 #     run-gufo.sh plain 131072 1                   upstream behaviour, nothing paged
 #     run-gufo.sh --no-npu                         the same without the NPU (no root needed)
-#     run-gufo.sh preempt 262144 3                 paged KV + preemption, 3 sessions
+#     run-gufo.sh preempt 256 3                    256 = 256000 tokens; 400 or 400k = 400000                 paged KV + preemption, 3 sessions
 #     PREEMPT_MARGIN=10 run-gufo.sh preempt-partial 131072 3
 #     THINK=off TEMPERATURE=0 run-gufo.sh
 #
@@ -52,7 +52,8 @@
 #                                                                          default user
 #
 # MODEL / CONTEXT
-#   CONTEXT      context tokens per session; 0 = model native (262144). Above 262144 --enable-yarn is added
+#   CONTEXT      context tokens per session; 0 = model native (262144). A number below 1000 or with a k suffix is
+#                thousands: 400 or 400k = 400000, 128 = 128000 (131072 and other full counts are used as given). Above 262144 --enable-yarn is added
 #                (a session stays native until it holds more than 262144 tokens)           default 131072
 #   SESSIONS     preallocated GPU sessions = requests decoding at once (-j). Each costs fixed non-KV state
 #                (~120-250 MiB) plus its KV (all of it up front on plain)                  default 3
@@ -207,6 +208,12 @@ MODEL=${MODEL:-Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf}
 MTP_MODEL=${MTP_MODEL:-mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf}
 SPECULATIVE=${SPECULATIVE:-mtp}
 CONTEXT=${CONTEXT:-131072}
+# 400 or 400k -> 400000 tokens; 128 -> 128000; 131072 and 0 are used as given
+case "$CONTEXT" in
+  *[kK]) CONTEXT=$(( ${CONTEXT%[kK]} * 1000 )) ;;
+  *[!0-9]*) echo "bad CONTEXT: $CONTEXT (use a token count, or a number of thousands like 400 or 400k)" >&2; exit 2 ;;
+  *) [ "$CONTEXT" -gt 0 ] && [ "$CONTEXT" -lt 1000 ] && CONTEXT=$((CONTEXT * 1000)) ;;
+esac
 SESSIONS=${SESSIONS:-3}
 if [ -z "${SERVED_NAME:-}" ]; then
   # name carries the context so clients and logs show what this server was started with: 131072 -> 128k, 400000 -> 400k
