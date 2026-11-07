@@ -2451,7 +2451,7 @@ struct TextGenerationScheduler::Impl {
 
   [[nodiscard]] preempt::Runner ViewOf(
       const std::shared_ptr<ScheduledRequest>& request, bool only_running,
-      Clock::time_point now) const {
+      Clock::time_point now, double partial_release_bytes = 0.0) const {
     const ScheduledRequest& r = *request;
     preempt::Runner v;
     v.id = r.id;
@@ -2470,6 +2470,14 @@ struct TextGenerationScheduler::Impl {
     v.safe_point = now >= r.next_preempt_try && !r.advance_pending &&
                    !IsTerminal(request) && r.runner_request.CanSuspend();
     v.only_running = only_running;
+    if (partial_release_bytes > 0.0) {
+      // Only the pages a waiter needs go, to disk, and nothing is recomputed.
+      v.freed_gib = partial_release_bytes / kGiB;
+      v.swap_ms = storage.WriteMs(partial_release_bytes) +
+                  storage.ReadMs(partial_release_bytes);
+      v.safe_point = now >= r.next_preempt_try && !IsTerminal(request) &&
+                     r.runner_request.CanSwapOut();
+    }
     return v;
   }
 
@@ -2488,12 +2496,70 @@ struct TextGenerationScheduler::Impl {
     queue.erase(std::remove(queue.begin(), queue.end(), request), queue.end());
   }
 
+  // A partially swapped request still holds its lease: read its pages back.
+  bool ResumeSwapped(const std::shared_ptr<ScheduledRequest>& request,
+                     std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
+                     std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
+                     Clock::time_point now) {
+    const double bytes =
+        static_cast<double>(request->runner_request.swap_released_bytes());
+    const auto started = Clock::now();
+    TextRunnerPool::SwapInResult result;
+    try {
+      result = runner_pool->SwapIn(request->runner_request);
+    } catch (...) {
+      CompleteFailure(request, std::current_exception());
+      return true;
+    }
+    if (result == TextRunnerPool::SwapInResult::kNoMemory) {
+      request->resume_retry_at = now + kMemoryRetryInterval;
+      memory_stuck_iteration = true;
+      return false;
+    }
+    if (result == TextRunnerPool::SwapInResult::kFailed) {
+      CompleteFailure(request,
+                      std::make_exception_ptr(std::runtime_error(
+                          "the swapped-out KV cache could not be read back")));
+      return true;
+    }
+    progress.fetch_add(1, std::memory_order_relaxed);
+    const auto done = Clock::now();
+    const double ms = ToMs(done - started);
+    storage.ObserveRead(bytes, ms);
+    if (request->suspended_at)
+      request->paused_total_ms += ToMs(done - *request->suspended_at);
+    request->suspended_at.reset();
+    detail::PreemptRestoresTotal().fetch_add(1, std::memory_order_relaxed);
+    if (detail::PreemptedNow().load(std::memory_order_relaxed) > 0)
+      detail::PreemptedNow().fetch_sub(1, std::memory_order_relaxed);
+    detail::PreemptReadGibps().store(storage.read_gibps_large(),
+                                     std::memory_order_relaxed);
+    request->restored_at = done;
+    request->reserved_for_waiter = 0;
+    request->wait_kind.store(0, std::memory_order_relaxed);
+    Logger::Info("scheduler",
+                 "event=swap_in request=" + std::to_string(request->id) +
+                     " bytes=" + std::to_string(static_cast<long long>(bytes)) +
+                     " swap_in_ms=" + std::to_string(ms) + " paused_ms=" +
+                     std::to_string(request->paused_total_ms));
+    if (request->runner_request.prefill_complete() &&
+        !request->runner_request.ReservationPending()) {
+      request->decode_due = true;
+      decoding.push_back(request);
+    } else {
+      prefilling.push_back(request);
+    }
+    return true;
+  }
+
   // Brings one preempted request back: re-leases its saved state and queues
   // it where it left off. False when it stays suspended (no memory yet).
   bool ResumeOne(const std::shared_ptr<ScheduledRequest>& request,
                  std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
                  std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
                  Clock::time_point now) {
+    if (request->runner_request.kv_swapped())
+      return ResumeSwapped(request, prefilling, decoding, now);
     std::size_t restored = 0;
     const std::size_t saved = request->runner_request.resident_tokens();
     try {
@@ -2601,6 +2667,46 @@ struct TextGenerationScheduler::Impl {
 
   // The head waiter (highest priority among memory-waiting requests) takes
   // memory from a running request when the rules allow it.
+  // Bytes a preempted request holds on disk.
+  [[nodiscard]] static double HeldBytes(const ScheduledRequest& r) {
+    return static_cast<double>(r.runner_request.kv_swapped()
+                                   ? r.runner_request.swap_released_bytes()
+                                   : r.runner_request.suspend_bytes());
+  }
+
+  // Bookkeeping shared by both ways of preempting: learned speeds, budgets,
+  // counters, the victim's place in the preempted queue and the waiter's
+  // reservation.
+  void RecordPreemption(
+      const std::shared_ptr<ScheduledRequest>& victim,
+      const std::shared_ptr<ScheduledRequest>& head, double bytes, double ms,
+      Clock::time_point done,
+      std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
+      std::deque<std::shared_ptr<ScheduledRequest>>& decoding) {
+    storage.ObserveWrite(bytes, ms);
+    write_budget.Record(NowMs(), bytes);
+    detail::PreemptionsTotal().fetch_add(1, std::memory_order_relaxed);
+    detail::PreemptedNow().fetch_add(1, std::memory_order_relaxed);
+    detail::PreemptWrittenBytesTotal().fetch_add(
+        static_cast<std::uint64_t>(bytes), std::memory_order_relaxed);
+    detail::PreemptWriteGibps().store(storage.write_gibps_large(),
+                                      std::memory_order_relaxed);
+    preempt_rate.Record(NowMs());
+    ++victim->preempt_count;
+    victim->suspended_at = done;
+    victim->reserved_for_waiter = head->id;
+    victim->resume_retry_at = done + kMemoryRetryInterval;
+    ++head->victims_taken;
+    head->hol_reserved = true;
+    head->memory_retry_at = done;
+    EraseRequest(prefilling, victim);
+    EraseRequest(decoding, victim);
+    preempted.push_back(victim);
+    // The waiter retries first: bring it to the front of the prefill queue.
+    EraseRequest(prefilling, head);
+    prefilling.push_front(head);
+  }
+
   void PreemptFor(const std::shared_ptr<ScheduledRequest>& head,
                   double head_priority,
                   std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
@@ -2627,11 +2733,29 @@ struct TextGenerationScheduler::Impl {
       consider(r);
     for (const auto& r : decoding)
       consider(r);
-    for (const auto& r : candidates)
-      views.push_back(ViewOf(r, running == 1, now));
+    // With partial swap a victim gives up only what the waiter needs (plus a
+    // margin), unless that is most of it, when suspending the whole request
+    // is as good and simpler.
+    const double need_bytes =
+        static_cast<double>(head->runner_request.prompt_tokens()) *
+        bytes_per_token.value();
+    const bool partial_possible =
+        preempt_config.partial && runner_pool->SupportsPartialSwap();
+    std::vector<double> releases(candidates.size(), 0.0);
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+      const double resident_bytes =
+          static_cast<double>(candidates[i]->runner_request.resident_tokens()) *
+          bytes_per_token.value();
+      const double release = std::min(
+          resident_bytes, 1.25 * need_bytes + 64.0 * 1024.0 * 1024.0);
+      if (partial_possible && candidates[i]->runner_request.CanSwapOut() &&
+          release > 0.0 &&
+          release <= preempt_config.partial_max_share * resident_bytes)
+        releases[i] = release;
+      views.push_back(ViewOf(candidates[i], running == 1, now, releases[i]));
+    }
     // A victim must free enough for the waiter unless a second one may follow.
-    const double need_gib = static_cast<double>(head->runner_request.prompt_tokens()) *
-                            bytes_per_token.value() / kGiB;
+    const double need_gib = need_bytes / kGiB;
     const bool another_victim_allowed =
         head->victims_taken + 1 < preempt_config.max_victims_per_waiter;
     for (auto& view : views)
@@ -2646,18 +2770,61 @@ struct TextGenerationScheduler::Impl {
       return;
     // User-set budgets: space the suspended states may use, and a daily write
     // cap. When one is reached newcomers wait instead of wearing the drive.
+    const bool use_partial = releases[*index] > 0.0;
     const double victim_bytes =
-        static_cast<double>(victim->runner_request.resident_tokens()) *
-        bytes_per_token.value();
+        use_partial ? releases[*index]
+                    : static_cast<double>(
+                          victim->runner_request.resident_tokens()) *
+                          bytes_per_token.value();
     if (preempt_config.max_spill_gib > 0) {
       double held = 0.0;
       for (const auto& other : preempted)
-        held += static_cast<double>(other->runner_request.suspend_bytes());
+        held += HeldBytes(*other);
       if ((held + victim_bytes) / kGiB > preempt_config.max_spill_gib)
         return;
     }
     if (!write_budget.Allow(NowMs(), victim_bytes))
       return;
+    if (use_partial) {
+      bool swapped = false;
+      try {
+        swapped = runner_pool->SwapOut(victim->runner_request,
+                                       static_cast<std::size_t>(releases[*index]));
+      } catch (...) {
+        swapped = false;
+      }
+      progress.fetch_add(1, std::memory_order_relaxed);
+      const auto swapped_at = Clock::now();
+      if (!swapped) {
+        victim->next_preempt_try = swapped_at + std::chrono::seconds(1);
+        Logger::Info("scheduler",
+                     "event=preempt_declined kind=swap victim=" +
+                         std::to_string(victim->id) +
+                         " waiter=" + std::to_string(head->id));
+        return;
+      }
+      const double swapped_bytes =
+          static_cast<double>(victim->runner_request.swap_released_bytes());
+      bytes_per_token.Observe(
+          static_cast<double>(victim->runner_request.swap_mapped_bytes()),
+          victim->runner_request.resident_tokens());
+      detail::PreemptPartialTotal().fetch_add(1, std::memory_order_relaxed);
+      RecordPreemption(victim, head, swapped_bytes,
+                       victim->runner_request.swap_ms(), swapped_at, prefilling,
+                       decoding);
+      Logger::Info(
+          "scheduler",
+          "event=swap_out victim=" + std::to_string(victim->id) + " waiter=" +
+              std::to_string(head->id) + " victim_tokens=" +
+              std::to_string(victim->runner_request.resident_tokens()) +
+              " released=" +
+              std::to_string(static_cast<long long>(swapped_bytes)) +
+              " mapped=" +
+              std::to_string(victim->runner_request.swap_mapped_bytes()) +
+              " swap_ms=" + std::to_string(victim->runner_request.swap_ms()) +
+              " preemptions=" + std::to_string(victim->preempt_count));
+      return;
+    }
     bool released = false;
     try {
       released = runner_pool->Suspend(victim->runner_request);
@@ -2694,29 +2861,9 @@ struct TextGenerationScheduler::Impl {
     }
     const double bytes =
         static_cast<double>(victim->runner_request.suspend_bytes());
-    storage.ObserveWrite(bytes, victim->runner_request.suspend_ms());
-    write_budget.Record(NowMs(), bytes);
-    detail::PreemptionsTotal().fetch_add(1, std::memory_order_relaxed);
-    detail::PreemptedNow().fetch_add(1, std::memory_order_relaxed);
-    detail::PreemptWrittenBytesTotal().fetch_add(
-        static_cast<std::uint64_t>(bytes), std::memory_order_relaxed);
-    detail::PreemptWriteGibps().store(storage.write_gibps_large(),
-                                      std::memory_order_relaxed);
     bytes_per_token.Observe(bytes, victim->runner_request.resident_tokens());
-    preempt_rate.Record(NowMs());
-    ++victim->preempt_count;
-    victim->suspended_at = done;
-    victim->reserved_for_waiter = head->id;
-    victim->resume_retry_at = done + kMemoryRetryInterval;
-    ++head->victims_taken;
-    head->hol_reserved = true;
-    head->memory_retry_at = done;
-    EraseRequest(prefilling, victim);
-    EraseRequest(decoding, victim);
-    preempted.push_back(victim);
-    // The waiter retries first: bring it to the front of the prefill queue.
-    EraseRequest(prefilling, head);
-    prefilling.push_front(head);
+    RecordPreemption(victim, head, bytes, victim->runner_request.suspend_ms(),
+                     done, prefilling, decoding);
     Logger::Info(
         "scheduler",
         "event=preempt_begin victim=" + std::to_string(victim->id) +
@@ -2757,6 +2904,25 @@ struct TextGenerationScheduler::Impl {
               " assumed_gibps=" + std::to_string(preempt_config.assumed_gibps));
     const auto now = Clock::now();
     for (auto it = preempted.begin(); it != preempted.end();) {
+      // A suspended request that cannot come back for this long is stuck (the
+      // memory it needs is never freed): end it with a retryable error rather
+      // than leave its client hanging.
+      if ((*it)->suspended_at &&
+          ToMs(now - *(*it)->suspended_at) > preempt_config.wait_big_ms) {
+        Logger::Info("scheduler",
+                     "event=preempted_resume_timeout request=" +
+                         std::to_string((*it)->id));
+        CompleteFailure(
+            *it, std::make_exception_ptr(TextGenerationError(
+                     TextGenerationErrorCode::kMemoryExhausted,
+                     "a suspended request could not be brought back: not "
+                     "enough free memory; retry later",
+                     60)));
+        if (detail::PreemptedNow().load(std::memory_order_relaxed) > 0)
+          detail::PreemptedNow().fetch_sub(1, std::memory_order_relaxed);
+        it = preempted.erase(it);
+        continue;
+      }
       if (CompleteIfStopped(*it)) {
         if (detail::PreemptedNow().load(std::memory_order_relaxed) > 0)
           detail::PreemptedNow().fetch_sub(1, std::memory_order_relaxed);

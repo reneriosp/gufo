@@ -2,6 +2,8 @@
 
 #if defined(ENGINE_ENABLE_HIP)
 
+#include <filesystem>
+#include <system_error>
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -488,6 +490,58 @@ public:
                                     std::size_t rows) const override {
     std::string kv_error;
     return BackRows(RequireQwenFlashNextState(state), rows, &kv_error);
+  }
+
+  [[nodiscard]] bool SupportsKvSwap() const override {
+#if defined(_WIN32)
+    return false;
+#else
+    return gufo::hip::LazyBufferSettings::Active().enabled;
+#endif
+  }
+
+  [[nodiscard]] KvSwapOut SwapOutKvTail(
+      TextRunnerState& state, std::size_t release_bytes,
+      const std::filesystem::path& file) const override {
+    std::string error;
+    const auto out = RequireQwenFlashNextState(state).session().SwapOutKvTail(
+        release_bytes, file.string(), &error);
+    if (out.released_bytes == 0 && !error.empty())
+      gufo::server::Logger::Info(
+          "kv", "event=kv_swap_out_failed reason=" + error);
+    return {out.released_bytes, out.mapped_bytes};
+  }
+
+  [[nodiscard]] KvSwapIn SwapInKvTail(
+      TextRunnerState& state,
+      const std::filesystem::path& file) const override {
+    std::string error;
+    auto& session = RequireQwenFlashNextState(state).session();
+    auto result = session.SwapInKv(file.string(), &error);
+    // A shortage: give up idle slots one at a time and try again, as backing
+    // the rows of a restore does (BackRows). Without it a finished request's
+    // idle pages would keep this one swapped out for ever.
+    while (result == QwenFlashNextSession::KvSwapIn::kNoMemory && reclaimer_ &&
+           gufo::hip::LazyBufferSettings::Active().reclaim && reclaimer_()) {
+      error.clear();
+      result = session.SwapInKv(file.string(), &error);
+    }
+    switch (result) {
+      case QwenFlashNextSession::KvSwapIn::kRestored:
+        return KvSwapIn::kRestored;
+      case QwenFlashNextSession::KvSwapIn::kNoMemory:
+        return KvSwapIn::kNoMemory;
+      case QwenFlashNextSession::KvSwapIn::kFailed:
+        break;
+    }
+    gufo::server::Logger::Info("kv",
+                               "event=kv_swap_in_failed reason=" + error);
+    return KvSwapIn::kFailed;
+  }
+
+  void DiscardKvSwap(const std::filesystem::path& file) const noexcept override {
+    std::error_code ignored;
+    std::filesystem::remove(file, ignored);
   }
 
   [[nodiscard]] bool WantsRequestReservation() const override {

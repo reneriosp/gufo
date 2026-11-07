@@ -135,6 +135,26 @@ public:
   void ReleaseKv();
   /// Physical bytes behind the paged KV buffers; zero when paging is off.
   [[nodiscard]] std::size_t PagedKvMappedBytes() const noexcept;
+
+  /// Partial swap (docs: gufo-preemption-plan.md, section 13). Writes the
+  /// tail of every paged KV buffer, about `release_bytes` of them in all, to
+  /// `file` and returns those pages to the system; the rest of the session
+  /// (recurrent state, the head of the KV) stays resident. Nothing may touch
+  /// the session until SwapInKv. Returns the bytes released and the bytes
+  /// that were mapped, or {0, 0} with `error` set and nothing changed.
+  struct KvSwapOut {
+    std::size_t released_bytes{0};
+    std::size_t mapped_bytes{0};
+  };
+  [[nodiscard]] KvSwapOut SwapOutKvTail(std::size_t release_bytes,
+                                        const std::string& file,
+                                        std::string* error);
+  /// Maps the released pages again and reads their contents back. kNoMemory
+  /// leaves the session swapped out (retry later); kFailed means the saved
+  /// data could not be read and the session's KV is no longer valid.
+  enum class KvSwapIn { kRestored, kNoMemory, kFailed };
+  [[nodiscard]] KvSwapIn SwapInKv(const std::string& file, std::string* error);
+  [[nodiscard]] bool kv_swapped() const noexcept { return !kv_swap_.empty(); }
   [[nodiscard]] bool paged_kv() const noexcept { return !paged_kv_.empty(); }
   /// PLE rows this session has gathered, including prefetches, since creation.
   [[nodiscard]] NgramTotals NgramRowTotals() const noexcept {
@@ -243,6 +263,15 @@ private:
   std::vector<PagedKv> paged_kv_;
   std::uint32_t kv_ready_{0};        ///< trunk rows backed, slack included
   std::uint32_t kv_ready_draft_{0};  ///< draft rows backed, slack included
+  /// While swapped out (SwapOutKvTail): per paged buffer, the bytes kept and
+  /// the bytes that were mapped, and the backed rows to restore.
+  struct KvSwapEntry {
+    std::size_t kept_bytes{0};
+    std::size_t mapped_bytes{0};
+  };
+  std::vector<KvSwapEntry> kv_swap_;
+  std::uint32_t kv_swap_ready_{0};
+  std::uint32_t kv_swap_ready_draft_{0};
   std::size_t rollback_bytes_{0};
   std::function<bool()> is_cancelled_;
   std::vector<float*> rollback_allocations_;

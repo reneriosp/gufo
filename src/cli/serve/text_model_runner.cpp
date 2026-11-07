@@ -1,5 +1,8 @@
 #include "src/cli/serve/text_model_runner.hpp"
 
+#include <atomic>
+#include <system_error>
+
 #include <algorithm>
 #include <cassert>
 #include <charconv>
@@ -305,6 +308,9 @@ struct TextRunnerPool::Impl {
   // Publish a live checkpoint before another admission can fall back to the
   // older prompt snapshot. Decode/prefill work never holds this mutex.
   std::timed_mutex admission_mutex;
+  // Partial swap: where the files go, and a counter for their names.
+  std::filesystem::path swap_directory;
+  std::atomic<std::uint64_t> swap_counter{0};
   std::size_t shared_prefix_min_tokens{0};
   std::size_t shared_prefix_max_boundaries{0};
 };
@@ -479,6 +485,9 @@ struct TextRunnerPool::Request::Impl {
     // destroyed.
     if (snapshot_future.valid())
       snapshot_future.wait();
+    // A request that ended while swapped out leaves a file nobody will read.
+    if (kv_swapped && runner)
+      runner->DiscardKvSwap(kv_swap_file);
   }
 
   void CapturePromptSnapshot(bool wait = true) noexcept {
@@ -775,6 +784,12 @@ struct TextRunnerPool::Request::Impl {
   std::vector<TextRunnerToken> resume_prompt;
   std::size_t suspend_bytes{0};
   double suspend_ms{0.0};
+  // Partial swap: part of the KV pages are in this file.
+  bool kv_swapped{false};
+  std::filesystem::path kv_swap_file;
+  std::size_t swap_released{0};
+  std::size_t swap_mapped{0};
+  double swap_ms_value{0.0};
   bool reuse_prompt{true};
   bool stop_at_eos{true};
   bool persist{true};
@@ -1339,6 +1354,9 @@ TextDecodeSelection TextRunnerPool::Request::SelectNext() {
   if (!*this) {
     throw std::logic_error("text runner request is empty");
   }
+  if (impl_->kv_swapped) {
+    throw std::logic_error("text runner request is swapped out");
+  }
   if (!impl_->decode_ready) {
     throw std::logic_error(
         "text runner cannot decode before prefill completes");
@@ -1369,6 +1387,9 @@ void TextRunnerPool::Request::Advance() {
   if (!*this) {
     throw std::logic_error("text runner request is empty");
   }
+  if (impl_->kv_swapped) {
+    throw std::logic_error("text runner request is swapped out");
+  }
   if (!impl_->pending_selection.has_value()) {
     throw std::logic_error(
         "text runner request has no selected token to advance");
@@ -1384,6 +1405,9 @@ void TextRunnerPool::Request::Advance() {
 TextDecodeStep TextRunnerPool::Request::DecodeStep(std::size_t max_tokens) {
   if (!*this) {
     throw std::logic_error("text runner request is empty");
+  }
+  if (impl_->kv_swapped) {
+    throw std::logic_error("text runner request is swapped out");
   }
   if (!impl_->decode_ready) {
     throw std::logic_error(
@@ -1486,6 +1510,11 @@ TextRunnerPool::Request::CommitMetrics
 TextRunnerPool::Request::Cancel() noexcept {
   if (!*this)
     return {};
+  // Part of its KV pages is on disk: there is nothing sound to capture.
+  if (impl_->kv_swapped) {
+    Invalidate();
+    return {};
+  }
   try {
     // Join only an existing capture; cancellation must not start a new copy
     // or execute the pending selected token merely to retain the session.
@@ -1557,6 +1586,27 @@ void TextRunnerPool::Request::Invalidate() noexcept {
   }
 }
 
+bool TextRunnerPool::Request::kv_swapped() const noexcept {
+  return impl_ != nullptr && impl_->kv_swapped;
+}
+bool TextRunnerPool::Request::CanSwapOut() const noexcept {
+  if (!*this)
+    return false;
+  const auto& impl = *impl_;
+  // A capture in flight reads the KV rows; nothing else may be mid-step.
+  return !impl.kv_swapped && !impl.suspended_tokens && impl.state_reusable &&
+         !impl.snapshot_future.valid() && !impl.boundary_capture;
+}
+std::size_t TextRunnerPool::Request::swap_released_bytes() const noexcept {
+  return impl_ != nullptr ? impl_->swap_released : 0;
+}
+std::size_t TextRunnerPool::Request::swap_mapped_bytes() const noexcept {
+  return impl_ != nullptr ? impl_->swap_mapped : 0;
+}
+double TextRunnerPool::Request::swap_ms() const noexcept {
+  return impl_ != nullptr ? impl_->swap_ms_value : 0.0;
+}
+
 bool TextRunnerPool::Request::suspended() const noexcept {
   return impl_ != nullptr && impl_->suspended_tokens.has_value();
 }
@@ -1594,6 +1644,69 @@ std::size_t TextRunnerPool::Request::resident_tokens() const noexcept {
     return 0;
   return impl_->prefill_offset +
          (impl_->decode_ready ? impl_->generated.size() : 0);
+}
+
+void TextRunnerPool::SetSwapDirectory(std::filesystem::path directory) {
+  std::error_code ignored;
+  std::filesystem::create_directories(directory, ignored);
+  // Files of an earlier process: their requests are gone.
+  for (const auto& entry : std::filesystem::directory_iterator(directory, ignored)) {
+    const auto name = entry.path().filename().string();
+    if (name.rfind("kv-swap-", 0) == 0)
+      std::filesystem::remove(entry.path(), ignored);
+  }
+  impl_->swap_directory = std::move(directory);
+}
+
+bool TextRunnerPool::SupportsPartialSwap() const {
+  return !impl_->swap_directory.empty() &&
+         impl_->validated.runner->SupportsKvSwap();
+}
+
+bool TextRunnerPool::SwapOut(Request& request, std::size_t release_bytes) {
+  if (release_bytes == 0 || !SupportsPartialSwap() || !request.CanSwapOut())
+    return false;
+  auto& impl = *request.impl_;
+  auto& state = dynamic_cast<TextRunnerState&>(impl.lease->state());
+  const auto file =
+      impl_->swap_directory /
+      ("kv-swap-" + std::to_string(impl_->swap_counter.fetch_add(1) + 1) + ".bin");
+  const auto started = std::chrono::steady_clock::now();
+  const auto out = impl_->validated.runner->SwapOutKvTail(state, release_bytes, file);
+  if (out.released_bytes == 0) {
+    std::error_code ignored;
+    std::filesystem::remove(file, ignored);
+    return false;
+  }
+  impl.kv_swapped = true;
+  impl.kv_swap_file = file;
+  impl.swap_released = out.released_bytes;
+  impl.swap_mapped = out.mapped_bytes;
+  impl.swap_ms_value = std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - started)
+                           .count();
+  return true;
+}
+
+TextRunnerPool::SwapInResult TextRunnerPool::SwapIn(Request& request) {
+  if (!request || !request.kv_swapped())
+    return SwapInResult::kFailed;
+  auto& impl = *request.impl_;
+  auto& state = dynamic_cast<TextRunnerState&>(impl.lease->state());
+  switch (impl_->validated.runner->SwapInKvTail(state, impl.kv_swap_file)) {
+    case TextModelRunner::KvSwapIn::kRestored:
+      impl.kv_swapped = false;
+      impl.kv_swap_file.clear();
+      return SwapInResult::kRestored;
+    case TextModelRunner::KvSwapIn::kNoMemory:
+      return SwapInResult::kNoMemory;
+    case TextModelRunner::KvSwapIn::kFailed:
+      break;
+  }
+  // The pages are back but their contents are not: the request cannot go on.
+  impl.kv_swapped = false;
+  impl.kv_swap_file.clear();
+  return SwapInResult::kFailed;
 }
 
 bool TextRunnerPool::Suspend(Request& request) {

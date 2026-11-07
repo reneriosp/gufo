@@ -84,6 +84,16 @@ public:
     [[nodiscard]] explicit operator bool() const noexcept;
     /// True between a successful TextRunnerPool::Suspend and Resume.
     [[nodiscard]] bool suspended() const noexcept;
+    /// Partial swap (TextRunnerPool::SwapOut): true while part of this
+    /// request's KV pages are on disk. The request keeps its lease and must not
+    /// run until TextRunnerPool::SwapIn.
+    [[nodiscard]] bool kv_swapped() const noexcept;
+    /// True when TextRunnerPool::SwapOut could be tried right now (nothing in
+    /// flight reads this request's KV).
+    [[nodiscard]] bool CanSwapOut() const noexcept;
+    [[nodiscard]] std::size_t swap_released_bytes() const noexcept;
+    [[nodiscard]] std::size_t swap_mapped_bytes() const noexcept;
+    [[nodiscard]] double swap_ms() const noexcept;
     /// True when TextRunnerPool::Suspend could succeed right now: a safe point
     /// (nothing selected but not advanced, no capture in flight) of a request
     /// with no inputs beyond its text prompt.
@@ -209,6 +219,21 @@ public:
   /// again (not at a safe point, the capture failed, or its state does not
   /// match the executed tokens yet).
   [[nodiscard]] bool Suspend(Request& request);
+  /// Where partial-swap files go (the cache disk directory); until it is set
+  /// partial swap is unavailable. Stale swap files from an earlier process are
+  /// removed.
+  void SetSwapDirectory(std::filesystem::path directory);
+  /// True when the runner can swap out KV pages and a directory is set.
+  [[nodiscard]] bool SupportsPartialSwap() const;
+  /// Writes about `release_bytes` of the request's KV tail pages to disk and
+  /// gives them back, keeping the rest of its state resident (cheaper than
+  /// Suspend: nothing is recomputed and only what is needed is moved). True
+  /// when memory was released; false (nothing changed) otherwise.
+  [[nodiscard]] bool SwapOut(Request& request, std::size_t release_bytes);
+  enum class SwapInResult { kRestored, kNoMemory, kFailed };
+  /// Reads the pages back. kNoMemory: the request stays swapped out, retry
+  /// later. kFailed: its KV is lost; the request must be ended.
+  [[nodiscard]] SwapInResult SwapIn(Request& request);
   /// Re-leases state for a suspended request from its saved frontier (a
   /// checkpoint hit) and continues exactly where it stopped. Throws like
   /// Acquire when memory is short (TextGenerationError kMemoryExhausted); the

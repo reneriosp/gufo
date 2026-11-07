@@ -73,6 +73,8 @@ public:
   [[nodiscard]] std::size_t mapped() const noexcept {
     return mapped_chunks_ * chunk_;
   }
+  /// Size of one physical page of this buffer.
+  [[nodiscard]] std::size_t chunk_bytes() const noexcept { return chunk_; }
 
   /// Backs bytes [0, bytes) with zeroed physical memory, mapping whole
   /// chunks. Asking for more than capacity() clamps to it. The zeroing is

@@ -26,6 +26,10 @@ inline std::atomic<std::uint64_t>& PreemptionsTotal() {
   static std::atomic<std::uint64_t> count{0};
   return count;
 }
+inline std::atomic<std::uint64_t>& PreemptPartialTotal() {
+  static std::atomic<std::uint64_t> count{0};
+  return count;
+}
 inline std::atomic<std::uint64_t>& PreemptRestoresTotal() {
   static std::atomic<std::uint64_t> count{0};
   return count;

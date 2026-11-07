@@ -509,6 +509,40 @@ public:
   using MemoryReclaimer = std::function<bool()>;
   virtual void SetMemoryReclaimer(MemoryReclaimer) const {}
 
+  /// Partial swap (docs: gufo-preemption-plan.md, section 13). A runner whose
+  /// KV memory is demand-paged can write the tail of a state's KV pages to a
+  /// file and give those pages back, keeping the rest of the state resident;
+  /// the state must not be used until SwapInKvTail. The default supports
+  /// nothing.
+  struct KvSwapOut {
+    std::size_t released_bytes{0};
+    std::size_t mapped_bytes{0};
+  };
+  enum class KvSwapIn { kRestored, kNoMemory, kFailed };
+  [[nodiscard]] virtual bool SupportsKvSwap() const { return false; }
+  /// Releases about `release_bytes` of the state's KV pages; {0, 0} (nothing
+  /// changed) when it cannot.
+  [[nodiscard]] virtual KvSwapOut SwapOutKvTail(
+      TextRunnerState& state, std::size_t release_bytes,
+      const std::filesystem::path& file) const {
+    (void)state;
+    (void)release_bytes;
+    (void)file;
+    return {};
+  }
+  /// Maps the released pages again and reads them back. kNoMemory leaves the
+  /// state swapped out; kFailed means its KV is lost and the request must end.
+  [[nodiscard]] virtual KvSwapIn SwapInKvTail(
+      TextRunnerState& state, const std::filesystem::path& file) const {
+    (void)state;
+    (void)file;
+    return KvSwapIn::kFailed;
+  }
+  /// Removes a swap file nobody will read (a request that ended while swapped).
+  virtual void DiscardKvSwap(const std::filesystem::path& file) const noexcept {
+    (void)file;
+  }
+
   /// Called before restoring a checkpoint of `rows` tokens into the request's
   /// slot. A runner whose memory is demand-paged backs the rows the restore
   /// will load, giving up idle slots if it must, and returns false if it still

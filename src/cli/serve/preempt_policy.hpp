@@ -58,6 +58,12 @@ struct Config {
   double wait_small_ms{120000};
   double wait_medium_ms{600000};
   double wait_big_ms{3600000};
+  // Take only the memory a waiter needs from a victim, as its tail KV pages
+  // written to disk, instead of suspending the whole request
+  // (GUFO_PAGED_KV_PREEMPT_PARTIAL=1; off by default). Needs --cache-disk.
+  bool partial{false};
+  // A partial swap this close to the whole request is not worth the distinction.
+  double partial_max_share{0.8};
   // Spill-area budgets; 0 disables preemption (max_spill_gib), negative
   // write cap = unlimited.
   double max_spill_gib{-1};
@@ -111,6 +117,10 @@ inline Config Config::FromEnvironment() {
   detail::Set("GUFO_PAGED_KV_PREEMPT_MAX_SPILL_GIB", c.max_spill_gib);
   detail::Set("GUFO_PAGED_KV_PREEMPT_MAX_WRITE_GIB_PER_DAY",
               c.max_write_gib_per_day);
+  detail::Set("GUFO_PAGED_KV_PREEMPT_PARTIAL_MAX_SHARE", c.partial_max_share);
+  if (const char* partial = std::getenv("GUFO_PAGED_KV_PREEMPT_PARTIAL"))
+    c.partial = std::string(partial) == "1" || std::string(partial) == "on" ||
+                std::string(partial) == "true";
   if (c.max_spill_gib == 0)
     c.enabled = false;
   return c;

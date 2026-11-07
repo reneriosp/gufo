@@ -294,6 +294,11 @@ void AddPagedKvOptions(gufo::cli::ArgParser& parser) {
          "the cache tier (--cache-disk, --cache-ram-bytes off for large "
          "states) and bring it back afterwards, with aging so nothing "
          "starves (default: off)");
+  toggle("--paged-kv-preempt-partial", "GUFO_PAGED_KV_PREEMPT_PARTIAL",
+         "With preemption, take only the memory a waiting request needs from "
+         "a running one (its tail KV pages, written under --cache-disk) "
+         "instead of suspending the whole request (default: off; needs "
+         "--cache-disk)");
   number("--paged-kv-preempt-after-ms", "GUFO_PAGED_KV_PREEMPT_AFTER_MS", "MS",
          "How long a waiting request must have waited before it may preempt "
          "(default: 8000; small requests: 2000)");

@@ -8,8 +8,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <gufo/ext/experimental/admission_query.hpp>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/experimental/snapshot_transfer.hpp>
@@ -830,6 +835,238 @@ void Session::ReleaseKv() {
                  "%zu MiB\n",
                  static_cast<void*>(this), before, free_before,
                  DeviceFreeMiB());
+}
+
+#if !defined(_WIN32)
+namespace {
+constexpr std::uint64_t kKvSwapMagic = 0x4b56535741503031ULL;  // "KVSWAP01"
+constexpr std::size_t kKvSwapPiece = std::size_t{32} << 20;
+constexpr std::size_t kKvSwapSyncBytes = std::size_t{256} << 20;
+
+bool WriteAll(int fd, const void* data, std::size_t bytes) {
+  const auto* p = static_cast<const char*>(data);
+  while (bytes != 0) {
+    const ssize_t n = ::write(fd, p, bytes);
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      return false;
+    }
+    p += n;
+    bytes -= static_cast<std::size_t>(n);
+  }
+  return true;
+}
+
+bool ReadAll(int fd, void* data, std::size_t bytes) {
+  auto* p = static_cast<char*>(data);
+  while (bytes != 0) {
+    const ssize_t n = ::read(fd, p, bytes);
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      return false;
+    }
+    if (n == 0)
+      return false;
+    p += n;
+    bytes -= static_cast<std::size_t>(n);
+  }
+  return true;
+}
+}  // namespace
+#endif
+
+Session::KvSwapOut Session::SwapOutKvTail(std::size_t release_bytes,
+                                          const std::string& file,
+                                          std::string* error) {
+#if defined(_WIN32)
+  (void)release_bytes;
+  (void)file;
+  AssignError(error, "partial KV swap is not supported on this platform");
+  return {};
+#else
+  if (paged_kv_.empty()) {
+    AssignError(error, "paged KV is off");
+    return {};
+  }
+  if (!kv_swap_.empty()) {
+    AssignError(error, "the session is already swapped out");
+    return {};
+  }
+  const std::size_t mapped_total = PagedKvMappedBytes();
+  if (release_bytes == 0 || mapped_total == 0) {
+    AssignError(error, "nothing to release");
+    return {};
+  }
+  // The same share of every buffer's pages goes, from the tail, whole pages.
+  const double keep =
+      1.0 - std::min(1.0, static_cast<double>(release_bytes) /
+                              static_cast<double>(mapped_total));
+  std::vector<KvSwapEntry> plan(paged_kv_.size());
+  std::size_t released = 0;
+  for (std::size_t i = 0; i < paged_kv_.size(); ++i) {
+    const auto& buffer = *paged_kv_[i].buffer;
+    const std::size_t chunk = buffer.chunk_bytes();
+    const std::size_t mapped = buffer.mapped();
+    const std::size_t keep_chunks = static_cast<std::size_t>(
+        std::floor(static_cast<double>(mapped / chunk) * keep));
+    plan[i] = {keep_chunks * chunk, mapped};
+    released += mapped - keep_chunks * chunk;
+  }
+  if (released == 0) {
+    AssignError(error, "nothing to release");
+    return {};
+  }
+  // Queued kernels may still read these pages (as in ReleaseKv).
+  if (hipStreamSynchronize(owner_->stream()) != hipSuccess) {
+    (void)hipGetLastError();
+    AssignError(error, "could not wait for the stream before a KV swap");
+    return {};
+  }
+  const int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0) {
+    AssignError(error, "could not create the KV swap file");
+    return {};
+  }
+  bool ok = true;
+  {
+    std::vector<std::uint64_t> header{kKvSwapMagic, plan.size()};
+    for (const auto& e : plan) {
+      header.push_back(e.kept_bytes);
+      header.push_back(e.mapped_bytes);
+    }
+    ok = WriteAll(fd, header.data(), header.size() * sizeof(std::uint64_t));
+  }
+  std::vector<char> staging(kKvSwapPiece);
+  std::size_t since_sync = 0;
+  for (std::size_t i = 0; ok && i < paged_kv_.size(); ++i) {
+    auto* base = static_cast<char*>(paged_kv_[i].buffer->data());
+    for (std::size_t offset = plan[i].kept_bytes;
+         ok && offset < plan[i].mapped_bytes;) {
+      const std::size_t n =
+          std::min(kKvSwapPiece, plan[i].mapped_bytes - offset);
+      if (hipMemcpy(staging.data(), base + offset, n, hipMemcpyDeviceToHost) !=
+          hipSuccess) {
+        (void)hipGetLastError();
+        ok = false;
+        break;
+      }
+      ok = WriteAll(fd, staging.data(), n);
+      offset += n;
+      since_sync += n;
+      if (ok && since_sync >= kKvSwapSyncBytes) {
+        // Bound the dirty pages (host memory shares the unified pool).
+        ok = ::fdatasync(fd) == 0;
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        since_sync = 0;
+      }
+    }
+  }
+  if (ok)
+    ok = ::fdatasync(fd) == 0;
+  (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+  ::close(fd);
+  if (!ok) {
+    (void)::unlink(file.c_str());
+    AssignError(error, "writing the KV swap file failed");
+    return {};
+  }
+  // Written and flushed: only now give the pages back.
+  for (std::size_t i = 0; i < paged_kv_.size(); ++i)
+    paged_kv_[i].buffer->Trim(plan[i].kept_bytes);
+  kv_swap_ = std::move(plan);
+  kv_swap_ready_ = kv_ready_;
+  kv_swap_ready_draft_ = kv_ready_draft_;
+  // Whatever asks for rows meanwhile maps them from scratch rather than
+  // trusting pages that are gone.
+  kv_ready_ = 0;
+  kv_ready_draft_ = 0;
+  if (PagedKvDebug())
+    std::fprintf(stderr,
+                 "[pagedkv] session=%p swapped out %zu of %zu MiB; device free "
+                 "%zu MiB\n",
+                 static_cast<void*>(this), released >> 20, mapped_total >> 20,
+                 DeviceFreeMiB());
+  return {released, mapped_total};
+#endif
+}
+
+Session::KvSwapIn Session::SwapInKv(const std::string& file,
+                                    std::string* error) {
+#if defined(_WIN32)
+  (void)file;
+  AssignError(error, "partial KV swap is not supported on this platform");
+  return KvSwapIn::kFailed;
+#else
+  if (kv_swap_.empty()) {
+    AssignError(error, "the session is not swapped out");
+    return KvSwapIn::kFailed;
+  }
+  const auto stream = owner_->stream();
+  // Map every page first. A shortage leaves the session as it was, swapped
+  // out, so the caller can try again when memory frees up.
+  for (std::size_t i = 0; i < paged_kv_.size(); ++i) {
+    if (!paged_kv_[i].buffer->EnsureMapped(kv_swap_[i].mapped_bytes, stream,
+                                           error)) {
+      (void)hipStreamSynchronize(stream);
+      for (std::size_t j = 0; j < paged_kv_.size(); ++j)
+        paged_kv_[j].buffer->Trim(kv_swap_[j].kept_bytes);
+      return KvSwapIn::kNoMemory;
+    }
+  }
+  const auto finish = [&](KvSwapIn result) {
+    // Either way the pages are back, so the session is no longer "swapped".
+    kv_ready_ = kv_swap_ready_;
+    kv_ready_draft_ = kv_swap_ready_draft_;
+    kv_swap_.clear();
+    (void)::unlink(file.c_str());
+    return result;
+  };
+  const int fd = ::open(file.c_str(), O_RDONLY);
+  if (fd < 0) {
+    AssignError(error, "could not open the KV swap file");
+    return finish(KvSwapIn::kFailed);
+  }
+  bool ok = true;
+  std::vector<std::uint64_t> header(2 + 2 * kv_swap_.size());
+  ok = ReadAll(fd, header.data(), header.size() * sizeof(std::uint64_t)) &&
+       header[0] == kKvSwapMagic && header[1] == kv_swap_.size();
+  for (std::size_t i = 0; ok && i < kv_swap_.size(); ++i)
+    ok = header[2 + 2 * i] == kv_swap_[i].kept_bytes &&
+         header[3 + 2 * i] == kv_swap_[i].mapped_bytes;
+  std::vector<char> staging(kKvSwapPiece);
+  for (std::size_t i = 0; ok && i < paged_kv_.size(); ++i) {
+    auto* base = static_cast<char*>(paged_kv_[i].buffer->data());
+    for (std::size_t offset = kv_swap_[i].kept_bytes;
+         ok && offset < kv_swap_[i].mapped_bytes;) {
+      const std::size_t n =
+          std::min(kKvSwapPiece, kv_swap_[i].mapped_bytes - offset);
+      ok = ReadAll(fd, staging.data(), n);
+      if (!ok)
+        break;
+      // Ordered after the pages' own clearing on this stream.
+      if (hipMemcpyAsync(base + offset, staging.data(), n,
+                         hipMemcpyHostToDevice, stream) != hipSuccess ||
+          hipStreamSynchronize(stream) != hipSuccess) {
+        (void)hipGetLastError();
+        ok = false;
+        break;
+      }
+      offset += n;
+    }
+  }
+  (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+  ::close(fd);
+  if (!ok) {
+    AssignError(error, "reading the KV swap file failed");
+    return finish(KvSwapIn::kFailed);
+  }
+  if (PagedKvDebug())
+    std::fprintf(stderr, "[pagedkv] session=%p swapped in; device free %zu MiB\n",
+                 static_cast<void*>(this), DeviceFreeMiB());
+  return finish(KvSwapIn::kRestored);
+#endif
 }
 
 std::size_t Session::PagedKvMappedBytes() const noexcept {

@@ -235,6 +235,17 @@ public:
   /// Gives the demand-paged KV pages back. Only for an invalidated, empty
   /// session; the next use maps again. No-op with paging off.
   void ReleaseContextMemory();
+  /// Partial swap of the demand-paged KV (see Session in the executor).
+  struct KvSwapOut {
+    std::size_t released_bytes{0};
+    std::size_t mapped_bytes{0};
+  };
+  enum class KvSwapIn { kRestored, kNoMemory, kFailed };
+  [[nodiscard]] KvSwapOut SwapOutKvTail(std::size_t release_bytes,
+                                        const std::string& file,
+                                        std::string* error);
+  [[nodiscard]] KvSwapIn SwapInKv(const std::string& file, std::string* error);
+  [[nodiscard]] bool KvSwapped() const noexcept;
   [[nodiscard]] std::span<const std::int32_t> Tokens() const noexcept {
     return valid_ ? std::span<const std::int32_t>(tokens_)
                   : std::span<const std::int32_t>{};

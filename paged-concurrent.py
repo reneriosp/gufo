@@ -163,6 +163,7 @@ def check(name, cond, detail=""):
 def health(tag, ref_a, ref_b, allow=()):
     """Server alive, no crash markers, solo requests still give the reference text."""
     alive = running()
+    if alive: open(f"/tmp/paged-concurrent-server-{tag.split()[0]}.log", "w").write(logs())   # kept for diagnosis
     bad = [m for m in CRASH_MARKERS if m not in allow and m in logs()] if alive else ["container exited"]
     a = chat(A_PROMPT); b = chat(B_PROMPT)
     return [check(f"{tag}: server still running, no crash markers", alive and not bad, f"{bad}"),

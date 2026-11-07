@@ -238,6 +238,13 @@ struct FakeControl {
   std::atomic<std::size_t> device_releases{0};
   std::chrono::microseconds advance_delay{0};
   std::chrono::microseconds prefill_delay{0};
+  // Partial KV swap stand-in (kept in memory): counts, and hooks to refuse or
+  // fail the swap-in.
+  bool supports_swap{false};
+  std::atomic<std::size_t> swap_outs{0};
+  std::atomic<std::size_t> swap_ins{0};
+  std::atomic<bool> swap_in_blocked{false};
+  std::atomic<bool> swap_in_fails{false};
   // What the runner was told a request may generate (0 = never told).
   std::atomic<std::size_t> last_reserved_budget{0};
   [[nodiscard]] bool Retains() const {
@@ -304,6 +311,7 @@ public:
 
   gufo::cache::testing::FakeAdapter& adapter;
   gufo::cache::Slot& slot;
+  bool swapped{false};
 };
 
 FakeState& RequireFakeState(TextRunnerState& state) {
@@ -438,6 +446,36 @@ public:
     Recall(RequireFakeState(state));
   }
 
+  [[nodiscard]] bool SupportsKvSwap() const override {
+    return control_->supports_swap;
+  }
+  [[nodiscard]] KvSwapOut SwapOutKvTail(
+      TextRunnerState& state, std::size_t release_bytes,
+      const std::filesystem::path& file) const override {
+    auto& fake = RequireFakeState(state);
+    fake.swapped = true;
+    control_->swap_outs.fetch_add(1, std::memory_order_relaxed);
+    control_->device_releases.fetch_add(1, std::memory_order_relaxed);
+    std::ofstream(file) << "swap";  // the pool removes it when done
+    return {release_bytes, release_bytes * 2};
+  }
+  [[nodiscard]] KvSwapIn SwapInKvTail(
+      TextRunnerState& state, const std::filesystem::path& file) const override {
+    auto& fake = RequireFakeState(state);
+    if (control_->swap_in_blocked.load())
+      return KvSwapIn::kNoMemory;
+    fake.swapped = false;
+    std::error_code ignored;
+    std::filesystem::remove(file, ignored);
+    control_->swap_ins.fetch_add(1, std::memory_order_relaxed);
+    return control_->swap_in_fails.load() ? KvSwapIn::kFailed
+                                          : KvSwapIn::kRestored;
+  }
+  void DiscardKvSwap(const std::filesystem::path& file) const noexcept override {
+    std::error_code ignored;
+    std::filesystem::remove(file, ignored);
+  }
+
   void ReserveRequest(TextRunnerState& state, std::size_t prompt_tokens,
                       std::size_t max_new_tokens) const override {
     (void)RequireFakeState(state);
@@ -520,6 +558,8 @@ public:
       TextRunnerState& state,
       gufo::sampling::SamplerState& sampler) const override {
     const auto& fake = RequireFakeState(state);
+    if (fake.swapped)
+      throw std::logic_error("scheduler fake used while swapped out");
     if (!fake.frontier.has_value()) {
       throw std::logic_error("scheduler fake has no frontier");
     }
@@ -3689,6 +3729,130 @@ void TestWaitingRequestPublishesAKeepaliveComment() {
   gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "");
 }
 
+// ---- Partial KV swap: only the pages a waiter needs go to disk -------------
+
+void SetSwapEnvironment(bool on) {
+  SetPreemptEnvironment(on);
+  gufo::platform::SetEnv("GUFO_PAGED_KV_PREEMPT_PARTIAL", on ? "1" : "");
+  // The fake victims are tiny; allow the partial swap to take all of one.
+  gufo::platform::SetEnv("GUFO_PAGED_KV_PREEMPT_PARTIAL_MAX_SHARE",
+                         on ? "1.0" : "");
+}
+
+std::unique_ptr<TextGenerationScheduler> MakeSwapScheduler(
+    const std::shared_ptr<FakeControl>& control, std::size_t capacity) {
+  auto runner = std::make_shared<FakeRunner>(control);
+  auto pool = std::make_shared<TextRunnerPool>(std::move(runner), capacity);
+  pool->SetSwapDirectory(std::filesystem::temp_directory_path() /
+                         ("gufo-swap-test-" +
+                          std::to_string(gufo::platform::ProcessId())));
+  return std::make_unique<TextGenerationScheduler>(std::move(pool),
+                                                   TextPrefillPolicy{},
+                                                   TextSchedulerPolicy{});
+}
+
+std::shared_ptr<FakeControl> SwapControl() {
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 1024;
+  control->snapshots = true;
+  control->supports_swap = true;
+  control->advance_delay = std::chrono::microseconds(2000);
+  control->refuse_memory = [control = control.get()](std::size_t prompt_tokens) {
+    return prompt_tokens == 3 && control->device_releases.load() == 0;
+  };
+  return control;
+}
+
+// The small request overtakes by taking only part of the big one's pages; the
+// big one reads them back and ends with exactly the uninterrupted tokens,
+// without being suspended or recomputed.
+void TestPartialSwapLetsASmallRequestOvertake() {
+  SetSwapEnvironment(true);
+  auto control = SwapControl();
+  auto scheduler = MakeSwapScheduler(control, 3);
+  auto big = scheduler->Submit(BigPrompt(100), 600, 0.0F);
+  WaitForAdvances(control, 1, 5);
+  auto small = scheduler->Submit({2, 20, 30}, 4, 0.0F);
+  Expect(small.Wait().tokens == ExpectedTokens(2, 4),
+         "the small request overtakes the big one");
+  const auto big_result = big.Wait();
+  Expect(big_result.tokens == ExpectedTokens(1, 600),
+         "the swapped request ends with the uninterrupted tokens");
+  Expect(control->swap_outs.load() >= 1 && control->swap_ins.load() >= 1,
+         "its pages were swapped out and read back");
+  Expect(big_result.preemptions >= 1, "it records the preemption");
+  // Nothing was suspended or recomputed: the one lease was never given up.
+  Expect(control->Events().size() > 0 &&
+             control->states_created.load() <= 3,
+         "no extra slot state was needed");
+  SetSwapEnvironment(false);
+}
+
+// A request cancelled while part of its pages are on disk ends cleanly: there
+// is nothing sound to capture.
+void TestSwappedRequestCanBeCancelled() {
+  SetSwapEnvironment(true);
+  auto control = SwapControl();
+  control->swap_in_blocked = true;  // it stays swapped out
+  auto scheduler = MakeSwapScheduler(control, 3);
+  auto big = scheduler->Submit(BigPrompt(100), 800, 0.0F);
+  WaitForAdvances(control, 1, 5);
+  auto small = scheduler->Submit({2, 20, 30}, 4, 0.0F);
+  (void)small.Wait();
+  big.Cancel();
+  Expect(big.Wait().cancelled, "a swapped request cancelled is cancelled");
+  control->swap_in_blocked = false;
+  auto after = scheduler->Submit({3, 5, 6}, 3, 0.0F);
+  Expect(after.Wait().tokens == ExpectedTokens(3, 3),
+         "the scheduler keeps serving afterwards");
+  SetSwapEnvironment(false);
+}
+
+// A swap-in that finds no memory waits and retries; the request finishes once
+// memory is back.
+void TestSwapInWaitsForMemory() {
+  SetSwapEnvironment(true);
+  auto control = SwapControl();
+  control->swap_in_blocked = true;
+  auto scheduler = MakeSwapScheduler(control, 3);
+  auto big = scheduler->Submit(BigPrompt(100), 300, 0.0F);
+  WaitForAdvances(control, 1, 5);
+  auto small = scheduler->Submit({2, 20, 30}, 4, 0.0F);
+  Expect(small.Wait().tokens == ExpectedTokens(2, 4), "the small one is served");
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  Expect(control->swap_ins.load() == 0, "the swap-in is refused while blocked");
+  control->swap_in_blocked = false;
+  Expect(big.Wait().tokens == ExpectedTokens(1, 300),
+         "the request finishes once memory is back");
+  Expect(control->swap_ins.load() == 1, "it was read back exactly once");
+  SetSwapEnvironment(false);
+}
+
+// Pages that cannot be read back end the request with an error, not a hang,
+// and the scheduler goes on.
+void TestFailedSwapInEndsTheRequest() {
+  SetSwapEnvironment(true);
+  auto control = SwapControl();
+  control->swap_in_fails = true;
+  auto scheduler = MakeSwapScheduler(control, 3);
+  auto big = scheduler->Submit(BigPrompt(100), 600, 0.0F);
+  WaitForAdvances(control, 1, 5);
+  auto small = scheduler->Submit({2, 20, 30}, 4, 0.0F);
+  Expect(small.Wait().tokens == ExpectedTokens(2, 4), "the small one is served");
+  bool failed = false;
+  try {
+    (void)big.Wait();
+  } catch (const std::exception&) {
+    failed = true;
+  }
+  Expect(failed, "the request whose pages were lost ends with an error");
+  control->swap_in_fails = false;
+  auto after = scheduler->Submit({3, 5, 6}, 3, 0.0F);
+  Expect(after.Wait().tokens == ExpectedTokens(3, 3),
+         "the scheduler keeps serving afterwards");
+  SetSwapEnvironment(false);
+}
+
 void TestMemoryWaitRetriesPrefill() {
   gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "5000");
   auto control = std::make_shared<FakeControl>();
@@ -3972,6 +4136,10 @@ int main() {
   TestWithoutPreemptionTheSmallRequestWaits();
   TestPreemptionDuringPrefillKeepsTheWholePrompt();
   TestPreemptedRequestCanBeCancelled();
+  TestPartialSwapLetsASmallRequestOvertake();
+  TestSwappedRequestCanBeCancelled();
+  TestSwapInWaitsForMemory();
+  TestFailedSwapInEndsTheRequest();
   TestUnrescuableWaitIsRefusedAtOnceWithAnEstimate();
   TestWaitingRequestPublishesAKeepaliveComment();
   TestMemoryWaitRetriesPrefill();

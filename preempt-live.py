@@ -40,6 +40,9 @@ def start(floor_mib, preempt):
     shutil.rmtree(DISK, ignore_errors=True); os.makedirs(DISK)
     env = ["-e", "GUFO_PAGED_KV_DEBUG=1"] + (["-e", f"GUFO_PAGED_KV_FLOOR_MIB={floor_mib}"] if floor_mib else [])
     flags = ["--paged-kv", "on", "--paged-kv-wait-ms", "180000"]
+    if os.environ.get("PREEMPT_PARTIAL") and preempt:   # swap only the pages the waiter needs
+        flags += ["--paged-kv-preempt-partial", "on"]
+        env += ["-e", "GUFO_PAGED_KV_PREEMPT_PARTIAL_MAX_SHARE=1.0"]
     if preempt:
         flags += ["--paged-kv-preempt", "on", "--paged-kv-preempt-small-tokens", "13000",
                   "--paged-kv-preempt-medium-tokens", "13500", "--paged-kv-preempt-small-after-ms", "2000",
@@ -145,9 +148,9 @@ if "I" in MODES:
     open("/tmp/preempt-live-server.log", "w").write(lg)
     ok.append(check("B served", b["ok"], str(b.get("err") or bwall)))
     ok.append(check("A served", a["ok"], str(a.get("err") or a["wall"])))
-    ok.append(check("a preemption happened", "event=preempt_begin" in lg and metric("gufo_preemptions_total") >= 1))
+    ok.append(check("a preemption happened", ("event=preempt_begin" in lg or "event=swap_out" in lg) and metric("gufo_preemptions_total") >= 1))
     ok.append(check("the victim was restored exactly (no degraded resume)",
-                    "event=restore_end" in lg and "degraded=true" not in lg))
+                    ("event=restore_end" in lg or "event=swap_in" in lg) and "degraded=true" not in lg))
     ok.append(check("B is much faster than waiting for A", b["ok"] and bwall < 0.5 * ref["wall"],
                     f"B {bwall} s vs A alone {ref['wall']} s"))
     open("/tmp/preempt-A-ref.txt", "w").write(ref["text"]); open("/tmp/preempt-A-run.txt", "w").write(a.get("text") or "")
@@ -162,7 +165,7 @@ if "I" in MODES:
         ok.append(check("A is exactly identical to the uninterrupted text (bit-level: informational, near-ties may flip)", a["text"] == ref["text"]))
     ok.append(check("B text equals its solo text", b["ok"] and b["text"] == ref_b["text"]))
     for line in lg.splitlines():
-        if any(k in line for k in ("preempt_begin", "restore_end", "preempt_declined", "preempt_config")): print("      ", line[-260:])
+        if any(k in line for k in ("preempt_begin", "restore_end", "preempt_declined", "preempt_config", "swap_out", "swap_in", "kv_swap")): print("      ", line[-260:])
     ok.append(check("server healthy, no crash markers", running() and not any(m in lg for m in ("Segmentation", "terminate called", "HIP error", "core dumped"))))
     pod("rm", "-f", NAME)
 

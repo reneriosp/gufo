@@ -403,6 +403,32 @@ std::uint32_t Session::ContextSize() const noexcept {
 void Session::ReleaseContextMemory() {
   session_->ReleaseKv();
 }
+Session::KvSwapOut Session::SwapOutKvTail(std::size_t release_bytes,
+                                          const std::string& file,
+                                          std::string* error) {
+  // Checkpoints may borrow this session's rows (until they are preserved or
+  // their write finishes). Preserve or retire every borrower, and wait for
+  // every reader, before any page goes: the same hook a reassignment uses.
+  if (continuation_hooks_)
+    continuation_hooks_->BeforeRelease();
+  const auto out = session_->SwapOutKvTail(release_bytes, file, error);
+  return {out.released_bytes, out.mapped_bytes};
+}
+Session::KvSwapIn Session::SwapInKv(const std::string& file,
+                                    std::string* error) {
+  switch (session_->SwapInKv(file, error)) {
+    case rocm::Session::KvSwapIn::kRestored:
+      return KvSwapIn::kRestored;
+    case rocm::Session::KvSwapIn::kNoMemory:
+      return KvSwapIn::kNoMemory;
+    case rocm::Session::KvSwapIn::kFailed:
+      break;
+  }
+  return KvSwapIn::kFailed;
+}
+bool Session::KvSwapped() const noexcept {
+  return session_->kv_swapped();
+}
 bool Session::ReserveContext(std::uint32_t rows, std::string* error) {
   return session_->EnsureKv(rows, session_->mtp_enabled() ? rows : 0, error);
 }

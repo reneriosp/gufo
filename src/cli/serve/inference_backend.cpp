@@ -243,9 +243,17 @@ bool InferenceBackend::load(std::shared_ptr<ext::TextModelRunner> runner,
     }
     Logger::Info("loader",
                  "event=load_phase phase=sessions " + Logger::MemoryStatus());
+    const bool swap_to_disk = runner_disk_cache.has_value();
+    const auto swap_directory =
+        swap_to_disk ? runner_disk_cache->directory / "swap"
+                     : std::filesystem::path{};
     auto runner_pool = std::make_shared<TextRunnerPool>(
         std::move(runner), session_count, std::move(runner_disk_cache),
         ram_cache_config);
+    // Partial KV swap (preemption) writes beside the cache, never to RAM:
+    // host memory is the same pool as the device's.
+    if (swap_to_disk)
+      runner_pool->SetSwapDirectory(swap_directory);
     new_state->scheduler = std::make_shared<TextGenerationScheduler>(
         std::move(runner_pool), prefill_policy, scheduler_policy);
     {
