@@ -1658,6 +1658,13 @@ void TextRunnerPool::SetSwapDirectory(std::filesystem::path directory) {
   impl_->swap_directory = std::move(directory);
 }
 
+std::size_t TextRunnerPool::ReleaseIdleSessions(std::chrono::seconds min_idle,
+                                                std::size_t min_tokens) {
+  if (!impl_->component_cache)
+    return 0;
+  return impl_->component_cache->ReleaseIdle(min_idle, min_tokens, 1);
+}
+
 bool TextRunnerPool::SupportsPartialSwap() const {
   return !impl_->swap_directory.empty() &&
          impl_->validated.runner->SupportsKvSwap();

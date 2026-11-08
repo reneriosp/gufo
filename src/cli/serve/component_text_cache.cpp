@@ -180,6 +180,9 @@ struct ComponentTextCache::Impl {
     cache::Identity live_input;
     // Acquisition order; cold assignment replaces the oldest live frontier.
     std::uint64_t used{};
+    // When the slot's last request finished and left its frontier live; the
+    // idle spill (ReleaseIdle) measures how long the frontier has been unused.
+    Clock::time_point idle_since{};
     bool busy{};
     // The slot has run work since it was created or last reclaimed, so it may
     // hold demand-paged device memory that ReclaimIdle can give back.
@@ -1263,6 +1266,99 @@ bool ComponentTextCache::ReleaseFrontier(std::vector<ContinuationToken> tokens,
                            .count())));
   return ok;
 }
+std::size_t ComponentTextCache::ReleaseIdle(std::chrono::seconds min_idle,
+                                            std::size_t min_tokens,
+                                            std::size_t max_slots) {
+  // Only a disk-only capture frees memory: a copy kept in RAM comes from the
+  // same unified pool as the device memory it replaces.
+  if (!impl_->queue || impl_->ram_enabled)
+    return 0;
+  std::size_t released = 0;
+  std::vector<Impl::Entry*> tried;
+  while (released < max_slots) {
+    Impl::Entry* entry = nullptr;
+    std::vector<cache::Token> tokens;
+    double idle_s = 0;
+    {
+      const std::lock_guard lock(impl_->mutex);
+      const auto now = Clock::now();
+      for (auto& candidate : impl_->entries) {
+        if (candidate->busy || !candidate->resident || !candidate->live ||
+            candidate->live_tokens.size() < min_tokens ||
+            now - candidate->idle_since < min_idle ||
+            std::ranges::find(tried, candidate.get()) != tried.end())
+          continue;
+        // The longest-idle frontier first.
+        if (!entry || candidate->idle_since < entry->idle_since)
+          entry = candidate.get();
+      }
+      if (!entry)
+        break;
+      tokens = entry->live_tokens;
+      idle_s = std::chrono::duration<double>(now - entry->idle_since).count();
+    }
+    tried.push_back(entry);
+    const auto started = Clock::now();
+    std::size_t bytes = 0;
+    // A checkpoint (on disk, the RAM tier being off) that already covers the
+    // frontier to within a few thousand tokens makes a capture pointless: the
+    // memory is released as under pressure and the next request restores that
+    // checkpoint, recomputing only the few tokens past it. A frontier far
+    // beyond every checkpoint is the only copy of its work, so it is captured
+    // first; if that fails the slot and its frontier stay as they were.
+    constexpr std::size_t kCoveredWithin = 4096;
+    bool covered = false;
+    {
+      const std::lock_guard lock(impl_->mutex);
+      covered = impl_->index.HasCheckpoint(
+          {impl_->identity, entry->live_tokens,
+           cache::InputIdentity(entry->live_tokens.size(), entry->live_input)},
+          entry->live_tokens.size() - kCoveredWithin);
+    }
+    bool ok = false;
+    if (covered) {
+      {
+        const std::lock_guard lock(impl_->mutex);
+        if (entry->busy || !entry->resident || entry->live_tokens != tokens)
+          continue;
+        entry->busy = true;
+        if (entry->live) {
+          impl_->index.Erase(*entry->live);
+          entry->live.reset();
+          entry->live_tokens.clear();
+        }
+        entry->branch = std::make_shared<const std::uint8_t>(0);
+        entry->durable.reset();
+      }
+      try {
+        ok = entry->slot->ReclaimMemory();
+      } catch (...) {
+      }
+      const std::lock_guard lock(impl_->mutex);
+      entry->busy = false;
+      if (ok)
+        entry->resident = false;
+    } else {
+      ok = ReleaseFrontier(tokens, &bytes);
+    }
+    Logger::Info(
+        "cache",
+        std::string("schema=component-cache-v1 event=idle_spill mode=") +
+            (covered ? "checkpoint" : "capture") + " result=" +
+            (ok ? "released" : "kept") +
+            " tokens=" + std::to_string(tokens.size()) +
+            " bytes=" + std::to_string(bytes) +
+            " idle_s=" + std::to_string(static_cast<long long>(idle_s)) +
+            " ms=" +
+            std::to_string(static_cast<long long>(
+                std::chrono::duration<double, std::milli>(Clock::now() -
+                                                          started)
+                    .count())));
+    if (ok)
+      ++released;
+  }
+  return released;
+}
 std::size_t ComponentTextCache::capacity() const noexcept {
   return impl_->entries.size();
 }
@@ -2078,6 +2174,7 @@ std::size_t ComponentTextCache::Lease::Commit(
     impl_->entry->live = impl_->cache->index.Insert(cache::LiveFrontier{
         location, std::move(live), impl_->cache->identity,
         At(impl_->input, impl_->prompt.size()), std::move(positions)});
+    impl_->entry->idle_since = Clock::now();
     impl_->entry->busy = false;
   }
   impl_->active = false;

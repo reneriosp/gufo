@@ -223,6 +223,13 @@ public:
   /// partial swap is unavailable. Stale swap files from an earlier process are
   /// removed.
   void SetSwapDirectory(std::filesystem::path directory);
+  /// Idle spill: writes the live state of the longest-idle slot (idle at least
+  /// `min_idle`, holding at least `min_tokens`) to the disk cache and releases
+  /// its device memory. Returns how many slots were released (0 or 1 per
+  /// call); a failed capture changes nothing. Blocks for the write. Only on
+  /// the scheduler thread, with no request running.
+  [[nodiscard]] std::size_t ReleaseIdleSessions(std::chrono::seconds min_idle,
+                                                std::size_t min_tokens);
   /// True when the runner can swap out KV pages and a directory is set.
   [[nodiscard]] bool SupportsPartialSwap() const;
   /// Writes about `release_bytes` of the request's KV tail pages to disk and

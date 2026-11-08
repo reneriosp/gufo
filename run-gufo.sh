@@ -107,6 +107,13 @@
 #   PAGED_RECLAIM        on|off  idle sessions give memory back when KV runs short                      default on
 #   PAGED_SPILL          on|off  save uncheckpointed work to the disk cache before reclaiming a slot    default on
 #   PAGED_DEBUG          1 = log every map/trim/refuse event (very verbose)                             default off
+#   IDLE_SPILL_S         seconds. When the server is idle and a conversation (8192+ tokens) has been unused
+#                        this long, its KV is written to the disk cache and its device memory released; the
+#                        next turn restores it from disk (a few to ~15 s) instead of recomputing (minutes).
+#                        One slot per 5 s wake-up, only while nothing is running. Setting it turns paged KV
+#                        on, forces CACHE_RAM=off (a RAM copy frees nothing on unified memory), uses the
+#                        disk cache (preempt default dir) and raises CACHE_DISK_BYTES to 32 GiB unless set.
+#                        300 = 5 minutes.                                                                 default off
 #
 # PREEMPTION  (preempt profiles). Requests are classed by tokens to reserve (prompt + answer budget). A waiter
 #   gains priority as it waits and may suspend a running request only if it outranks it by more than the margin,
@@ -192,6 +199,11 @@ NAME=${NAME:-gufo-port}
 if [ $STOP = 1 ]; then podman rm -f "$NAME"; rc=$?; [ "$NPU" = 1 ] && [ -z "${NPU_POWER_DONE:-}" ] && npu_release; exit $rc; fi
 
 PROFILE=${PROFILE:-preempt-partial}
+case "${IDLE_SPILL_S:-0}" in
+  *[!0-9]*) echo "bad IDLE_SPILL_S: $IDLE_SPILL_S (seconds, e.g. 300)" >&2; exit 2 ;;
+esac
+IDLE_SPILL_S=${IDLE_SPILL_S:-0}
+[ "$IDLE_SPILL_S" -gt 0 ] && : "${CACHE_RAM:=off}"
 case "$PROFILE" in
   plain) PAGED=0; PREEMPT=0; PARTIAL=0; : "${CACHE_RAM:=2147483648}" ;;
   paged) PAGED=1; PREEMPT=0; PARTIAL=0; : "${CACHE_RAM:=2147483648}" ;;
@@ -201,6 +213,10 @@ case "$PROFILE" in
 esac
 if [ -n "${PREEMPT_PARTIAL:-}" ]; then
   if [ "$PREEMPT_PARTIAL" = on ]; then PARTIAL=1; PREEMPT=1; PAGED=1; else PARTIAL=0; fi
+fi
+if [ "$IDLE_SPILL_S" -gt 0 ]; then
+  PAGED=1
+  [ "$CACHE_RAM" = off ] || { echo "IDLE_SPILL_S needs CACHE_RAM=off (got $CACHE_RAM): a RAM copy frees no memory on unified memory" >&2; exit 2; }
 fi
 
 MODEL_DIR=${MODEL_DIR:-/run/media/user/A4EA802BEA7FF7BE/gufo/fn}
@@ -226,7 +242,11 @@ fi
 PORT=${PORT:-8080}
 IMAGE=${IMAGE:-localhost/gufo-fork-build}
 GUFO_BUILD=${GUFO_BUILD:-/home/user/gufo-paged-merge/build/base}
-if [ $PREEMPT = 1 ]; then CACHE_DISK_DIR=${CACHE_DISK_DIR:-/home/user/.cache/gufo-paged}; else CACHE_DISK_DIR=${CACHE_DISK_DIR:-}; fi
+if [ $PREEMPT = 1 ] || [ "$IDLE_SPILL_S" -gt 0 ]; then CACHE_DISK_DIR=${CACHE_DISK_DIR:-/home/user/.cache/gufo-paged}; else CACHE_DISK_DIR=${CACHE_DISK_DIR:-}; fi
+if [ "$IDLE_SPILL_S" -gt 0 ] && [ -z "${CACHE_DISK_BYTES:-}" ]; then
+  CACHE_DISK_BYTES=34359738368   # one 400k conversation is ~10 GiB; the server default (8 GiB) would refuse its spill
+  echo "idle spill: CACHE_DISK_BYTES not set, using 32 GiB" >&2
+fi
 
 [ -d "$MODEL_DIR" ] || { echo "model directory not found: $MODEL_DIR (mount the Windows drive read-only: udisksctl mount -b /dev/disk/by-uuid/A4EA802BEA7FF7BE -o ro)" >&2; exit 1; }
 [ -x "$GUFO_BUILD/gufo" ] || { echo "no gufo binary at $GUFO_BUILD/gufo" >&2; exit 1; }
@@ -304,6 +324,7 @@ if [ $PAGED = 1 ]; then
     [ -n "$val" ] && set -- "$@" "--paged-kv-${pair#*:}" "$val"
   done
 fi
+[ "$IDLE_SPILL_S" -gt 0 ] && set -- "$@" --paged-kv-idle-spill-s "$IDLE_SPILL_S"
 if [ $PREEMPT = 1 ]; then
   set -- "$@" --paged-kv-preempt on
   [ $PARTIAL = 1 ] && set -- "$@" --paged-kv-preempt-partial on

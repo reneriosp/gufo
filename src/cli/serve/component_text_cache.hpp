@@ -1,6 +1,7 @@
 #ifndef GUFO_SERVER_COMPONENT_TEXT_CACHE_HPP_
 #define GUFO_SERVER_COMPONENT_TEXT_CACHE_HPP_
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -105,6 +106,16 @@ public:
   // such slot exists; the request can then resume as a plain frontier hit.
   [[nodiscard]] bool ReleaseFrontier(std::vector<ContinuationToken> tokens,
                                      std::size_t* captured_bytes = nullptr);
+  // Idle spill: every idle slot whose live frontier holds at least
+  // `min_tokens` and has been unused for `min_idle` is captured to disk and its
+  // device memory released (at most `max_slots` per call, longest idle first).
+  // The next request for that conversation restores it from the checkpoint.
+  // A capture that fails leaves the slot untouched. Does nothing unless a disk
+  // cache exists and the RAM tier is off (a RAM copy frees nothing on unified
+  // memory). Returns the number of slots released. Blocks for the write.
+  [[nodiscard]] std::size_t ReleaseIdle(std::chrono::seconds min_idle,
+                                        std::size_t min_tokens,
+                                        std::size_t max_slots = 1);
 
 private:
   // Captures an idle slot's live frontier as a checkpoint (to disk when it

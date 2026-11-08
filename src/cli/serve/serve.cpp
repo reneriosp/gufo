@@ -299,6 +299,12 @@ void AddPagedKvOptions(gufo::cli::ArgParser& parser) {
          "a running one (its tail KV pages, written under --cache-disk) "
          "instead of suspending the whole request (default: off; needs "
          "--cache-disk)");
+  number("--paged-kv-idle-spill-s", "GUFO_PAGED_KV_IDLE_SPILL_S", "SECONDS",
+         "When the server has been idle and a conversation (8192+ tokens) has "
+         "gone unused this long, write its KV to --cache-disk and release its "
+         "device memory; its next request restores it from disk instead of "
+         "recomputing (default: 0 = off; needs --paged-kv on, --cache-disk "
+         "and --cache-ram-bytes off)");
   number("--paged-kv-preempt-after-ms", "GUFO_PAGED_KV_PREEMPT_AFTER_MS", "MS",
          "How long a waiting request must have waited before it may preempt "
          "(default: 8000; small requests: 2000)");

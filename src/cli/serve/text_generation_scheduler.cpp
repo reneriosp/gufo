@@ -1346,6 +1346,23 @@ struct TextGenerationScheduler::Impl {
   }
   static constexpr std::chrono::milliseconds kMemoryRetryInterval{50};
 
+  // Idle spill: seconds a conversation's frontier may sit unused before its
+  // device memory is written to --cache-disk and released.
+  // GUFO_PAGED_KV_IDLE_SPILL_S; 0 (the default) is off. Needs --cache-disk and
+  // --cache-ram-bytes off. Frontiers below kIdleSpillMinTokens are not worth
+  // the write.
+  static std::chrono::seconds IdleSpillFromEnvironment() {
+    long seconds = 0;
+    if (const char* value = std::getenv("GUFO_PAGED_KV_IDLE_SPILL_S")) {
+      char* end = nullptr;
+      const long parsed = std::strtol(value, &end, 10);
+      if (end != value && parsed >= 0)
+        seconds = parsed;
+    }
+    return std::chrono::seconds(seconds);
+  }
+  static constexpr std::size_t kIdleSpillMinTokens = 8192;
+
   // A request waits for memory only while something else can free some. When
   // every admitted request is waiting (nothing decoding, capturing or
   // prefilling) none of them can finish, but a request that just finished may
@@ -3026,6 +3043,21 @@ struct TextGenerationScheduler::Impl {
             } catch (...) {
               // An inconclusive probe must not kill a usable model.
             }
+            if (idle_spill.count() > 0) {
+              // Nothing is running: give a long-idle conversation's device
+              // memory back (one slot per wake-up, so an arriving request
+              // waits for at most one write). The write can outlast the stall
+              // timeout, so this counts as idle time to the stall monitor.
+              loop_working.store(false, std::memory_order_relaxed);
+              try {
+                (void)runner_pool->ReleaseIdleSessions(idle_spill,
+                                                       kIdleSpillMinTokens);
+              } catch (...) {
+                // A failed spill leaves the slot as it was.
+              }
+              progress.fetch_add(1, std::memory_order_relaxed);
+              loop_working.store(true, std::memory_order_relaxed);
+            }
             lock.lock();
             if (device_lost.load(std::memory_order_acquire))
               break;
@@ -3140,6 +3172,7 @@ struct TextGenerationScheduler::Impl {
   std::chrono::milliseconds memory_wait{MemoryWaitFromEnvironment()};
   std::chrono::milliseconds memory_deadlock_grace{
       MemoryDeadlockGraceFromEnvironment()};
+  std::chrono::seconds idle_spill{IdleSpillFromEnvironment()};
   std::optional<Clock::time_point> memory_stuck_since;
   bool memory_stuck_iteration{false};
   // Preemption: suspended requests (device memory released, state on the cache
