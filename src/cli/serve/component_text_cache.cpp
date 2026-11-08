@@ -44,6 +44,17 @@ cache::Identity At(const cache::InputIdentity& input, std::size_t boundary) {
   const auto bytes = input.At(boundary);
   return {bytes.begin(), bytes.end()};
 }
+// A prompt context carrying only the input identity a live frontier was stored
+// under, so a lookup for exactly that frontier finds it. Without it the lookup
+// uses the empty identity of a plain prompt and misses the frontier of any
+// request that had one (tools, images), then falls through to an older
+// checkpoint and restores that instead.
+std::shared_ptr<const TextPromptContext> ContextForFrontier(
+    const cache::Identity& identity) {
+  auto context = std::make_shared<TextPromptContext>();
+  context->cache_identity.assign(identity.begin(), identity.end());
+  return context;
+}
 std::size_t PayloadBytes(const cache::DiskManifest& manifest) {
   std::size_t bytes = 0;
   for (const auto& component : manifest.components) {
@@ -1009,19 +1020,60 @@ ComponentTextCache::~ComponentTextCache() {
 }
 
 bool ComponentTextCache::SpillLiveFrontier(
-    std::vector<ContinuationToken> tokens, std::size_t* captured_bytes) {
+    std::vector<ContinuationToken> tokens, std::size_t* captured_bytes,
+    std::shared_ptr<const TextPromptContext> context) {
   // An ordinary request for exactly the live tokens: it hits the live
   // frontier without prefill, so capture and publish run as at a turn's end.
   // A capture over the RAM budget goes straight to disk.
+  //
+  // Only a live frontier is worth capturing here. If the lookup would select
+  // anything else (an older checkpoint, because the identity did not match),
+  // Acquire would restore that from disk into a slot, which costs seconds and
+  // gains nothing: give up first.
+  {
+    const std::lock_guard lock(impl_->mutex);
+    const auto found = impl_->index.Lookup(
+        {impl_->identity, tokens, Inputs(tokens.size(), context.get()), 0,
+         true});
+    if (!found.selected || !found.selected->live) {
+      Logger::Info(
+          "cache",
+          "schema=component-cache-v1 event=spill_declined reason=lookup_not_live"
+          " tokens=" + std::to_string(tokens.size()) +
+              " candidates=" + std::to_string(found.candidates.size()) +
+              " selected=" + (found.selected ? "checkpoint" : "none") +
+              " selection_reason=" +
+              std::to_string(static_cast<int>(found.reason)) +
+              " identity_bytes=" +
+              std::to_string(context ? context->cache_identity.size() : 0));
+      return false;
+    }
+  }
   std::unique_ptr<Lease> lease;
   try {
-    lease = Acquire(tokens, {}, nullptr, true, 0, true, true);
+    lease = Acquire(tokens, {}, std::move(context), true, 0, true, true);
+  } catch (const std::exception& error) {
+    Logger::Info("cache", std::string("schema=component-cache-v1 "
+                                      "event=spill_declined reason=acquire_threw"
+                                      " what=") +
+                              error.what());
+    return false;
   } catch (...) {
     return false;
   }
-  if (!lease)
+  if (!lease) {
+    Logger::Info("cache", "schema=component-cache-v1 event=spill_declined "
+                          "reason=no_lease");
     return false;
+  }
   bool captured = false;
+  if (!(lease->cache_hit() && lease->cached_tokens() == tokens.size()))
+    Logger::Info(
+        "cache",
+        "schema=component-cache-v1 event=spill_declined reason=not_exact_hit"
+        " tokens=" + std::to_string(tokens.size()) +
+            " cache_hit=" + (lease->cache_hit() ? "true" : "false") +
+            " cached_tokens=" + std::to_string(lease->cached_tokens()));
   try {
     if (lease->cache_hit() && lease->cached_tokens() == tokens.size()) {
       const auto bytes = lease->CaptureBytes();
@@ -1089,6 +1141,12 @@ bool ComponentTextCache::SpillLiveFrontier(
                   " io_lock_ms=" + ms(after.io_lock_ns, before.io_lock_ns));
         }
         captured = true;
+      } else {
+        Logger::Info("cache",
+                     "schema=component-cache-v1 event=spill_declined "
+                     "reason=snapshot_reservation_refused tokens=" +
+                         std::to_string(tokens.size()) +
+                         " bytes=" + std::to_string(bytes));
       }
     }
   } catch (const std::exception& error) {
@@ -1119,6 +1177,7 @@ std::size_t ComponentTextCache::ReclaimIdle(std::size_t max_slots) {
     std::size_t live_tokens = 0;
     bool was_uncovered = false;
     std::vector<cache::Token> spill_tokens;
+    cache::Identity spill_input;
     {
       const std::lock_guard lock(impl_->mutex);
       // Same victim order as cold slot selection in Acquire: lose the least
@@ -1156,7 +1215,10 @@ std::size_t ComponentTextCache::ReclaimIdle(std::size_t max_slots) {
       // it: capture it first, then pick again with the new coverage.
       if (was_uncovered && impl_->queue && impl_->spill_before_reclaim &&
           std::ranges::find(spilled, entry) == spilled.end())
+      {
         spill_tokens = entry->live_tokens;
+        spill_input = entry->live_input;
+      }
       if (spill_tokens.empty()) {
         // Claim the slot, then drop its live frontier as cold assignment does:
         // the device state is about to go, checkpoints keep what they cover.
@@ -1173,7 +1235,8 @@ std::size_t ComponentTextCache::ReclaimIdle(std::size_t max_slots) {
     if (!spill_tokens.empty()) {
       spilled.push_back(entry);
       const auto started = Clock::now();
-      const bool done = SpillLiveFrontier(std::move(spill_tokens));
+      const bool done = SpillLiveFrontier(std::move(spill_tokens), nullptr,
+                                          ContextForFrontier(spill_input));
       Logger::Info(
           "cache",
           std::string("schema=component-cache-v1 event=slot_spill result=") +
@@ -1210,12 +1273,14 @@ std::size_t ComponentTextCache::ReclaimIdle(std::size_t max_slots) {
 bool ComponentTextCache::ReleaseFrontier(std::vector<ContinuationToken> tokens,
                                          std::size_t* captured_bytes) {
   Impl::Entry* entry = nullptr;
+  cache::Identity input;
   {
     const std::lock_guard lock(impl_->mutex);
     for (auto& candidate : impl_->entries) {
       if (!candidate->busy && candidate->resident && candidate->live &&
           candidate->live_tokens == tokens) {
         entry = candidate.get();
+        input = entry->live_input;
         break;
       }
     }
@@ -1224,7 +1289,7 @@ bool ComponentTextCache::ReleaseFrontier(std::vector<ContinuationToken> tokens,
     return false;
   const auto started = Clock::now();
   // Without a durable copy the frontier would be lost: refuse and leave it.
-  if (!SpillLiveFrontier(tokens, captured_bytes)) {
+  if (!SpillLiveFrontier(tokens, captured_bytes, ContextForFrontier(input))) {
     Logger::Info("cache",
                  "schema=component-cache-v1 event=preempt_spill result=failed"
                  " tokens=" +
@@ -1354,8 +1419,15 @@ std::size_t ComponentTextCache::ReleaseIdle(std::chrono::seconds min_idle,
                 std::chrono::duration<double, std::milli>(Clock::now() -
                                                           started)
                     .count())));
-    if (ok)
+    if (ok) {
       ++released;
+    } else {
+      // Do not retry on the next wake-up: a failed attempt can cost seconds.
+      // The frontier counts as idle from now, so it is tried again only after
+      // another full idle interval.
+      const std::lock_guard lock(impl_->mutex);
+      entry->idle_since = Clock::now();
+    }
   }
   return released;
 }

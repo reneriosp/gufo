@@ -120,8 +120,11 @@ public:
 private:
   // Captures an idle slot's live frontier as a checkpoint (to disk when it
   // exceeds the RAM budget) before ReclaimIdle gives the slot up.
-  [[nodiscard]] bool SpillLiveFrontier(std::vector<ContinuationToken> tokens,
-                                       std::size_t* captured_bytes = nullptr);
+  // `context` carries the input identity the frontier was stored under (see
+  // ContextForFrontier); null looks it up as a plain prompt.
+  [[nodiscard]] bool SpillLiveFrontier(
+      std::vector<ContinuationToken> tokens, std::size_t* captured_bytes = nullptr,
+      std::shared_ptr<const TextPromptContext> context = nullptr);
   std::unique_ptr<Impl> impl_;
 };
 

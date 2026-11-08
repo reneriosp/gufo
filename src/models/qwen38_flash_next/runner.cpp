@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <typeinfo>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -167,8 +168,15 @@ std::shared_ptr<const models::qwen::vision::Prompt> QwenPrompt(
   if (!context)
     return {};
   const auto* image = dynamic_cast<const QwenImageContext*>(context.get());
-  if (!image)
+  if (!image) {
+    // The cache layer builds a bare TextPromptContext carrying only an input
+    // identity to find a live frontier again (idle spill, preemption). It has
+    // no images to lay out: nothing is processed through it. Any other kind
+    // of context is a mistake.
+    if (typeid(*context) == typeid(TextPromptContext))
+      return {};
     throw std::invalid_argument("invalid Qwen prompt context");
+  }
   return image->prompt;
 }
 
