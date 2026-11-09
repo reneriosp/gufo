@@ -2374,8 +2374,8 @@ struct TextGenerationScheduler::Impl {
       } add_time{start, yield_ms};
       // Each boundary gives every decoder `yield_decode_rounds` steps. The
       // GPU's work is fixed, so this only moves time from the prefill to the
-      // decoders: one round (the default) favours the prefill, more favour
-      // the sessions that are streaming an answer.
+      // decoders: fewer rounds favour the prefill, more favour the sessions
+      // that are streaming an answer.
       for (std::size_t round = 0; round < yield_decode_rounds && !decoding.empty();
            ++round) {
         // Stepped requests move to the back, so the front `remaining` have
@@ -3293,9 +3293,12 @@ struct TextGenerationScheduler::Impl {
   std::chrono::seconds idle_spill{IdleSpillFromEnvironment()};
   const std::size_t pressure_release_bytes{PressureReleaseFromEnvironment()};
   // GUFO_YIELD_DECODE_ROUNDS: decode steps per decoder at each layer-group
-  // boundary of a prefill pass (default 1).
+  // boundary of a prefill pass (default 8). Measured on four streaming sessions
+  // beside a cold 103k-token prompt: 1 round gave them 7.7 tok/s each and the
+  // prompt its first token after 88 s; 8 rounds gave 14-15 tok/s each and
+  // 108 s.
   const std::size_t yield_decode_rounds{[] {
-    std::size_t rounds = 1;
+    std::size_t rounds = 8;
     if (const char* env = std::getenv("GUFO_YIELD_DECODE_ROUNDS")) {
       char* end = nullptr;
       const auto parsed = std::strtoul(env, &end, 10);

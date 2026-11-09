@@ -1593,7 +1593,20 @@ std::vector<std::vector<TextRunnerToken>> AdvancesPerYield(
   return rounds;
 }
 
+// The scheduler reads GUFO_YIELD_DECODE_ROUNDS when it is built.
+struct YieldRoundsEnv {
+  explicit YieldRoundsEnv(const char* value) {
+    if (value != nullptr)
+      setenv("GUFO_YIELD_DECODE_ROUNDS", value, 1);
+    else
+      unsetenv("GUFO_YIELD_DECODE_ROUNDS");
+  }
+  // The other tests in this file are written for one decode round per yield.
+  ~YieldRoundsEnv() { setenv("GUFO_YIELD_DECODE_ROUNDS", "1", 1); }
+};
+
 void TestLayeredPrefillDecodesBetweenGroups() {
+  const YieldRoundsEnv one_round("1");
   auto control = std::make_shared<FakeControl>();
   control->scheduling =
       gufo::ext::TextSchedulingProfile{.pass_tokens = 4, .max_layer_groups = 3};
@@ -1635,6 +1648,34 @@ void TestLayeredPrefillDecodesBetweenGroups() {
   Expect(result_a.max_prefill_layer_groups == 1 &&
              result_a.prefill_yield_rounds == 0,
          "a lone prompt runs unsplit");
+}
+
+// With the default (several rounds per boundary) a yield steps the decoder more than once, and
+// both requests still produce their exact trajectories.
+void TestYieldGivesDecodersSeveralRoundsByDefault() {
+  const YieldRoundsEnv defaults(nullptr);
+  auto control = std::make_shared<FakeControl>();
+  control->scheduling =
+      gufo::ext::TextSchedulingProfile{.pass_tokens = 4, .max_layer_groups = 3};
+  control->block_advance_label = 1;
+  auto scheduler = MakeScheduler(control, 2, {.decode_active_tokens = 1});
+
+  auto request_a = scheduler->Submit({1}, 30, 0.0F);
+  control->WaitForAdvance(1);
+  auto request_b = scheduler->Submit({2, 20, 21, 22, 23, 24, 25}, 2, 0.0F);
+  control->ReleaseAdvance();
+
+  const auto result_a = request_a.Wait();
+  const auto result_b = request_b.Wait();
+  Expect(result_a.tokens == ExpectedTokens(1, 30) &&
+             result_b.tokens == ExpectedTokens(2, 2),
+         "several decode rounds per yield preserve both trajectories");
+  const auto rounds = AdvancesPerYield(control->Events(), 2);
+  Expect(!rounds.empty(), "the prompt still yields between its layer groups");
+  bool several = false;
+  for (const auto& round : rounds)
+    several = several || round.size() > 1;
+  Expect(several, "a yield steps the decoder more than once by default");
 }
 
 void TestOnePassPromptPrefillsBeforeLongerPeer() {
@@ -1729,6 +1770,7 @@ void TestDecoderFinishesInsideYield() {
 }
 
 void TestLayeredPrefillBatchesDecodersPerRound(std::size_t width) {
+  const YieldRoundsEnv one_round("1");
   auto control = std::make_shared<FakeControl>();
   control->scheduling = gufo::ext::TextSchedulingProfile{
       .pass_tokens = 8, .max_layer_groups = 3, .max_yield_decode_width = width};
@@ -4179,6 +4221,7 @@ void TestReasoningTokenCount() {
 }
 
 int main() {
+  setenv("GUFO_YIELD_DECODE_ROUNDS", "1", 1);
 #if defined(ENGINE_ENABLE_HIP)
   TestBackendPreservesModelSamplingPreset();
   TestBackendRejectsInvalidSamplingDefaults();
@@ -4298,6 +4341,7 @@ int main() {
   }
   TestNonIncrementalRunnerFallsBackSafely();
   TestLayeredPrefillDecodesBetweenGroups();
+  TestYieldGivesDecodersSeveralRoundsByDefault();
   TestOnePassPromptPrefillsBeforeLongerPeer();
   TestLayeredPrefillTimeExcludesYieldRounds();
   TestLayeredPrefillAloneRunsUnsplit();

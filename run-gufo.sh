@@ -119,8 +119,9 @@
 #   PAGED_DEBUG          1 = log every map/trim/refuse event (very verbose)                             default off
 #   PREFILL_LAYER_GROUPS  layer groups a prefill pass is split into, with a decode round after each (Flash-Next; default 8, max 48).
 #                        More groups let decoders run more often during a long prefill and cost a little prefill speed.
-#   YIELD_DECODE_ROUNDS   decode steps per session at each layer-group boundary of a prefill pass (default 1, max 16). The GPU work
-#                        is fixed: more rounds make streaming answers faster and a cold prompt's first token later.
+#   YIELD_DECODE_ROUNDS   decode steps per session at each layer-group boundary of a prefill pass (default 8, max 16). The GPU work
+#                        is fixed: more rounds make streaming answers faster and a cold prompt's first token later
+#                        (4 streams beside a cold 103k prompt: 1 round = 7.7 tok/s each and 88 s; 8 rounds = 15 tok/s and 108 s).
 #   PREFILL_SERIAL       1 = run prefills one at a time (the oldest finishes before the next starts) instead of
 #                        rotating one pass each. A long prompt then finishes sooner and a client timeout is less
 #                        likely to cancel all of them; a request that arrives later waits behind it. Default 0.
