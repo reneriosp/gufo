@@ -25,6 +25,7 @@
 
 #include "src/cli/serve/generation_metrics.hpp"
 #include "src/cli/serve/logging.hpp"
+#include "src/core/platform/os_info.hpp"
 #include "src/cli/serve/preempt_policy.hpp"
 #include "src/cli/serve/stop_sequences.hpp"
 #include "src/cli/serve/trace.hpp"
@@ -171,6 +172,9 @@ struct ScheduledRequest {
   std::size_t prefix_position{0};
   bool prefix_considered{false};
   std::optional<TextGenerationScheduler::Clock::time_point> prefix_wait_start;
+  // Waiting longer than prefilling the shared tokens itself would take (or the
+  // publication cap) gains nothing, and the leader may be slow in a rotation.
+  std::chrono::duration<double, std::milli> prefix_wait_limit{0};
   // Admission also waits, once and bounded, for a disk job writing a much
   // deeper prefix of the prompt (a conversation larger than the RAM budget).
   std::optional<TextGenerationScheduler::Clock::time_point>
@@ -1113,6 +1117,10 @@ struct TextGenerationScheduler::Impl {
     request->prefix_leader = std::move(leader);
     request->prefix_position = position;
     request->prefix_wait_start = Clock::now();
+    request->prefix_wait_limit =
+        publication_prefill.Limit(position - cached)
+            .value_or(std::chrono::duration<double, std::milli>(
+                detail::PublicationWaitEstimate::kMaximumWait));
     if (Logger::Enabled(LogLevel::kDebug)) {
       std::ostringstream line;
       line << "event=shared_prefix_wait id=" << request->id
@@ -1148,7 +1156,16 @@ struct TextGenerationScheduler::Impl {
         it = waiting.erase(it);
         continue;
       }
-      if (request->prefix_leader && SharedPrefixSettled(request)) {
+      if (request->prefix_leader && !SharedPrefixSettled(request) &&
+          Clock::now() - *request->prefix_wait_start >=
+              request->prefix_wait_limit) {
+        // The leader is too slow to be worth waiting for: prefill alone.
+        request->result.shared_prefix_wait_ms =
+            std::chrono::duration<double, std::milli>(
+                Clock::now() - *request->prefix_wait_start)
+                .count();
+        request->prefix_leader.reset();
+      } else if (request->prefix_leader && SharedPrefixSettled(request)) {
         const double wait_ms = std::chrono::duration<double, std::milli>(
                                    Clock::now() - *request->prefix_wait_start)
                                    .count();
@@ -1373,6 +1390,38 @@ struct TextGenerationScheduler::Impl {
     return std::chrono::seconds(seconds);
   }
   static constexpr std::size_t kIdleSpillMinTokens = 8192;
+
+  /// With idle spill on, a busy server never reaches the idle wait, so idle
+  /// conversations (cancelled requests, finished turns) would keep their
+  /// memory until pages are refused, and by then the host has no memory left
+  /// to write them out (std::bad_alloc). When the host's available memory
+  /// falls below a watermark, the longest-idle one is saved to the disk cache
+  /// and released, one at a time. GUFO_PAGED_KV_PRESSURE_RELEASE_MIB (default
+  /// 12288; 0 turns it off).
+  void ReleaseIdleUnderPressure() {
+    if (idle_spill.count() == 0 || pressure_release_bytes == 0)
+      return;
+    const auto now = Clock::now();
+    if (now - last_pressure_check < std::chrono::seconds(2))
+      return;
+    last_pressure_check = now;
+    const auto host = platform::QueryHostMemory();
+    if (!host || host->available_bytes >= pressure_release_bytes)
+      return;
+    // Not the conversation that just finished: it is the likeliest to return.
+    (void)runner_pool->ReleaseIdleSessions(std::chrono::seconds(30),
+                                           kIdleSpillMinTokens);
+  }
+  static std::size_t PressureReleaseFromEnvironment() {
+    std::size_t mib = 12288;
+    if (const char* value = std::getenv("GUFO_PAGED_KV_PRESSURE_RELEASE_MIB")) {
+      char* end = nullptr;
+      const long parsed = std::strtol(value, &end, 10);
+      if (end != value && parsed >= 0)
+        mib = static_cast<std::size_t>(parsed);
+    }
+    return mib << 20;
+  }
 
   // A request waits for memory only while something else can free some. When
   // every admitted request is waiting (nothing decoding, capturing or
@@ -3057,6 +3106,7 @@ struct TextGenerationScheduler::Impl {
       if (device_lost.load(std::memory_order_acquire))
         break;
       ManagePreemption(prefilling, decoding);
+      ReleaseIdleUnderPressure();
       PublishWaitStatus(prefilling);
       if (prefilling.empty() && decoding.empty() && !preempted.empty() &&
           capturing.empty()) {
@@ -3234,6 +3284,8 @@ struct TextGenerationScheduler::Impl {
   std::chrono::milliseconds memory_deadlock_grace{
       MemoryDeadlockGraceFromEnvironment()};
   std::chrono::seconds idle_spill{IdleSpillFromEnvironment()};
+  const std::size_t pressure_release_bytes{PressureReleaseFromEnvironment()};
+  Clock::time_point last_pressure_check{};
   std::optional<Clock::time_point> memory_stuck_since;
   bool memory_stuck_iteration{false};
   // Preemption: suspended requests (device memory released, state on the cache

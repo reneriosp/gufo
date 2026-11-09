@@ -290,6 +290,11 @@ void AddPagedKvOptions(gufo::cli::ArgParser& parser) {
          "On an integrated GPU, refuse KV pages that would leave the host "
          "less available RAM than this plus the floor; idle sessions are "
          "reclaimed first (default: 4096; 0 turns it off)");
+  number("--paged-kv-pool-mib", "GUFO_PAGED_KV_POOL_MIB", "MIB",
+         "Allocate this much KV page memory once at start and keep freed pages "
+         "in it instead of returning them to the OS, so growing a session "
+         "never needs fresh pages from a fragmented host (default: 0 = off; "
+         "this memory is held whether or not sessions use it)");
   toggle("--paged-kv-reclaim", "GUFO_PAGED_KV_RECLAIM",
          "Give up idle sessions' memory when KV runs short (default: on)");
   toggle("--paged-kv-spill", "GUFO_PAGED_KV_SPILL",

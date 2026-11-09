@@ -100,6 +100,10 @@
 # PAGED KV  (paged + preempt profiles; the server's --paged-kv-* flags)
 #   PAGED_FLOOR_MIB      device memory that must stay free; a page below it is refused (hipMemGetInfo)  default 2048
 #   PAGED_HOST_MARGIN_MIB host RAM that must stay available beyond the floor (integrated GPU; 0 = off)  default 4096
+#   PAGED_POOL_MIB       KV page memory allocated once at start and never given back (0 = off). Stops growth stalling in kernel
+#                        memory compaction on a fragmented host; held whether or not sessions use it. e.g. 16384          default 0
+#   PRESSURE_RELEASE_MIB when host RAM available falls below this, the longest-idle conversation is saved to the disk cache and
+#                        released, even while the server is busy (needs IDLE_SPILL_S)          default 12288, 0 = off
 #   PAGED_RESERVE_TOKENS KV tokens charged to a session at admission                                    default 32768
 #   PAGED_CHUNK_KIB      physical page size (rounded to device granularity)                             default 2048
 #   PAGED_DECODE_RESERVE answer tokens backed at start, all or nothing; 0 = prompt only                 default 4096
@@ -277,6 +281,7 @@ if [ $NPU = 1 ]; then
     -e GUFO_NPU_DIR=/npu -e GUFO_NPU_WHOLE=1 -e GUFO_TWO_BANK=1 -e "GUFO_PREFILL_CHUNK=$CHUNK"
 fi
 if [ $DETACH = 1 ]; then set -- "$@" -d; else set -- "$@" --rm; fi
+[ -n "${PRESSURE_RELEASE_MIB:-}" ] && set -- "$@" -e "GUFO_PAGED_KV_PRESSURE_RELEASE_MIB=$PRESSURE_RELEASE_MIB"
 [ "${PREFILL_SERIAL:-0}" = 1 ] && set -- "$@" -e GUFO_PREFILL_SERIAL=1
 [ -n "${PAGED_DEBUG:-}" ] && set -- "$@" -e "GUFO_PAGED_KV_DEBUG=$PAGED_DEBUG"
 [ -n "${PREEMPT_PARTIAL_MAX_SHARE:-}" ] && set -- "$@" -e "GUFO_PAGED_KV_PREEMPT_PARTIAL_MAX_SHARE=$PREEMPT_PARTIAL_MAX_SHARE"
@@ -325,7 +330,7 @@ if [ -n "$CACHE_DISK_DIR" ]; then
 fi
 if [ $PAGED = 1 ]; then
   set -- "$@" --paged-kv on
-  for pair in PAGED_FLOOR_MIB:floor-mib PAGED_HOST_MARGIN_MIB:host-margin-mib PAGED_RESERVE_TOKENS:reserve-tokens PAGED_CHUNK_KIB:chunk-kib \
+  for pair in PAGED_FLOOR_MIB:floor-mib PAGED_HOST_MARGIN_MIB:host-margin-mib PAGED_POOL_MIB:pool-mib PAGED_RESERVE_TOKENS:reserve-tokens PAGED_CHUNK_KIB:chunk-kib \
               PAGED_DECODE_RESERVE:decode-reserve PAGED_WAIT_MS:wait-ms PAGED_DEADLOCK_MS:deadlock-grace-ms \
               PAGED_RECLAIM:reclaim PAGED_SPILL:spill; do
     eval "val=\${${pair%%:*}:-}"

@@ -5,8 +5,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "src/core/hip/admission_query.hpp"
 
@@ -31,6 +33,91 @@ hipMemAllocationProp Properties(int device) {
 
 std::size_t RoundUp(std::size_t value, std::size_t unit) {
   return (value + unit - 1) / unit * unit;
+}
+
+
+// Physical pages kept for reuse. One chunk size and device: the first buffer
+// created with pooling on decides it; a buffer with another chunk size does not
+// use the pool.
+struct PagePool {
+  std::mutex mutex;
+  std::vector<hipMemGenericAllocationHandle_t> free;
+  std::size_t chunk{0};
+  std::size_t capacity_chunks{0};
+  int device{0};
+  bool ready{false};
+};
+PagePool& Pool() {
+  static PagePool pool;
+  return pool;
+}
+
+// Takes up to `count` pooled pages for a buffer with this chunk size.
+std::size_t TakePooled(std::size_t chunk, std::size_t count,
+                       std::vector<hipMemGenericAllocationHandle_t>& out) {
+  auto& pool = Pool();
+  const std::lock_guard lock(pool.mutex);
+  if (!pool.ready || pool.chunk != chunk) {
+    return 0;
+  }
+  const std::size_t take = std::min(count, pool.free.size());
+  for (std::size_t i = 0; i < take; ++i) {
+    out.push_back(pool.free.back());
+    pool.free.pop_back();
+  }
+  return take;
+}
+
+// Keeps an unmapped page for reuse if there is room; false means release it.
+bool GivePooled(std::size_t chunk, hipMemGenericAllocationHandle_t handle) {
+  auto& pool = Pool();
+  const std::lock_guard lock(pool.mutex);
+  if (!pool.ready || pool.chunk != chunk ||
+      pool.free.size() >= pool.capacity_chunks) {
+    return false;
+  }
+  pool.free.push_back(handle);
+  return true;
+}
+
+std::size_t PooledChunks(std::size_t chunk) {
+  auto& pool = Pool();
+  const std::lock_guard lock(pool.mutex);
+  return pool.ready && pool.chunk == chunk ? pool.free.size() : 0;
+}
+
+// Allocates the pool once. Stops at the first page the system will not give.
+void FillPool(const LazyBufferSettings& settings, int device) {
+  hipMemAllocationProp prop = Properties(device);
+  std::size_t granularity = 0;
+  if (hipMemGetAllocationGranularity(&granularity, &prop,
+                                     hipMemAllocationGranularityMinimum) !=
+          hipSuccess ||
+      granularity == 0) {
+    (void)hipGetLastError();
+    return;
+  }
+  const std::size_t chunk = RoundUp(
+      settings.chunk_bytes == 0 ? kDefaultChunkBytes : settings.chunk_bytes,
+      granularity);
+  auto& pool = Pool();
+  const std::lock_guard lock(pool.mutex);
+  pool.chunk = chunk;
+  pool.device = device;
+  pool.capacity_chunks = settings.pool_bytes / chunk;
+  pool.free.reserve(pool.capacity_chunks);
+  for (std::size_t i = 0; i < pool.capacity_chunks; ++i) {
+    hipMemGenericAllocationHandle_t handle{};
+    if (hipMemCreate(&handle, chunk, &prop, 0) != hipSuccess) {
+      (void)hipGetLastError();
+      break;
+    }
+    pool.free.push_back(handle);
+  }
+  pool.ready = true;
+  std::fprintf(stderr,
+               "gufo: paged KV pool holds %zu MiB (asked for %zu MiB)\n",
+               pool.free.size() * chunk >> 20, settings.pool_bytes >> 20);
 }
 
 }  // namespace
@@ -85,6 +172,13 @@ LazyBufferSettings LazyBufferSettings::FromEnvironment() {
       settings.host_margin_bytes = static_cast<std::size_t>(value) << 20;
     }
   }
+  if (const char* mib = std::getenv("GUFO_PAGED_KV_POOL_MIB"); mib != nullptr) {
+    char* end = nullptr;
+    const long value = std::strtol(mib, &end, 10);
+    if (end != mib && value >= 0) {
+      settings.pool_bytes = static_cast<std::size_t>(value) << 20;
+    }
+  }
   return settings;
 }
 
@@ -105,11 +199,20 @@ const LazyBufferSettings& LazyBufferSettings::Active() {
                      "gufo: paged KV on (page %zu KiB, admission reserve %u "
                      "tokens)\n",
                      s.chunk_bytes >> 10, s.reserve_rows);
+        if (s.pool_bytes != 0) {
+          FillPool(s, device);
+        }
       }
     }
     return s;
   }();
   return settings;
+}
+
+std::size_t LazyBufferPoolBytes() noexcept {
+  auto& pool = Pool();
+  const std::lock_guard lock(pool.mutex);
+  return pool.free.size() * pool.chunk;
 }
 
 bool LazyBuffersSupported(int device) noexcept {
@@ -175,7 +278,11 @@ bool LazyBuffer::EnsureMapped(std::size_t bytes, hipStream_t stream,
   const std::size_t first = mapped_chunks_;
   // Refuse before mapping anything if the pool would drop below the floor.
   {
-    const std::size_t needed = (want_chunks - first) * chunk_;
+    // Pages from the pool are already this process's memory: only the rest
+    // must come from the host.
+    const std::size_t pooled =
+        std::min(PooledChunks(chunk_), want_chunks - first);
+    const std::size_t needed = (want_chunks - first - pooled) * chunk_;
     const std::size_t floor = LazyBufferSettings::Active().floor_bytes;
     // The same reading the admission checks use. On a Windows iGPU the device
     // heap reads 0 free once the weights are loaded, so HIP's figure alone
@@ -207,7 +314,7 @@ bool LazyBuffer::EnsureMapped(std::size_t bytes, hipStream_t stream,
       }
       (void)hipGetLastError();
     }
-    if (memory.has_value() &&
+    if (memory.has_value() && needed != 0 &&
         (free_bytes < needed || free_bytes - needed < floor)) {
       if (error != nullptr) {
         *error = "only " + std::to_string(free_bytes >> 20) +
@@ -224,7 +331,13 @@ bool LazyBuffer::EnsureMapped(std::size_t bytes, hipStream_t stream,
   }
   for (std::size_t i = first; i < want_chunks; ++i) {
     hipMemGenericAllocationHandle_t handle{};
-    auto status = hipMemCreate(&handle, chunk_, &prop, 0);
+    std::vector<hipMemGenericAllocationHandle_t> pooled_page;
+    auto status = hipSuccess;
+    if (TakePooled(chunk_, 1, pooled_page) == 1) {
+      handle = pooled_page.front();
+    } else {
+      status = hipMemCreate(&handle, chunk_, &prop, 0);
+    }
     if (status == hipSuccess) {
       status = hipMemMap(static_cast<char*>(base_) + i * chunk_, chunk_, 0,
                          handle, 0);
@@ -272,7 +385,9 @@ void LazyBuffer::Trim(std::size_t bytes) noexcept {
     --mapped_chunks_;
     (void)hipMemUnmap(static_cast<char*>(base_) + mapped_chunks_ * chunk_,
                       chunk_);
-    (void)hipMemRelease(handles_.back());
+    if (!GivePooled(chunk_, handles_.back())) {
+      (void)hipMemRelease(handles_.back());
+    }
     handles_.pop_back();
   }
 }

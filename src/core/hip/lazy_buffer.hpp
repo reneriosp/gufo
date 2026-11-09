@@ -45,6 +45,15 @@ struct LazyBufferSettings {
   /// default 4096; 0 turns the host check off). GPU memory cannot be swapped,
   /// so without it growth ends in the kernel killing other programs.
   std::size_t host_margin_bytes{std::size_t{4096} << 20};
+  /// Physical pages kept for reuse (GUFO_PAGED_KV_POOL_MIB, default 0 = off).
+  /// With a pool, that much memory is allocated once, when paged KV starts and
+  /// host memory is still unfragmented. Pages a buffer gives back stay in the
+  /// pool instead of returning to the OS, so growing a session never asks the
+  /// kernel for fresh 2 MiB pages (on a fragmented host that stalls the GPU in
+  /// memory compaction). The pool is memory this process keeps whether or not
+  /// sessions use it; pages mapped from it do not count against the host
+  /// margin.
+  std::size_t pool_bytes{0};
   /// When a request cannot get pages, the serving cache may give up idle
   /// slots' live state to free theirs (GUFO_PAGED_KV_RECLAIM=0 turns it off).
   bool reclaim{true};
@@ -61,6 +70,9 @@ struct LazyBufferSettings {
   /// supports virtual memory management (a warning is logged once if not).
   [[nodiscard]] static const LazyBufferSettings& Active();
 };
+
+/// Pages currently idle in the pool (0 when the pool is off).
+[[nodiscard]] std::size_t LazyBufferPoolBytes() noexcept;
 
 /// True if the device supports the virtual memory management API.
 [[nodiscard]] bool LazyBuffersSupported(int device = 0) noexcept;
