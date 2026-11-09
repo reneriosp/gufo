@@ -210,6 +210,9 @@ struct ComponentTextCache::Impl {
     // The live frontier's prompt, to tell whether any checkpoint covers it.
     std::vector<cache::Token> live_tokens;
     cache::Identity live_input;
+    // Size of the frontier an idle spill failed to save: not tried again until
+    // the frontier changes (each try stalls the scheduler for about a second).
+    std::size_t spill_failed_tokens{0};
     // Acquisition order; cold assignment replaces the oldest live frontier.
     std::uint64_t used{};
     // When the slot's last request finished and left its frontier live; the
@@ -242,7 +245,19 @@ struct ComponentTextCache::Impl {
   // Backing that disk captures copy through when the RAM cache is off. It
   // equals the small explicit budget used before off existed, and it retains
   // nothing.
-  static constexpr std::size_t kDiskOnlyBackingBytes = std::size_t{512} << 20;
+  // Pinned staging that disk captures copy through: a capture larger than this
+  // cannot be saved at all (~29 KB per token, so 512 MiB holds ~18k tokens).
+  // GUFO_CACHE_DISK_BACKING_MIB raises it, at the price of that much pinned RAM.
+  static std::size_t DiskOnlyBackingBytes() {
+    std::size_t mib = 512;
+    if (const char* env = std::getenv("GUFO_CACHE_DISK_BACKING_MIB")) {
+      char* end = nullptr;
+      const auto parsed = std::strtoull(env, &end, 10);
+      if (end != env && *end == '\0' && parsed != 0)
+        mib = static_cast<std::size_t>(parsed);
+    }
+    return mib << 20;
+  }
   // Queue ownership plus transient submissions before superseded callbacks
   // release their serving handles. No callback runs under the serving mutex.
   std::array<std::shared_ptr<const cache::Checkpoint>, 2 * kPersistenceDepth>
@@ -375,7 +390,7 @@ struct ComponentTextCache::Impl {
       // Only disk captures copy through backing, so without a disk cache no
       // pool exists. The ledger admits what the slots already charged, that
       // backing, and request metadata.
-      ram = options ? kDiskOnlyBackingBytes : 0;
+      ram = options ? DiskOnlyBackingBytes() : 0;
       disk_backing = ram;
       slot_pinned_bytes =
           resources->pinned_bytes ? resources->pinned_bytes() : 0;
@@ -393,7 +408,7 @@ struct ComponentTextCache::Impl {
           resources->can_capture = nullptr;
           resources->allocate =
               [](const cache::PayloadRequest&) -> ComponentCaptureBuffer {
-            throw cache::ResourceExhausted();
+            throw cache::ResourceExhausted("capture: no backing pool exists");
           };
         }
       }
@@ -819,7 +834,9 @@ std::unique_ptr<ContinuationSnapshot>
 ComponentTextCache::Lease::Impl::CaptureDurable() {
   if (!persist || !cache->queue || !cache->resources->copy_observed_rows ||
       purpose == SnapshotPurpose::kHistory)
-    throw cache::ResourceExhausted();
+    throw cache::ResourceExhausted(
+        "durable capture: unavailable for this request (persist off, no queue, "
+        "no row copy, or history)");
   const auto capture_input = At(input, capture_tokens.size());
   if (purpose != SnapshotPurpose::kBranchPoint && !force_persist &&
       cache->WithinDiskStep(capture_tokens, capture_input))
@@ -1000,7 +1017,8 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
     try {
       if (cache->resources->can_capture &&
           !cache->resources->can_capture(requests))
-        throw cache::ResourceExhausted();
+        throw cache::ResourceExhausted(
+            "capture: the backing pool cannot fit this capture");
       for (const auto i : allocation_order)
         copies[i].buffer = cache->resources->allocate(requests[i]);
       break;
@@ -1431,6 +1449,7 @@ std::size_t ComponentTextCache::ReleaseIdle(std::chrono::seconds min_idle,
       for (auto& candidate : impl_->entries) {
         if (candidate->busy || !candidate->resident || !candidate->live ||
             candidate->live_tokens.size() < min_tokens ||
+            candidate->live_tokens.size() == candidate->spill_failed_tokens ||
             now - candidate->idle_since < min_idle ||
             std::ranges::find(tried, candidate.get()) != tried.end())
           continue;
@@ -1508,6 +1527,7 @@ std::size_t ComponentTextCache::ReleaseIdle(std::chrono::seconds min_idle,
       // another full idle interval.
       const std::lock_guard lock(impl_->mutex);
       entry->idle_since = Clock::now();
+      entry->spill_failed_tokens = tokens.size();
     }
   }
   return released;
@@ -2222,7 +2242,8 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
               try {
                 if (cache.resources->can_capture &&
                     !cache.resources->can_capture(payloads))
-                  throw cache::ResourceExhausted();
+                  throw cache::ResourceExhausted(
+                      "capture: the backing pool cannot fit this capture");
                 buffers.resize(payloads.size());
                 borrowed.resize(payloads.size());
                 for (const auto i : allocation_order) {

@@ -331,7 +331,7 @@ struct StreamedStore::Impl {
     auto stream = lease();
     timing.stream_acquire_ns += Elapsed(start);
     if (!stream)
-      throw ResourceExhausted();
+      throw ResourceExhausted("streaming: no free transfer stream");
     return stream;
   }
 };

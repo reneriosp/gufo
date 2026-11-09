@@ -1,5 +1,7 @@
 #include "src/cache/ledger.hpp"
 
+#include <string>
+
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -195,7 +197,7 @@ void ResourceLedger::ConstrainLimits(ResourceLimits limits) {
   if (limits.total_bytes < s.total_bytes || limits.ram_bytes < s.ram_bytes ||
       limits.staging_bytes < s.bytes[Index(Staging)] ||
       limits.persistence_pinned_bytes < s.persistence_pinned_bytes)
-    throw ResourceExhausted();
+    throw ResourceExhausted("ledger: new limits are below what is charged");
   state_->limits = limits;
 }
 ResourceReservation::ResourceReservation(
@@ -227,7 +229,14 @@ ResourceReservation ResourceLedger::Reserve(ResourceCategory category,
       (category == Staging
            ? bytes > limits.staging_bytes - s.bytes[Index(Staging)]
            : bytes > limits.ram_bytes - s.ram_bytes))
-    throw ResourceExhausted();
+    throw ResourceExhausted(
+        "ledger: category " + std::to_string(static_cast<int>(category)) +
+        " wants " + std::to_string(bytes) + " bytes; total " +
+        std::to_string(s.total_bytes) + "/" + std::to_string(limits.total_bytes) +
+        ", ram " + std::to_string(s.ram_bytes) + "/" +
+        std::to_string(limits.ram_bytes) + ", staging " +
+        std::to_string(s.bytes[Index(Staging)]) + "/" +
+        std::to_string(limits.staging_bytes));
   s.bytes[Index(category)] += bytes;
   s.reserved_bytes[Index(category)] += bytes;
   s.total_bytes += bytes;
@@ -339,7 +348,7 @@ ResourceReservation ResourceCharge::ReserveBacking(
   const detail::Lock lock(*a.ledger, LedgerStep::kReserve);
   assignment->Each([](const detail::Allocation& block) {
     if (block.category != Free)
-      throw ResourceExhausted();
+      throw ResourceExhausted("ledger: backing block is not free");
     assert(!block.reserved);
   });
   a.ledger->Fail(LedgerStep::kReserve);

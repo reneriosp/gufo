@@ -4,6 +4,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <utility>
 #include <memory>
 #include <new>
 #include <span>
@@ -13,7 +15,19 @@ namespace gufo::cache {
 // Actual capacity exhaustion permits retention to reclaim eligible owners.
 // Allocation and injected failures remain ordinary bad_alloc and must not
 // trigger policy eviction. Existing bad_alloc callers remain compatible.
-class ResourceExhausted : public std::bad_alloc {};
+/// A budget refusal. `what()` names the refusing site, so a failure in the log
+/// says which limit was hit instead of only "std::bad_alloc".
+class ResourceExhausted : public std::bad_alloc {
+public:
+  ResourceExhausted() = default;
+  explicit ResourceExhausted(std::string where) : where_(std::move(where)) {}
+  [[nodiscard]] const char* what() const noexcept override {
+    return where_.empty() ? "std::bad_alloc" : where_.c_str();
+  }
+
+private:
+  std::string where_;
+};
 
 enum class ResourceCategory : std::uint8_t {
   kBackingFree,

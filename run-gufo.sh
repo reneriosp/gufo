@@ -94,6 +94,8 @@
 #                Other profiles use no disk cache unless you set this.
 #   CACHE_DISK_BYTES  disk-cache budget (server default 8 GiB; launcher default 200 GiB). Size it above the largest KV you expect
 #                to suspend.
+#   CACHE_DISK_BACKING_MIB  pinned RAM that disk captures copy through (default 512). A conversation larger than this cannot be saved to the
+#                        disk cache at all (idle spill, cold preserve, preemption): ~29 KB per token, 4096 MiB holds ~140k tokens
 #   CACHE_DISK_STAGING_BYTES  pinned transfer buffer (server default 1 MiB)
 #   VISION_CACHE_RAM_BYTES (default 1073741824, 0 = off)   VISION_CACHE_DISK_BYTES (needs a disk cache)
 #
@@ -281,6 +283,7 @@ if [ $NPU = 1 ]; then
     -e GUFO_NPU_DIR=/npu -e GUFO_NPU_WHOLE=1 -e GUFO_TWO_BANK=1 -e "GUFO_PREFILL_CHUNK=$CHUNK"
 fi
 if [ $DETACH = 1 ]; then set -- "$@" -d; else set -- "$@" --rm; fi
+[ -n "${CACHE_DISK_BACKING_MIB:-}" ] && set -- "$@" -e "GUFO_CACHE_DISK_BACKING_MIB=$CACHE_DISK_BACKING_MIB"
 [ -n "${PRESSURE_RELEASE_MIB:-}" ] && set -- "$@" -e "GUFO_PAGED_KV_PRESSURE_RELEASE_MIB=$PRESSURE_RELEASE_MIB"
 [ "${PREFILL_SERIAL:-0}" = 1 ] && set -- "$@" -e GUFO_PREFILL_SERIAL=1
 [ -n "${PAGED_DEBUG:-}" ] && set -- "$@" -e "GUFO_PAGED_KV_DEBUG=$PAGED_DEBUG"

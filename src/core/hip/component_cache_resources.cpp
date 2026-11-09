@@ -209,7 +209,10 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
                              std::chrono::steady_clock::now() - started)
                              .count()));
     if (!block)
-      throw cache::ResourceExhausted();
+      throw cache::ResourceExhausted(
+          "backing: no block for " + std::to_string(request.bytes) +
+          " bytes (committed " +
+          std::to_string(backing->pool->CommittedBytes()) + ")");
     // Do not start registration between a capture's allocations and copies.
     // Each prefill chunk prepares its own reserve before GPU work.
     auto owner = std::make_shared<hip::BackingBlock>(std::move(*block));
