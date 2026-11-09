@@ -2372,21 +2372,28 @@ struct TextGenerationScheduler::Impl {
                   .count();
         }
       } add_time{start, yield_ms};
-      // Stepped requests move to the back, so the front `remaining` have not
-      // stepped in this round yet.
-      for (std::size_t remaining = decoding.size();
-           remaining != 0 && !decoding.empty();) {
-        remaining = std::min(remaining, decoding.size());
-        decoding_view.clear();
-        for (std::size_t index = 0; index < remaining; ++index)
-          decoding_view.push_back(
-              {.due = decoding[index]->decode_due,
-               .started = !decoding[index]->result.tokens.empty()});
-        const auto unit = policy.BetweenGroups(decoding_view);
-        if (!unit)
-          break;
-        remaining -=
-            std::min(remaining, RunDecodeUnit(*unit, decoding, capturing));
+      // Each boundary gives every decoder `yield_decode_rounds` steps. The
+      // GPU's work is fixed, so this only moves time from the prefill to the
+      // decoders: one round (the default) favours the prefill, more favour
+      // the sessions that are streaming an answer.
+      for (std::size_t round = 0; round < yield_decode_rounds && !decoding.empty();
+           ++round) {
+        // Stepped requests move to the back, so the front `remaining` have
+        // not stepped in this round yet.
+        for (std::size_t remaining = decoding.size();
+             remaining != 0 && !decoding.empty();) {
+          remaining = std::min(remaining, decoding.size());
+          decoding_view.clear();
+          for (std::size_t index = 0; index < remaining; ++index)
+            decoding_view.push_back(
+                {.due = decoding[index]->decode_due,
+                 .started = !decoding[index]->result.tokens.empty()});
+          const auto unit = policy.BetweenGroups(decoding_view);
+          if (!unit)
+            break;
+          remaining -=
+              std::min(remaining, RunDecodeUnit(*unit, decoding, capturing));
+        }
       }
     } catch (...) {
       // Decode failures complete their own requests; nothing reaches the
@@ -3285,6 +3292,18 @@ struct TextGenerationScheduler::Impl {
       MemoryDeadlockGraceFromEnvironment()};
   std::chrono::seconds idle_spill{IdleSpillFromEnvironment()};
   const std::size_t pressure_release_bytes{PressureReleaseFromEnvironment()};
+  // GUFO_YIELD_DECODE_ROUNDS: decode steps per decoder at each layer-group
+  // boundary of a prefill pass (default 1).
+  const std::size_t yield_decode_rounds{[] {
+    std::size_t rounds = 1;
+    if (const char* env = std::getenv("GUFO_YIELD_DECODE_ROUNDS")) {
+      char* end = nullptr;
+      const auto parsed = std::strtoul(env, &end, 10);
+      if (end != env && parsed >= 1 && parsed <= 16)
+        rounds = static_cast<std::size_t>(parsed);
+    }
+    return rounds;
+  }()};
   Clock::time_point last_pressure_check{};
   std::optional<Clock::time_point> memory_stuck_since;
   bool memory_stuck_iteration{false};

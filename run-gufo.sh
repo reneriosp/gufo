@@ -119,6 +119,8 @@
 #   PAGED_DEBUG          1 = log every map/trim/refuse event (very verbose)                             default off
 #   PREFILL_LAYER_GROUPS  layer groups a prefill pass is split into, with a decode round after each (Flash-Next; default 8, max 48).
 #                        More groups let decoders run more often during a long prefill and cost a little prefill speed.
+#   YIELD_DECODE_ROUNDS   decode steps per session at each layer-group boundary of a prefill pass (default 1, max 16). The GPU work
+#                        is fixed: more rounds make streaming answers faster and a cold prompt's first token later.
 #   PREFILL_SERIAL       1 = run prefills one at a time (the oldest finishes before the next starts) instead of
 #                        rotating one pass each. A long prompt then finishes sooner and a client timeout is less
 #                        likely to cancel all of them; a request that arrives later waits behind it. Default 0.
@@ -313,6 +315,7 @@ fi
 if [ $DETACH = 1 ]; then set -- "$@" -d; else set -- "$@" --rm; fi
 [ -n "${CACHE_DISK_BACKING_MIB:-}" ] && set -- "$@" -e "GUFO_CACHE_DISK_BACKING_MIB=$CACHE_DISK_BACKING_MIB"
 [ -n "${PREFILL_LAYER_GROUPS:-}" ] && set -- "$@" -e "GUFO_PREFILL_LAYER_GROUPS=$PREFILL_LAYER_GROUPS"
+[ -n "${YIELD_DECODE_ROUNDS:-}" ] && set -- "$@" -e "GUFO_YIELD_DECODE_ROUNDS=$YIELD_DECODE_ROUNDS"
 [ -n "${PRESSURE_RELEASE_MIB:-}" ] && set -- "$@" -e "GUFO_PAGED_KV_PRESSURE_RELEASE_MIB=$PRESSURE_RELEASE_MIB"
 [ "${PREFILL_SERIAL:-0}" = 1 ] && set -- "$@" -e GUFO_PREFILL_SERIAL=1
 [ -n "${PAGED_DEBUG:-}" ] && set -- "$@" -e "GUFO_PAGED_KV_DEBUG=$PAGED_DEBUG"
