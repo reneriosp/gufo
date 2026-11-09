@@ -52,6 +52,28 @@ int main() {
   detail::ValidateAndLoad(good);
   Expect(good.loads == 1, "a pinned runtime loads exactly once");
 
+  // The second certified runtime (WHQL-signed KMD 32.00.20102.4481).
+  FakeRuntime newer;
+  newer.identity.sha256 =
+      "d0dce13280a0d668b497d4fcabdcb43f1a7353e466af3acabd98c6df7607ed8e";
+  newer.identity.file_version = {32, 0, 20102, 4481};
+  detail::ValidateAndLoad(newer);
+  Expect(newer.loads == 1, "the second certified runtime loads exactly once");
+  // A hash only passes with the file version of its own release.
+  FakeRuntime old_hash_new_version;
+  old_hash_new_version.identity.file_version = {32, 0, 20102, 4481};
+  Expect(Rejects(old_hash_new_version) && old_hash_new_version.loads == 0,
+         "first hash with the second file version");
+  FakeRuntime new_hash_old_version;
+  new_hash_old_version.identity.sha256 = newer.identity.sha256;
+  Expect(Rejects(new_hash_old_version) && new_hash_old_version.loads == 0,
+         "second hash with the first file version");
+  FakeRuntime new_hash_next_version;
+  new_hash_next_version.identity.sha256 = newer.identity.sha256;
+  new_hash_next_version.identity.file_version = {32, 0, 20102, 4482};
+  Expect(Rejects(new_hash_next_version) && new_hash_next_version.loads == 0,
+         "second hash with an uncertified file version");
+
   FakeRuntime missing;
   missing.unavailable = true;
   Expect(Rejects(missing) && missing.loads == 0, "missing DLL");
