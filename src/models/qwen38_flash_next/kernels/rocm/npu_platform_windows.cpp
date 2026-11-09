@@ -173,6 +173,10 @@ bool SupportsHostPointerImport() noexcept {
   return true;
 }
 
+std::size_t LockStagingPages() noexcept {
+  return 0;  // no shared /dev/zero staging mappings to lock
+}
+
 std::unique_ptr<TraceSink> OpenTrace(const char* path) {
   if (path == nullptr || path[0] == '\0')
     return nullptr;

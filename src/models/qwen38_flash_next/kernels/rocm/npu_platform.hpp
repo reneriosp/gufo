@@ -25,6 +25,15 @@ namespace gufo::models::qwen38_flash_next::rocm::npu_platform {
 /// the import where a platform reports it unsupported.
 [[nodiscard]] bool SupportsHostPointerImport() noexcept;
 
+/// Locks the process's NPU staging pages (the shared "/dev/zero" mappings the
+/// XRT runtime creates for its buffers) in memory and returns how many bytes
+/// were locked. The kernel's memory compaction otherwise tries to move them on
+/// every large GPU page allocation; each attempt flushes the IOMMU for this
+/// process and then fails because the NPU has them pinned, which cut GPU page
+/// allocation to ~20-30 MiB/s. With vm.compact_unevictable_allowed=0 compaction
+/// skips locked pages. Does nothing on platforms without this problem.
+std::size_t LockStagingPages() noexcept;
+
 /// A durable one-line-at-a-time log for GUFO_NPU_TRACE: each line is written
 /// through the file system cache so the last line survives a hang or freeze.
 class TraceSink {

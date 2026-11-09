@@ -14,6 +14,7 @@
 
 #include "src/core/platform/tuning.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/npu_platform.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 
 namespace gufo::models::qwen38_flash_next::rocm {
@@ -813,6 +814,10 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
       std::fprintf(stderr, "NPU: z projection of %u layers, %.2f GiB staged\n",
                    layers_on,
                    static_cast<double>(staged) / (1024.0 * 1024.0 * 1024.0));
+      if (const auto locked = npu_platform::LockStagingPages(); locked != 0) {
+        std::fprintf(stderr, "NPU: %.2f GiB of staging pages locked\n",
+                     static_cast<double>(locked) / (1024.0 * 1024.0 * 1024.0));
+      }
       if (layers_on != 0 || whole_layers != 0) {
         m->npu_ = std::move(npu);
       }
