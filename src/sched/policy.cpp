@@ -114,7 +114,21 @@ Work Policy::Next(const WorkQueues& queues, const PrefillRate& rate) const {
       queues.capturing ||
       std::any_of(queues.prefilling.begin() + 1, queues.prefilling.end(),
                   [&](const auto& peer) { return Short(peer); });
+  // A prompt that one pass finishes goes ahead of longer peers, in queue order:
+  // a warm follow-up with a few hundred tokens left must not wait out each
+  // pass of a 200k-token prefill ahead of it. The longer prompt loses at most
+  // one pass per such request.
+  std::size_t index = 0;
+  if (options_.profile) {
+    const auto fits = std::ranges::find_if(
+        queues.prefilling, [&](const PrefillingRequest& request) {
+          return request.remaining_tokens <= options_.profile->pass_tokens;
+        });
+    if (fits != queues.prefilling.end())
+      index = static_cast<std::size_t>(fits - queues.prefilling.begin());
+  }
   return PrefillWork{
+      .request = index,
       .peer_waiting = peer_waiting,
       .max_tokens = options_.incremental_prefill && peer_waiting
                         ? std::optional(options_.decode_active_tokens)

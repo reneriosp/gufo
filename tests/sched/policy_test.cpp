@@ -251,11 +251,15 @@ void OnePassPeersGoFirst() {
   assert(
       Prefill(policy.Next({.prefilling = longer, .decoding = decoding}, rate))
           .request == 0);
-  // Without decoders, or without a profile, the front runs.
-  assert(Prefill(policy.Next({.prefilling = burst}, rate)).request == 0);
+  // With nothing decoding, a prompt that one pass finishes still goes ahead of
+  // a long prefill (a warm follow-up must not wait out a 200k-token prompt).
+  assert(Prefill(policy.Next({.prefilling = burst}, rate)).request == 1);
+  assert(Prefill(policy.Next({.prefilling = longer}, rate)).request == 0);
+  // Without a profile, the front runs.
   const Policy unprofiled({.incremental_prefill = true});
   assert(Prefill(unprofiled.Next({.prefilling = burst, .decoding = decoding}))
              .request == 0);
+  assert(Prefill(unprofiled.Next({.prefilling = burst})).request == 0);
 }
 
 void RoundsBetweenGroups() {
