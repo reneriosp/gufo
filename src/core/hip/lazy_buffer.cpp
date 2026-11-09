@@ -77,6 +77,14 @@ LazyBufferSettings LazyBufferSettings::FromEnvironment() {
       settings.floor_bytes = static_cast<std::size_t>(value) << 20;
     }
   }
+  if (const char* mib = std::getenv("GUFO_PAGED_KV_HOST_MARGIN_MIB");
+      mib != nullptr) {
+    char* end = nullptr;
+    const long value = std::strtol(mib, &end, 10);
+    if (end != mib && value >= 0) {
+      settings.host_margin_bytes = static_cast<std::size_t>(value) << 20;
+    }
+  }
   return settings;
 }
 
@@ -174,13 +182,39 @@ bool LazyBuffer::EnsureMapped(std::size_t bytes, hipStream_t stream,
     // would refuse every page; the OS video-memory budget left (capped by the
     // host RAM available) is used there. Elsewhere it is HIP's figure.
     const auto memory = QueryAdmissionMemory(kSnapshotHostMarginBytes);
-    const std::size_t free_bytes =
+    std::size_t free_bytes =
         memory.has_value() ? static_cast<std::size_t>(memory->free_bytes) : 0;
+    // Without an OS video-memory budget (Linux) the figure above is HIP's
+    // device pool, which on an integrated GPU overstates what the host has
+    // left. Count only the host RAM available beyond the margin.
+    bool host_limited = false;
+    const std::size_t host_margin =
+        LazyBufferSettings::Active().host_margin_bytes;
+    if (memory.has_value() && !memory->local.has_value() && host_margin != 0) {
+      int integrated = 0;
+      if (hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated,
+                                device_) == hipSuccess &&
+          integrated == 1) {
+        if (const auto host = platform::QueryHostMemory()) {
+          const std::uint64_t left = host->available_bytes > host_margin
+                                         ? host->available_bytes - host_margin
+                                         : 0;
+          if (left < free_bytes) {
+            free_bytes = static_cast<std::size_t>(left);
+            host_limited = true;
+          }
+        }
+      }
+      (void)hipGetLastError();
+    }
     if (memory.has_value() &&
         (free_bytes < needed || free_bytes - needed < floor)) {
       if (error != nullptr) {
         *error = "only " + std::to_string(free_bytes >> 20) +
-                 " MiB of device memory is free, and a page needs " +
+                 (host_limited ? " MiB of host memory is available beyond the "
+                                 "margin, and a page needs "
+                               : " MiB of device memory is free, and a page "
+                                 "needs ") +
                  std::to_string(needed >> 20) + " MiB above the " +
                  std::to_string(floor >> 20) + " MiB floor";
       }

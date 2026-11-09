@@ -37,6 +37,14 @@ struct LazyBufferSettings {
   /// memory free (GUFO_PAGED_KV_FLOOR_MIB, default 2048). It keeps room for
   /// scratch and the driver, so KV growth cannot starve them.
   std::size_t floor_bytes{std::size_t{2048} << 20};
+  /// On an integrated GPU the device pool is system RAM, and HIP reports it
+  /// larger than the RAM the OS can actually give (115 GiB of GTT on a 124 GiB
+  /// host), so its free figure stays high while the host is exhausted. A page
+  /// is also refused if it would leave the host with less than this much
+  /// available memory on top of the floor (GUFO_PAGED_KV_HOST_MARGIN_MIB,
+  /// default 4096; 0 turns the host check off). GPU memory cannot be swapped,
+  /// so without it growth ends in the kernel killing other programs.
+  std::size_t host_margin_bytes{std::size_t{4096} << 20};
   /// When a request cannot get pages, the serving cache may give up idle
   /// slots' live state to free theirs (GUFO_PAGED_KV_RECLAIM=0 turns it off).
   bool reclaim{true};

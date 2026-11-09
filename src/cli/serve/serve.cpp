@@ -284,6 +284,10 @@ void AddPagedKvOptions(gufo::cli::ArgParser& parser) {
          "MS",
          "When every admitted request is waiting for memory, the youngest "
          "fails after this long (default: 3000)");
+  number("--paged-kv-host-margin-mib", "GUFO_PAGED_KV_HOST_MARGIN_MIB", "MIB",
+         "On an integrated GPU, refuse KV pages that would leave the host "
+         "less available RAM than this plus the floor; idle sessions are "
+         "reclaimed first (default: 4096; 0 turns it off)");
   toggle("--paged-kv-reclaim", "GUFO_PAGED_KV_RECLAIM",
          "Give up idle sessions' memory when KV runs short (default: on)");
   toggle("--paged-kv-spill", "GUFO_PAGED_KV_SPILL",

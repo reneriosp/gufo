@@ -91,13 +91,14 @@
 #   CACHE_DISK_DIR  --cache-disk directory, restart-safe, owned by ONE process. Preempt profiles default to
 #                /home/user/.cache/gufo-paged (suspended states and partial-swap files go in <dir>/swap).
 #                Other profiles use no disk cache unless you set this.
-#   CACHE_DISK_BYTES  disk-cache budget (server default 8589934592). Size it above the largest KV you expect
+#   CACHE_DISK_BYTES  disk-cache budget (server default 8 GiB; launcher default 200 GiB). Size it above the largest KV you expect
 #                to suspend.
 #   CACHE_DISK_STAGING_BYTES  pinned transfer buffer (server default 1 MiB)
 #   VISION_CACHE_RAM_BYTES (default 1073741824, 0 = off)   VISION_CACHE_DISK_BYTES (needs a disk cache)
 #
 # PAGED KV  (paged + preempt profiles; the server's --paged-kv-* flags)
 #   PAGED_FLOOR_MIB      device memory that must stay free; a page below it is refused (hipMemGetInfo)  default 2048
+#   PAGED_HOST_MARGIN_MIB host RAM that must stay available beyond the floor (integrated GPU; 0 = off)  default 4096
 #   PAGED_RESERVE_TOKENS KV tokens charged to a session at admission                                    default 32768
 #   PAGED_CHUNK_KIB      physical page size (rounded to device granularity)                             default 2048
 #   PAGED_DECODE_RESERVE answer tokens backed at start, all or nothing; 0 = prompt only                 default 4096
@@ -112,7 +113,7 @@
 #                        next turn restores it from disk (a few to ~15 s) instead of recomputing (minutes).
 #                        One slot per 5 s wake-up, only while nothing is running. Setting it turns paged KV
 #                        on, forces CACHE_RAM=off (a RAM copy frees nothing on unified memory), uses the
-#                        disk cache (preempt default dir) and raises CACHE_DISK_BYTES to 32 GiB unless set.
+#                        disk cache (preempt default dir) and the disk cache defaults to 200 GiB unless CACHE_DISK_BYTES is set.
 #                        300 = 5 minutes.                                                                 default off
 #
 # PREEMPTION  (preempt profiles). Requests are classed by tokens to reserve (prompt + answer budget). A waiter
@@ -243,9 +244,11 @@ PORT=${PORT:-8080}
 IMAGE=${IMAGE:-localhost/gufo-fork-build}
 GUFO_BUILD=${GUFO_BUILD:-/home/user/gufo-paged-merge/build/base}
 if [ $PREEMPT = 1 ] || [ "$IDLE_SPILL_S" -gt 0 ]; then CACHE_DISK_DIR=${CACHE_DISK_DIR:-/home/user/.cache/gufo-paged}; else CACHE_DISK_DIR=${CACHE_DISK_DIR:-}; fi
-if [ "$IDLE_SPILL_S" -gt 0 ] && [ -z "${CACHE_DISK_BYTES:-}" ]; then
-  CACHE_DISK_BYTES=34359738368   # one 400k conversation is ~10 GiB; the server default (8 GiB) would refuse its spill
-  echo "idle spill: CACHE_DISK_BYTES not set, using 32 GiB" >&2
+if [ -n "$CACHE_DISK_DIR" ] && [ -z "${CACHE_DISK_BYTES:-}" ]; then
+  # One 300k-400k conversation checkpoint is 8-10 GiB and each conversation keeps several, so the
+  # server default (8 GiB) cannot hold even one and 32 GiB holds about three.
+  CACHE_DISK_BYTES=214748364800
+  echo "disk cache: CACHE_DISK_BYTES not set, using 200 GiB" >&2
 fi
 
 [ -d "$MODEL_DIR" ] || { echo "model directory not found: $MODEL_DIR (mount the Windows drive read-only: udisksctl mount -b /dev/disk/by-uuid/A4EA802BEA7FF7BE -o ro)" >&2; exit 1; }
@@ -317,7 +320,7 @@ if [ -n "$CACHE_DISK_DIR" ]; then
 fi
 if [ $PAGED = 1 ]; then
   set -- "$@" --paged-kv on
-  for pair in PAGED_FLOOR_MIB:floor-mib PAGED_RESERVE_TOKENS:reserve-tokens PAGED_CHUNK_KIB:chunk-kib \
+  for pair in PAGED_FLOOR_MIB:floor-mib PAGED_HOST_MARGIN_MIB:host-margin-mib PAGED_RESERVE_TOKENS:reserve-tokens PAGED_CHUNK_KIB:chunk-kib \
               PAGED_DECODE_RESERVE:decode-reserve PAGED_WAIT_MS:wait-ms PAGED_DEADLOCK_MS:deadlock-grace-ms \
               PAGED_RECLAIM:reclaim PAGED_SPILL:spill; do
     eval "val=\${${pair%%:*}:-}"
