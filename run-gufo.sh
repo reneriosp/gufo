@@ -55,8 +55,9 @@
 #   CONTEXT      context tokens per session; 0 = model native (262144). A number below 1000 or with a k suffix is
 #                thousands: 400 or 400k = 400000, 128 = 128000 (131072 and other full counts are used as given). Above 262144 --enable-yarn is added
 #                (a session stays native until it holds more than 262144 tokens)           default 131072
-#   SESSIONS     preallocated GPU sessions = requests decoding at once (-j). Each costs fixed non-KV state
-#                (~120-250 MiB) plus its KV (all of it up front on plain)                  default 3
+#   SESSIONS     preallocated GPU sessions = requests decoding at once (-j). Each is claimed at startup for its non-KV
+#                state, the paged KV reserve and (with vision) the image reserve, ~1.5-2 GiB at 400k paged (~5 GiB before
+#                the image reserve was capped); real use is ~250 MiB until it fills. Plain: all KV up front                  default 3
 #   SERVED_NAME  model id in the API (clients must use it)  default "Qwen3.8 Flash Next <context>", e.g.
 #                "Qwen3.8 Flash Next 128k" for 131072, "... 400k" for 400000, "... 400" for 400 tokens
 #

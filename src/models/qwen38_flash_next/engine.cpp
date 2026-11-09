@@ -308,9 +308,16 @@ std::size_t Model::ResidentBytes() const noexcept {
 
 std::size_t Model::SessionBytes(core::SessionMode mode,
                                 std::uint32_t context) const noexcept {
+  // Image embeddings and positions are allocated per request, sized by the
+  // images it carries (vision::DeviceInput), never for the whole context. With
+  // paged KV the claim covers the same reserve as the KV rows: a request that
+  // needs more fails on its own instead of keeping the server from starting.
+  const auto& paged = hip::LazyBufferSettings::Active();
+  const std::size_t vision_rows =
+      paged.enabled ? std::min(context, paged.reserve_rows) : context;
   const std::size_t vision =
-      vision_ ? std::size_t{context} * (config().hidden_size * sizeof(float) +
-                                        3 * sizeof(std::int32_t)) +
+      vision_ ? vision_rows * (config().hidden_size * sizeof(float) +
+                               3 * sizeof(std::int32_t)) +
                     64
               : 0;
   return executor_->SessionBytes(mode, context,
