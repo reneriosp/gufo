@@ -255,7 +255,19 @@ private:
 
 // Beside decoders, prompts keep the 4,096-row pass and split it into layer
 // groups: one pass takes about 2.1 s, a decode step about 34 ms.
-constexpr std::size_t kMaxPrefillLayerGroups = 8;
+// Layer groups one prefill pass may be split into, with a decode round between
+// groups. More groups give decoders a turn more often during a long prefill
+// and cost a little prefill throughput. GUFO_PREFILL_LAYER_GROUPS overrides it.
+std::size_t MaxPrefillLayerGroups() {
+  std::size_t groups = 8;
+  if (const char* env = std::getenv("GUFO_PREFILL_LAYER_GROUPS")) {
+    char* end = nullptr;
+    const auto parsed = std::strtoul(env, &end, 10);
+    if (end != env && parsed >= 1 && parsed <= 48)
+      groups = static_cast<std::size_t>(parsed);
+  }
+  return groups;
+}
 // Every batched plan runs inside a layer hook (Executor::kHookParkedRows),
 // so each round decodes all decoders at once rather than one in turn.
 constexpr std::size_t kMaxBatchWidth = 8;
@@ -344,7 +356,7 @@ public:
         .scheduling =
             TextSchedulingProfile{
                 .pass_tokens = model_->PrefillCapacity(),
-                .max_layer_groups = kMaxPrefillLayerGroups,
+                .max_layer_groups = MaxPrefillLayerGroups(),
                 .max_yield_decode_width = kMaxBatchWidth,
             },
     };

@@ -202,8 +202,9 @@ def inventory(root):
                         "family_libraries": len(libraries), "family_edges": len(edges)},
             "family_libraries": libraries, "family_edges": edges,
             "family_violations": family_violations,
-            "cross_owner_counts": dict(sorted(Counter(f'{edge["owner"]} -> {edge["dependency"]}'
-                                                       for edge in cross).items())),
+            "cross_owner_counts": dict(sorted(Counter(
+                f'{edge["owner"]} -> {edge["dependency"]}' + (FORK_EXEMPT_SUFFIX if fork_exempt(edge) else "")
+                for edge in cross).items())),
             "includes": includes, "namespace_references": symbols,
             "name_references": name_references, "configuration_mentions": model_mentions,
             "qwen_headers": qwen_headers}
@@ -692,6 +693,35 @@ def serving_boundary_violations(report):
     return sorted(violations)
 
 
+FORK_EXEMPT_SUFFIX = " [fork-exempt]"
+
+# Includes of src/core/** that this fork's Flash-Next model keeps on purpose. Upstream's model has none; these belong to
+# features the fork adds (paged KV through virtual memory, the XDNA2 NPU offload and its Windows runtime pin). Moving them
+# behind <gufo/ext/...> headers is a separate refactor. The gate still fails on any other model include of core/cache/sched,
+# and the exempt edges stay visible as warnings in the report.
+FORK_MODEL_CORE_EXEMPTIONS = {
+    ("src/models/qwen38_flash_next/kernels/rocm/device_model.cpp", "src/core/platform/tuning.hpp"):
+        "tuning knobs read by the NPU staging path",
+    ("src/models/qwen38_flash_next/kernels/rocm/executor.cpp", "src/core/platform/tuning.hpp"):
+        "tuning knobs read by the NPU staging path",
+    ("src/models/qwen38_flash_next/kernels/rocm/executor.hpp", "src/core/hip/lazy_buffer.hpp"):
+        "paged KV: demand-mapped session buffers",
+    ("src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp", "src/core/quant/ggml_dequant.hpp"):
+        "dequantisation used by the NPU weight staging",
+    ("src/models/qwen38_flash_next/kernels/rocm/npu_platform_windows.cpp", "src/core/crypto/sha256.hpp"):
+        "Windows: pin of the certified XRT runtime by SHA-256",
+    ("src/models/qwen38_flash_next/runner.cpp", "src/core/hip/lazy_buffer.hpp"):
+        "paged KV settings and admission",
+    ("src/models/qwen38_flash_next/runner.cpp", "src/core/logging/logging.hpp"):
+        "paged KV and NPU diagnostics",
+}
+
+
+def fork_exempt(edge):
+    """True for a model include of src/core/** listed in FORK_MODEL_CORE_EXEMPTIONS."""
+    return (edge["path"], edge["include"]) in FORK_MODEL_CORE_EXEMPTIONS
+
+
 def model_core_boundary_violations(report):
     """Return production src/models/** includes of src/core/**, src/cache/** or src/sched/** headers.
 
@@ -702,7 +732,7 @@ def model_core_boundary_violations(report):
     violations = []
     for edge in report["includes"]:
         path = edge["path"]
-        if not path.startswith("src/models/") or in_test_tree(path):
+        if not path.startswith("src/models/") or in_test_tree(path) or fork_exempt(edge):
             continue
         inc = edge["include"]
         target = edge["resolved"] or posixpath.normpath(
@@ -789,6 +819,8 @@ def classify_edge(owner, dep, root=None):
         return ("FAIL", "❌", "core boundary violation (core includes model/family)")
     if (owner.startswith(("models/", "families/", "src/cache", "src/sched", "src/ext")) or owner.startswith("include/gufo/ext")) and dep == "src/cli":
         return ("FAIL", "❌", "serving boundary violation (engine/extension includes CLI)")
+    if dep.endswith(FORK_EXEMPT_SUFFIX):
+        return ("WARN", "⚠️ ", "fork-only include of core, documented in FORK_MODEL_CORE_EXEMPTIONS")
     if owner.startswith("models/") and dep in {"src/core", "src/cache", "src/sched"}:
         return ("FAIL", "❌", "model core boundary violation (production model includes core/cache)")
     if owner == "src/cli" and m_dep in migrated:

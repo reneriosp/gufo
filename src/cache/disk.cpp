@@ -60,17 +60,19 @@ constexpr std::array<std::uint8_t, 8> kMagic{'G', 'U', 'F', 'O',
 constexpr std::size_t kMaxTokens = std::size_t{2} * 1024 * 1024;
 constexpr std::size_t kMaxComponents = 256, kMaxReferences = 65536;
 constexpr std::size_t kMaxInputBytes = 65536;
-[[noreturn]] void Invalid() {
-  throw std::invalid_argument("invalid cache v2 manifest");
+// `line` is the call site, so a rejected manifest says which check failed.
+[[noreturn]] void Invalid(int line = 0) {
+  throw std::invalid_argument("invalid cache v2 manifest (disk.cpp:" +
+                              std::to_string(line) + ")");
 }
 std::uint64_t Add(std::uint64_t a, std::uint64_t b) {
   if (b > UINT64_MAX - a)
-    Invalid();
+    Invalid(__LINE__);
   return a + b;
 }
 std::uint64_t Multiply(std::uint64_t a, std::uint64_t b) {
   if (a && b > UINT64_MAX / a)
-    Invalid();
+    Invalid(__LINE__);
   return a * b;
 }
 void Validate(const DiskManifest& m) {
@@ -79,7 +81,7 @@ void Validate(const DiskManifest& m) {
       m.components.size() > kMaxComponents ||
       static_cast<unsigned>(m.purpose) >
           static_cast<unsigned>(CheckpointPurpose::kLearned))
-    Invalid();
+    Invalid(__LINE__);
   std::set<DiskFileId> private_files;
   std::size_t references{};
   std::uint32_t previous{};
@@ -89,48 +91,48 @@ void Validate(const DiskManifest& m) {
     const auto tail = c.tail, private_state = c.private_state;
     if (c.position.id != d.id || !d.layout_version ||
         (!first && d.id.value <= previous))
-      Invalid();
+      Invalid(__LINE__);
     previous = d.id.value;
     first = false;
     references += c.chunks.size() + bool(tail) + bool(private_state);
     if (references > kMaxReferences)
-      Invalid();
+      Invalid(__LINE__);
     if (HasRows(d.kind)) {
       if (!d.row_bytes || !d.rows_per_chunk || d.state_bytes || private_state ||
           (d.kind == ComponentKind::kWindowRows) != (d.window_rows != 0) ||
           c.chunks.size() != (c.position.valid_rows -
                               FirstChunkRow(d, c.position.valid_rows)) /
                                  d.rows_per_chunk)
-        Invalid();
+        Invalid(__LINE__);
       (void)Multiply(d.row_bytes, c.position.valid_rows);
       auto full_bytes = Multiply(d.row_bytes, d.rows_per_chunk);
       std::set<DiskFileId> chunks;
       for (const auto& p : c.chunks)
         if (p.bytes != full_bytes || !chunks.insert(p.file).second)
-          Invalid();
+          Invalid(__LINE__);
       auto remaining = c.position.valid_rows % d.rows_per_chunk;
       if (bool(tail) != bool(remaining) ||
           (tail.has_value() &&
            tail.value().bytes != Multiply(d.row_bytes, remaining)))
-        Invalid();
+        Invalid(__LINE__);
     } else if (d.kind == ComponentKind::kPrivateState) {
       if (d.row_bytes || d.rows_per_chunk || !d.state_bytes || d.window_rows ||
           !c.chunks.empty() || tail || !private_state ||
           private_state->bytes != d.state_bytes ||
           c.position.valid_rows != m.tokens.size())
-        Invalid();
+        Invalid(__LINE__);
     } else
-      Invalid();
+      Invalid(__LINE__);
     for (auto p : {tail, private_state})
       if (p && !private_files.insert(p->file).second)
-        Invalid();
+        Invalid(__LINE__);
   }
 }
 struct Writer {
   std::vector<std::uint8_t> bytes;
   void Number(std::uint64_t n, unsigned width) {
     if (bytes.size() + width > kMaxManifestBytes - 8)
-      Invalid();
+      Invalid(__LINE__);
     for (unsigned i = 0; i < width; ++i) {
       bytes.push_back(n & 255);
       n >>= 8;
@@ -138,7 +140,7 @@ struct Writer {
   }
   void Blob(std::span<const std::uint8_t> b) {
     if (b.size() > kMaxManifestBytes - 8 - bytes.size())
-      Invalid();
+      Invalid(__LINE__);
     bytes.insert(bytes.end(), b.begin(), b.end());
   }
   void Payload(const DiskPayload& p) {
@@ -158,7 +160,7 @@ struct Reader {
   }
   std::span<const std::uint8_t> Blob(std::size_t n) {
     if (n > bytes.size())
-      Invalid();
+      Invalid(__LINE__);
     auto result = bytes.first(n);
     bytes = bytes.subspan(n);
     return result;
@@ -166,7 +168,7 @@ struct Reader {
   std::size_t Count(std::size_t max, std::size_t element_bytes) {
     auto n = Number(4);
     if (n > max || n > bytes.size() / element_bytes)
-      Invalid();
+      Invalid(__LINE__);
     return n;
   }
   DiskPayload Payload() {
@@ -183,7 +185,7 @@ struct MetadataPlan {
 };
 MetadataPlan PlanMetadata(std::span<const std::uint8_t> bytes) {
   if (bytes.size() < 20 || bytes.size() > kMaxManifestBytes)
-    Invalid();
+    Invalid(__LINE__);
   Reader r{bytes.first(bytes.size() - 8)};
   r.Blob(65);  // Fixed fields preceding the input length.
   MetadataPlan plan;
@@ -207,16 +209,16 @@ MetadataPlan PlanMetadata(std::span<const std::uint8_t> bytes) {
     for (unsigned j = 0; j < 2; ++j) {
       auto present = r.Number(1);
       if (present > 1)
-        Invalid();
+        Invalid(__LINE__);
       if (present) {
         if (++plan.references > kMaxReferences)
-          Invalid();
+          Invalid(__LINE__);
         r.Blob(32);
       }
     }
   }
   if (!r.bytes.empty())
-    Invalid();
+    Invalid(__LINE__);
   return plan;
 }
 class Fd {
@@ -445,17 +447,17 @@ std::vector<std::uint8_t> EncodeManifest(const DiskManifest& m) {
 }
 DiskManifest DecodeManifest(std::span<const std::uint8_t> bytes) {
   if (bytes.size() < 20 || bytes.size() > kMaxManifestBytes)
-    Invalid();
+    Invalid(__LINE__);
   Reader trailer{bytes.last(8)};
   if (DiskChecksum(bytes.first(bytes.size() - 8)) != trailer.Number(8))
-    Invalid();
+    Invalid(__LINE__);
   Reader r{bytes.first(bytes.size() - 8)};
   auto magic = r.Blob(kMagic.size());
   if (!std::equal(magic.begin(), magic.end(), kMagic.begin()))
-    Invalid();
+    Invalid(__LINE__);
   const auto version = r.Number(4);
   if (version != kDiskFormatVersion && version != kDiskWindowFormatVersion)
-    Invalid();
+    Invalid(__LINE__);
   DiskManifest m;
   m.checkpoint.value = r.Number(8);
   m.lineage.value = r.Number(8);
@@ -484,7 +486,7 @@ DiskManifest DecodeManifest(std::span<const std::uint8_t> bytes) {
     c.position = {d.id, r.Number(8)};
     if (d.kind == ComponentKind::kWindowRows) {
       if (version != kDiskWindowFormatVersion)
-        Invalid();
+        Invalid(__LINE__);
       d.window_rows = r.Number(8);
     }
     auto chunks = r.Count(kMaxReferences - references, 32);
@@ -495,11 +497,11 @@ DiskManifest DecodeManifest(std::span<const std::uint8_t> bytes) {
     auto optional_payload = [&]() -> std::optional<DiskPayload> {
       auto present = r.Number(1);
       if (present > 1)
-        Invalid();
+        Invalid(__LINE__);
       if (!present)
         return {};
       if (++references > kMaxReferences)
-        Invalid();
+        Invalid(__LINE__);
       return r.Payload();
     };
     c.tail = optional_payload();
@@ -513,7 +515,7 @@ DiskManifest DecodeManifest(std::span<const std::uint8_t> bytes) {
        std::ranges::none_of(m.components, [](const auto& c) {
          return c.descriptor.kind == ComponentKind::kWindowRows;
        })))
-    Invalid();
+    Invalid(__LINE__);
   Validate(m);
   return m;
 }
@@ -666,7 +668,7 @@ struct DiskStore::Impl {
               available = Check(private_files, *p) && available;
         }
         if (!available)
-          Invalid();
+          Invalid(__LINE__);
         entry.file_ = *id;
         entry.epoch_ = next_epoch++;
         entries.push_back(std::move(entry));
@@ -763,7 +765,7 @@ struct DiskStore::Impl {
           rejected[i] = true;
     if (!reject &&
         std::find(rejected.begin(), rejected.end(), true) != rejected.end())
-      Invalid();
+      Invalid(__LINE__);
     std::size_t i{};
     std::erase_if(entries, [&](const auto&) {
       const bool remove = rejected[i++];
@@ -987,11 +989,11 @@ struct DiskStore::Impl {
                  {component.tail, component.private_state})
               if (existing && existing->file == payload.file &&
                   *existing != payload)
-                Invalid();
+                Invalid(__LINE__);
           } else {
             for (const auto& existing : component.chunks)
               if (existing.file == payload.file && existing != payload)
-                Invalid();
+                Invalid(__LINE__);
           }
         }
     }
@@ -1101,7 +1103,7 @@ struct DiskStore::Impl {
     candidate.metadata_ = retained.Convert();
     auto name = DiskFileName(file);
     if (Exists(manifests, name) || Exists(temporary, name))
-      Invalid();
+      Invalid(__LINE__);
     std::map<std::pair<bool, DiskFileId>, DiskPayload> dependencies;
     for (const auto& c : m.components) {
       for (const auto& p : c.chunks)
@@ -1117,11 +1119,11 @@ struct DiskStore::Impl {
       auto it = dependencies.find({b.private_file, b.file});
       if (it == dependencies.end() || b.bytes.size() != it->second.bytes ||
           DiskChecksum(b.bytes) != it->second.checksum)
-        Invalid();
+        Invalid(__LINE__);
       for (std::size_t j = 0; j < i; ++j)
         if (buffers[j].file == b.file &&
             buffers[j].private_file == b.private_file)
-          Invalid();
+          Invalid(__LINE__);
     }
     for (std::size_t i = 0; i < sources.size(); ++i) {
       const auto& source = sources[i];
@@ -1129,11 +1131,11 @@ struct DiskStore::Impl {
       if (it == dependencies.end() || source.bytes != it->second.bytes ||
           !source.read || !source.alignment ||
           staging.size() < source.alignment || source.bytes % source.alignment)
-        Invalid();
+        Invalid(__LINE__);
       for (std::size_t j = 0; j < i; ++j)
         if (sources[j].file == source.file &&
             sources[j].private_file == source.private_file)
-          Invalid();
+          Invalid(__LINE__);
     }
     // Most writes fit even if every payload were new. Only inspect stored
     // ownership when that upper bound exceeds the remaining capacity.
@@ -1179,7 +1181,7 @@ struct DiskStore::Impl {
             if (existing.file != p.file)
               return;
             if (existing.bytes != p.bytes)
-              Invalid();
+              Invalid(__LINE__);
             p.checksum = existing.checksum;
           };
           for (const auto& entry : entries)
@@ -1211,9 +1213,9 @@ struct DiskStore::Impl {
       }
       if (Exists(dir, DiskFileName(p.file)) ||
           Exists(temporary, DiskFileName(p.file)))
-        Invalid();
+        Invalid(__LINE__);
       if (p.file == file)
-        Invalid();  // temporary namespace is shared
+        Invalid(__LINE__);  // temporary namespace is shared
       auto it =
           std::find_if(buffers.begin(), buffers.end(), [&](const auto& b) {
             return b.private_file == key.first && b.file == p.file;
@@ -1222,7 +1224,7 @@ struct DiskStore::Impl {
           std::none_of(sources.begin(), sources.end(), [&](const auto& s) {
             return s.private_file == key.first && s.file == p.file;
           }))
-        Invalid();
+        Invalid(__LINE__);
       additional = Add(additional, p.bytes);
     }
     // A directory opened above its budget admits nothing until retirement or
@@ -1341,7 +1343,7 @@ struct DiskStore::Impl {
             offset += piece.size();
           }
           if (p.checksum && p.checksum != crc)
-            Invalid();
+            Invalid(__LINE__);
           p.checksum = crc;
           for (auto& c : entries.back().manifest_.components) {
             if (!key.first) {
@@ -1442,7 +1444,7 @@ struct DiskStore::Impl {
   DurableEntry ReadManifest(const std::string& name,
                             const platform::FileInfo& found) {
     if (!Regular(found) || found.size < 20 || found.size > kMaxManifestBytes)
-      Invalid();
+      Invalid(__LINE__);
     std::error_code ec;
     const Fd file(
         platform::OpenAt(manifests, name, platform::FileMode::kRead, ec));
@@ -1450,7 +1452,7 @@ struct DiskStore::Impl {
     if (!platform::FileValid(file.Get()) ||
         !platform::Stat(file.Get(), &st, ec) || !Regular(st) ||
         st.size != found.size)
-      Invalid();
+      Invalid(__LINE__);
     auto read_reservation =
         ledger->Reserve(ResourceCategory::kMetadata, st.size);
     std::vector<std::uint8_t> bytes(st.size);
@@ -1462,7 +1464,7 @@ struct DiskStore::Impl {
       if (n == 0 && read_ec == std::errc::interrupted)
         continue;
       if (n == 0)
-        Invalid();
+        Invalid(__LINE__);
       offset += n;
       stats.manifest_bytes_read += n;
     }

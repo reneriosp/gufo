@@ -611,6 +611,31 @@ qwen::Real real;
             "src/models/demo/hip/ops.hip:1: src/core/hip/hip_utils.hpp",
         ])
 
+    def test_fork_exemption_is_limited_to_the_listed_includes(self):
+        listed_path, listed_include = next(iter(ISOLATION.FORK_MODEL_CORE_EXEMPTIONS))
+        files = {
+            listed_include: "struct Listed {};\n",
+            "src/core/json.hpp": "struct Json {};\n",
+            # The listed include in the listed file is exempt ...
+            listed_path: '#include "%s"\n' % listed_include,
+            # ... but the same include elsewhere in a model, and any other core
+            # include in the listed file's neighbours, still fail.
+            "src/models/demo/demo.cpp": '#include "%s"\n' % listed_include,
+            "src/models/qwen38_flash_next/runner_new.cpp": '#include "src/core/json.hpp"\n',
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, content in files.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content)
+            violations = ISOLATION.model_core_boundary_violations(
+                ISOLATION.inventory(root))
+        self.assertEqual(violations, [
+            "src/models/demo/demo.cpp:1: %s" % listed_include,
+            "src/models/qwen38_flash_next/runner_new.cpp:1: src/core/json.hpp",
+        ])
+
     def test_repository_satisfies_the_model_core_boundary(self):
         # Card 11 migrated all models to public extension headers under include/gufo/ext.
         # If this fails, a production model source started including a private core
