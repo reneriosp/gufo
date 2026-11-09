@@ -1687,6 +1687,11 @@ void TextRunnerPool::SetSwapDirectory(std::filesystem::path directory) {
   impl_->swap_directory = std::move(directory);
 }
 
+bool TextRunnerPool::ContinuesIdleFrontier(
+    std::span<const TextRunnerToken> prompt) const {
+  return impl_->component_cache &&
+         impl_->component_cache->ContinuesIdleFrontier(prompt, 4096);
+}
 std::size_t TextRunnerPool::ReleaseIdleSessions(std::chrono::seconds min_idle,
                                                 std::size_t min_tokens) {
   if (!impl_->component_cache)

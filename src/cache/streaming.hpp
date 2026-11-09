@@ -7,6 +7,7 @@
 #include <memory>
 #include <span>
 #include <stop_token>
+#include <string>
 #include <vector>
 
 #include "src/cache/adapter.hpp"
@@ -141,6 +142,8 @@ struct PersistenceQueueStats {
       failed{};
   std::size_t pending{}, pinned_bytes{}, peak_pending{}, peak_pinned_bytes{};
   TransferTiming timing;
+  /// Why the most recent write failed for a reason other than capacity.
+  std::string last_error;
 };
 // One optional worker. Capacity counts the active job as well as pending jobs;
 // TrySubmit never waits for capacity. Stop cancels active/pending work and

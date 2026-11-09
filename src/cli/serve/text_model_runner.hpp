@@ -228,6 +228,11 @@ public:
   /// its device memory. Returns how many slots were released (0 or 1 per
   /// call); a failed capture changes nothing. Blocks for the write. Only on
   /// the scheduler thread, with no request running.
+  /// True if `prompt` continues the live state an idle slot still holds (at
+  /// least 4096 tokens), so admitting it reuses that slot instead of another
+  /// request replacing the state.
+  [[nodiscard]] bool ContinuesIdleFrontier(
+      std::span<const TextRunnerToken> prompt) const;
   [[nodiscard]] std::size_t ReleaseIdleSessions(std::chrono::seconds min_idle,
                                                 std::size_t min_tokens);
   /// True when the runner can swap out KV pages and a directory is set.

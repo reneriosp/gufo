@@ -259,6 +259,9 @@ struct ComponentTextCache::Impl {
   // Before giving up a slot whose live frontier no checkpoint covers, capture
   // it (to disk when it exceeds the RAM budget). GUFO_PAGED_KV_SPILL=0 skips.
   bool spill_before_reclaim{true};
+  // A cold-assignment spill that failed switches the attempt off for a while:
+  // each failed try stalls the scheduler for about a second and saves nothing.
+  std::atomic<std::int64_t> cold_preserve_off_until_s{0};
   // Nonzero while a disk-only spill waits for its write: persistence then runs
   // even though the requesting slot is busy.
   std::atomic<int> urgent_persistence{0};
@@ -469,7 +472,11 @@ struct ComponentTextCache::Impl {
                   "cache",
                   "schema=component-cache-v1 event=persistence_incomplete "
                   "checkpoint_id=" +
-                      std::to_string(id.value));
+                      std::to_string(id.value) + [&] {
+                        const auto error = queue->Stats().last_error;
+                        return error.empty() ? std::string()
+                                             : " what=" + error;
+                      }());
               return;
             }
             catalog->Track(id);
@@ -1392,6 +1399,19 @@ bool ComponentTextCache::ReleaseFrontier(std::vector<ContinuationToken> tokens,
                            .count())));
   return ok;
 }
+bool ComponentTextCache::ContinuesIdleFrontier(
+    std::span<const ContinuationToken> prompt, std::size_t min_tokens) const {
+  const std::lock_guard lock(impl_->mutex);
+  for (const auto& entry : impl_->entries) {
+    if (entry->busy || !entry->resident || !entry->live)
+      continue;
+    const auto& live = entry->live_tokens;
+    if (live.size() >= min_tokens && live.size() <= prompt.size() &&
+        std::equal(live.begin(), live.end(), prompt.begin()))
+      return true;
+  }
+  return false;
+}
 std::size_t ComponentTextCache::ReleaseIdle(std::chrono::seconds min_idle,
                                             std::size_t min_tokens,
                                             std::size_t max_slots) {
@@ -1504,6 +1524,11 @@ void ComponentTextCache::PreserveBeforeColdAssignment(
   thread_local bool active = false;
   if (active || !impl_->queue || !impl_->spill_before_reclaim)
     return;
+  const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                         Clock::now().time_since_epoch())
+                         .count();
+  if (now_s < impl_->cold_preserve_off_until_s.load(std::memory_order_relaxed))
+    return;
   constexpr std::size_t kUncoveredTokens = 4096;
   std::vector<cache::Token> tokens;
   cache::Identity input;
@@ -1541,10 +1566,14 @@ void ComponentTextCache::PreserveBeforeColdAssignment(
   } guard(active);
   const auto started = Clock::now();
   const bool done = SpillLiveFrontier(tokens, nullptr, ContextForFrontier(input));
+  constexpr std::int64_t kBackoffSeconds = 600;
+  if (!done)
+    impl_->cold_preserve_off_until_s.store(now_s + kBackoffSeconds,
+                                           std::memory_order_relaxed);
   Logger::Info(
       "cache",
       std::string("schema=component-cache-v1 event=cold_preserve result=") +
-          (done ? "saved" : "skipped") +
+          (done ? "saved" : "skipped_for_10min") +
           " tokens=" + std::to_string(tokens.size()) + " ms=" +
           std::to_string(static_cast<long long>(
               std::chrono::duration<double, std::milli>(Clock::now() - started)

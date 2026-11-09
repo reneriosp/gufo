@@ -1800,6 +1800,14 @@ void ColdAssignmentSavesAnUncoveredFrontier() {
     (void)lease->Commit({}, {}, first);
   }
   {
+    auto extended = first;
+    extended.push_back(77);
+    Expect(cache.ContinuesIdleFrontier(extended, 4096),
+           "a retry is recognised as continuing the idle frontier");
+    Expect(!cache.ContinuesIdleFrontier(other, 4096),
+           "an unrelated prompt does not continue it");
+  }
+  {
     // The only slot holds that frontier; this prompt replaces it.
     auto lease = cache.Acquire(other, {}, {}, true, 0, true);
     lease->Invalidate();

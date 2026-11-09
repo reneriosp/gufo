@@ -676,6 +676,10 @@ struct PersistenceQueue::Impl {
         // Yield to the model only for a bounded time. Under continuous load
         // the model is never idle, and a job that never starts keeps its
         // sources pinned, so later captures fail for want of RAM.
+        {
+          std::lock_guard guard(mutex);
+          stats.last_error.clear();
+        }
         const auto deadline = Clock::now() + yield_limit;
         const std::function<bool()> idle_or_late = [&] {
           return Clock::now() >= deadline || idle();
@@ -693,8 +697,14 @@ struct PersistenceQueue::Impl {
             } catch (...) {
             }
             break;
-          } catch (...) {
+          } catch (const std::exception& error) {
             // Non-capacity failures must never evict another checkpoint.
+            std::lock_guard guard(mutex);
+            stats.last_error = error.what();
+            break;
+          } catch (...) {
+            std::lock_guard guard(mutex);
+            stats.last_error = "unknown exception";
             break;
           }
         }

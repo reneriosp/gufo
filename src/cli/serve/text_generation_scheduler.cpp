@@ -708,13 +708,24 @@ struct TextGenerationScheduler::Impl {
     queued_count = count;
   }
 
+  /// The next queued request. One that continues the state an idle slot still
+  /// holds (a retry of a cancelled long prefill) goes first, so its slot is
+  /// reused before an unrelated request replaces that state.
   [[nodiscard]] std::shared_ptr<ScheduledRequest> PopQueued() {
     const std::lock_guard<std::mutex> lock(queue_mutex);
     if (queued_clients.empty()) {
       return {};
     }
-    auto client = std::move(queued_clients.front());
-    queued_clients.pop_front();
+    auto chosen = queued_clients.begin();
+    for (auto it = queued_clients.begin(); it != queued_clients.end(); ++it) {
+      if (!it->requests.empty() &&
+          runner_pool->ContinuesIdleFrontier(it->requests.front()->prompt)) {
+        chosen = it;
+        break;
+      }
+    }
+    auto client = std::move(*chosen);
+    queued_clients.erase(chosen);
     auto request = std::move(client.requests.front());
     client.requests.pop_front();
     // Admission reserves a session before potentially slow cache preparation.

@@ -122,6 +122,10 @@ public:
   // A capture that fails leaves the slot untouched. Does nothing unless a disk
   // cache exists and the RAM tier is off (a RAM copy frees nothing on unified
   // memory). Returns the number of slots released. Blocks for the write.
+  /// True if an idle slot holds a live frontier of at least `min_tokens` that
+  /// `prompt` continues (a retry or the next turn of that conversation).
+  [[nodiscard]] bool ContinuesIdleFrontier(std::span<const ContinuationToken> prompt,
+                                           std::size_t min_tokens) const;
   [[nodiscard]] std::size_t ReleaseIdle(std::chrono::seconds min_idle,
                                         std::size_t min_tokens,
                                         std::size_t max_slots = 1);
