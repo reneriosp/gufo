@@ -52,6 +52,11 @@ cache::Identity At(const cache::InputIdentity& input, std::size_t boundary) {
 // checkpoint and restores that instead.
 std::shared_ptr<const TextPromptContext> ContextForFrontier(
     const cache::Identity& identity) {
+  // A plain prompt has no identity and needs no context. Runners that take no
+  // prompt context (the default SetPromptContext, Qwen 27B) reject any
+  // non-null one, which declined every spill of a plain conversation.
+  if (identity.empty())
+    return nullptr;
   auto context = std::make_shared<TextPromptContext>();
   context->cache_identity.assign(identity.begin(), identity.end());
   return context;
