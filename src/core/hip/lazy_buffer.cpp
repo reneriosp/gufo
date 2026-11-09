@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <limits>
 #include <mutex>
+#include <thread>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,6 +47,8 @@ struct PagePool {
   std::size_t capacity_chunks{0};
   int device{0};
   bool ready{false};
+  // Fills the pool in the background; stopped and joined at exit.
+  std::jthread filler;
 };
 PagePool& Pool() {
   static PagePool pool;
@@ -86,7 +89,10 @@ std::size_t PooledChunks(std::size_t chunk) {
   return pool.ready && pool.chunk == chunk ? pool.free.size() : 0;
 }
 
-// Allocates the pool once. Stops at the first page the system will not give.
+// Starts filling the pool in the background. Each 2 MiB page can take
+// milliseconds when the host is fragmented (the kernel tries to compact memory
+// first), so filling must never delay the server: pages that are ready are
+// used, and the buffers take fresh pages from the system for the rest.
 void FillPool(const LazyBufferSettings& settings, int device) {
   hipMemAllocationProp prop = Properties(device);
   std::size_t granularity = 0;
@@ -106,18 +112,34 @@ void FillPool(const LazyBufferSettings& settings, int device) {
   pool.device = device;
   pool.capacity_chunks = settings.pool_bytes / chunk;
   pool.free.reserve(pool.capacity_chunks);
-  for (std::size_t i = 0; i < pool.capacity_chunks; ++i) {
-    hipMemGenericAllocationHandle_t handle{};
-    if (hipMemCreate(&handle, chunk, &prop, 0) != hipSuccess) {
-      (void)hipGetLastError();
-      break;
-    }
-    pool.free.push_back(handle);
-  }
   pool.ready = true;
-  std::fprintf(stderr,
-               "gufo: paged KV pool holds %zu MiB (asked for %zu MiB)\n",
-               pool.free.size() * chunk >> 20, settings.pool_bytes >> 20);
+  pool.filler = std::jthread([device, chunk](std::stop_token stop) {
+    (void)hipSetDevice(device);
+    hipMemAllocationProp prop = Properties(device);
+    auto& pool = Pool();
+    for (;;) {
+      if (stop.stop_requested()) {
+        return;
+      }
+      {
+        const std::lock_guard lock(pool.mutex);
+        if (pool.free.size() >= pool.capacity_chunks) {
+          break;
+        }
+      }
+      hipMemGenericAllocationHandle_t handle{};
+      if (hipMemCreate(&handle, chunk, &prop, 0) != hipSuccess) {
+        (void)hipGetLastError();
+        break;
+      }
+      const std::lock_guard lock(pool.mutex);
+      pool.free.push_back(handle);
+    }
+    const std::lock_guard lock(pool.mutex);
+    std::fprintf(stderr, "gufo: paged KV pool holds %zu MiB (asked for %zu MiB)\n",
+                 pool.free.size() * chunk >> 20,
+                 pool.capacity_chunks * chunk >> 20);
+  });
 }
 
 }  // namespace

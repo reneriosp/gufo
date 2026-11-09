@@ -46,8 +46,9 @@ struct LazyBufferSettings {
   /// so without it growth ends in the kernel killing other programs.
   std::size_t host_margin_bytes{std::size_t{4096} << 20};
   /// Physical pages kept for reuse (GUFO_PAGED_KV_POOL_MIB, default 0 = off).
-  /// With a pool, that much memory is allocated once, when paged KV starts and
-  /// host memory is still unfragmented. Pages a buffer gives back stay in the
+  /// With a pool, that much memory is allocated in the background right after
+  /// paged KV starts (never delaying the server; a fragmented host hands out
+  /// 2 MiB pages slowly), then kept. Pages a buffer gives back stay in the
   /// pool instead of returning to the OS, so growing a session never asks the
   /// kernel for fresh 2 MiB pages (on a fragmented host that stalls the GPU in
   /// memory compaction). The pool is memory this process keeps whether or not
