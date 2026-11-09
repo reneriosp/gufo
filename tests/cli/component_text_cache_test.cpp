@@ -39,6 +39,7 @@ struct State final : TextRunnerState {
 class Runner : public TextModelRunner {
 public:
   mutable FakeAdapter* adapter{};
+  bool releasable{false};
   mutable std::size_t captures{};
   bool defer_idle{};
   bool in_pass{};
@@ -96,6 +97,7 @@ public:
                                    window_rows, ring_rows, private_state)
                              : std::make_unique<FakeAdapter>(rows_per_chunk);
     adapter = owned.get();
+    owned->can_release_device_memory = releasable;
     return server::testing::MakeFakeCacheResources(
         ledger, std::move(owned),
         {.private_blocks = private_blocks,
@@ -1775,6 +1777,73 @@ std::uintmax_t ManagedBytes(const std::filesystem::path& directory) {
       bytes += file.file_size();
   return bytes;
 }
+// A request that must take a slot cold would discard a long frontier no
+// checkpoint covers (a cancelled prefill is one). With a disk cache it is saved
+// first, so a retry of that prompt finds it.
+void ColdAssignmentSavesAnUncoveredFrontier() {
+  const TemporaryDirectory temp("gufo-component-cold-preserve-test");
+  const std::filesystem::path directory = temp.path();
+  const TextRunnerDiskCacheOptions disk{.directory = directory.string(),
+                                        .capacity_bytes = 8 << 20,
+                                        .min_checkpoint_step_tokens = 100000};
+  std::vector<TextRunnerToken> first(5000);
+  std::iota(first.begin(), first.end(), 100);
+  const std::vector<TextRunnerToken> other{7, 8, 9, 10, 11, 12, 13, 14, 15};
+  auto runner = std::make_shared<Runner>();
+  runner->releasable = true;
+  ComponentTextCache cache(runner, 1, 1 << 22, disk, false, 0, false);
+  {
+    // A live frontier no checkpoint covers, as a cancelled prefill leaves.
+    auto lease = cache.Acquire(first, {}, {}, true, 0, true);
+    auto& state = dynamic_cast<State&>(lease->state());
+    runner->adapter->Append(state.slot, first, first);
+    (void)lease->Commit({}, {}, first);
+  }
+  {
+    // The only slot holds that frontier; this prompt replaces it.
+    auto lease = cache.Acquire(other, {}, {}, true, 0, true);
+    lease->Invalidate();
+  }
+  auto retry = first;
+  retry.push_back(77);
+  auto again = cache.Acquire(retry, {}, {}, true, 0, true);
+  Expect(again->cache_hit() && again->cached_tokens() == first.size(),
+         "the frontier replaced by a cold request is restored from disk");
+  again->Invalidate();
+  std::filesystem::remove_all(directory);
+}
+// An idle spill is the only copy of a conversation. It must reach the disk
+// even when a checkpoint close to the frontier was already queued, and the
+// next request must find it.
+void IdleSpillWritesEvenNearAQueuedCheckpoint() {
+  const TemporaryDirectory temp("gufo-component-idle-spill-test");
+  const std::filesystem::path directory = temp.path();
+  const TextRunnerDiskCacheOptions disk{.directory = directory.string(),
+                                        .capacity_bytes = 1 << 20,
+                                        .min_checkpoint_step_tokens = 1000};
+  const std::vector<TextRunnerToken> prompt{10, 11, 12, 13, 14, 15, 16, 17, 18};
+  auto runner = std::make_shared<Runner>();
+  runner->releasable = true;
+  TextRunnerToken generated{};
+  TextRunnerPool pool(runner, 1, disk, TextRunnerRamCacheOptions{.enabled = false});
+  {
+    auto first = pool.Acquire(prompt);
+    Prefill(first);
+    generated = Generate(first);
+    (void)first.Commit();
+  }
+  const auto released = pool.ReleaseIdleSessions(std::chrono::seconds(0), 1);
+  Expect(released == 1, "the idle conversation is released");
+  // The follow-up extends the conversation by the generated token.
+  auto next = prompt;
+  next.push_back(generated);
+  next.push_back(77);
+  auto again = pool.Acquire(next);
+  Expect(again.cache_hit() && again.cached_prompt_tokens() == prompt.size() + 1,
+         "a released idle conversation is restored, not recomputed");
+  again.Invalidate();
+  std::filesystem::remove_all(directory);
+}
 void UnpersistedRequestStaysOffDisk() {
   const TemporaryDirectory temp("gufo-component-unpersisted-test");
   const std::filesystem::path directory = temp.path();
@@ -3119,6 +3188,8 @@ int main() {
   FragmentedBackingKeepsCompletePrompt();
   DiskBudgetEvictsAnUnpinnedConversation();
   LoweredDiskBudgetEvictsOldestAtStartup();
+  ColdAssignmentSavesAnUncoveredFrontier();
+  IdleSpillWritesEvenNearAQueuedCheckpoint();
   UnpersistedRequestStaysOffDisk();
   UnpersistedOverRamCaptureIsRefused();
   OrphansLeaveBeforeCheckpoints();

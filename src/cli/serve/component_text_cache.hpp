@@ -49,6 +49,10 @@ public:
         SnapshotPurpose = SnapshotPurpose::kContinuation,
         std::span<const ContinuationToken> = {});
     void SkipSnapshot(SnapshotEventReason, std::size_t, std::size_t) noexcept;
+    /// Publishing this lease's next durable capture is not skipped because a
+    /// nearby checkpoint is already queued (used when the capture is the only
+    /// copy of a frontier that is about to be released).
+    void RequireDurable() noexcept;
     std::size_t PublishSnapshot(std::vector<ContinuationToken>,
                                 std::shared_ptr<const ContinuationSnapshot>,
                                 bool = false);
@@ -132,6 +136,10 @@ private:
   [[nodiscard]] bool SpillLiveFrontier(
       std::vector<ContinuationToken> tokens, std::size_t* captured_bytes = nullptr,
       std::shared_ptr<const TextPromptContext> context = nullptr);
+  /// Before a request takes a slot cold, saves the frontier it would replace
+  /// to the disk cache if no checkpoint covers it (a long cancelled prefill, a
+  /// deep conversation), so the work is not thrown away.
+  void PreserveBeforeColdAssignment(std::span<const ContinuationToken> prompt);
   std::unique_ptr<Impl> impl_;
 };
 

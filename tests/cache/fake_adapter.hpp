@@ -92,6 +92,11 @@ public:
   [[nodiscard]] bool Validate(Slot&,
                               std::span<const ComponentPosition>) override;
   [[nodiscard]] bool Invalidate(Slot&) noexcept override;
+  /// Tests that exercise releasing a slot's device memory turn this on.
+  bool can_release_device_memory{false};
+  [[nodiscard]] bool ReleaseDeviceMemory(Slot&) noexcept override {
+    return can_release_device_memory;
+  }
 
   // Execution fixture: target and draft advance independently. Recurrent state
   // is a token hash chain. Continued execution detects mismatched checkpoint

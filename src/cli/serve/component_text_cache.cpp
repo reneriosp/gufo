@@ -564,7 +564,8 @@ struct ComponentTextCache::Impl {
     std::copy_n(bytes.begin(), file.size(), file.begin());
     return file;
   }
-  std::size_t Persist(std::shared_ptr<const cache::Checkpoint> checkpoint) {
+  std::size_t Persist(std::shared_ptr<const cache::Checkpoint> checkpoint,
+                      bool force = false) {
     // Grid captures support RAM edits during prefill. Persist semantic prompt
     // and learned boundaries: an early grid must not consume the spacing
     // allowance of the first complete turn.
@@ -578,7 +579,8 @@ struct ComponentTextCache::Impl {
                std::equal(tokens.begin(), tokens.end(),
                           checkpoint->Tokens().begin());
       };
-      if (checkpoint->Purpose() != cache::CheckpointPurpose::kLearned) {
+      if (!force &&
+          checkpoint->Purpose() != cache::CheckpointPurpose::kLearned) {
         auto found = index.Lookup({identity, checkpoint->Tokens(),
                                    cache::InputIdentity(checkpoint->Boundary(),
                                                         checkpoint->Input())});
@@ -711,10 +713,14 @@ struct ComponentTextCache::Impl {
         prior = std::max(prior, capture->manifest.tokens.size());
     return prior && tokens.size() - prior < disk_step;
   }
-  std::size_t Persist(std::shared_ptr<DurableCapture> capture) {
+  std::size_t Persist(std::shared_ptr<DurableCapture> capture,
+                      bool force = false) {
     if (capture->sources.empty())
       return 0;
-    if (WithinDiskStep(capture->manifest.tokens, capture->manifest.input) &&
+    // A forced capture (an idle spill) is the only copy of the frontier, so a
+    // pending checkpoint nearby must not stand in for it.
+    if (!force &&
+        WithinDiskStep(capture->manifest.tokens, capture->manifest.input) &&
         capture->manifest.purpose != cache::CheckpointPurpose::kLearned)
       return 0;
     auto job = cache::PersistenceJob(
@@ -750,6 +756,8 @@ struct ComponentTextCache::Lease::Impl {
   std::size_t cached{}, restored{}, stable{}, capture_boundary{};
   double restore_time{};
   bool disk_hit{}, active{true}, preserve_source{};
+  // Persist even when a nearby checkpoint is already queued (idle spill).
+  bool force_persist{};
   // False keeps every checkpoint this lease captures in RAM only.
   bool persist{true};
   cache::CheckpointId source{};
@@ -806,7 +814,7 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
       purpose == SnapshotPurpose::kHistory)
     throw cache::ResourceExhausted();
   const auto capture_input = At(input, capture_tokens.size());
-  if (purpose != SnapshotPurpose::kBranchPoint &&
+  if (purpose != SnapshotPurpose::kBranchPoint && !force_persist &&
       cache->WithinDiskStep(capture_tokens, capture_input))
     return {};
   const auto positions = cache->resources->adapter->Positions(slot.Execution());
@@ -1115,6 +1123,7 @@ bool ComponentTextCache::SpillLiveFrontier(
             " cached_tokens=" + std::to_string(lease->cached_tokens()));
   try {
     if (lease->cache_hit() && lease->cached_tokens() == tokens.size()) {
+      lease->RequireDurable();
       const auto bytes = lease->CaptureBytes();
       if (captured_bytes)
         *captured_bytes = bytes;
@@ -1146,10 +1155,18 @@ bool ComponentTextCache::SpillLiveFrontier(
         const auto publish_start = Clock::now();
         (void)lease->PublishSnapshot(tokens, std::move(snapshot), false);
         const auto publish_end = Clock::now();
+        // A disk-only capture is the only copy of the work: it counts only if
+        // the write actually happened. A job the queue refused or coalesced,
+        // or a failed write, leaves nothing to restore, so the frontier must
+        // stay live instead of being released.
+        bool written = true;
         if (disk_only) {
           impl_->queue->Drain();
+          const auto final_stats = impl_->queue->Stats();
+          written = final_stats.timing.bytes - stats_before.timing.bytes >=
+                    bytes;
           // Where the write time goes (milliseconds, this spill only).
-          const auto after = impl_->queue->Stats().timing;
+          const auto after = final_stats.timing;
           const auto& before = stats_before.timing;
           const auto ms = [](std::uint64_t a, std::uint64_t b) {
             return std::to_string(static_cast<double>(a - b) / 1e6);
@@ -1179,7 +1196,12 @@ bool ComponentTextCache::SpillLiveFrontier(
                   ms(after.staging_wait_ns, before.staging_wait_ns) +
                   " io_lock_ms=" + ms(after.io_lock_ns, before.io_lock_ns));
         }
-        captured = true;
+        captured = written;
+        if (!written)
+          Logger::Info("cache",
+                       "schema=component-cache-v1 event=spill_declined "
+                       "reason=not_written tokens=" +
+                           std::to_string(tokens.size()));
       } else {
         Logger::Info("cache",
                      "schema=component-cache-v1 event=spill_declined "
@@ -1477,6 +1499,58 @@ std::size_t ComponentTextCache::ram_budget() const noexcept {
   return impl_->budget;
 }
 
+void ComponentTextCache::PreserveBeforeColdAssignment(
+    std::span<const ContinuationToken> prompt) {
+  thread_local bool active = false;
+  if (active || !impl_->queue || !impl_->spill_before_reclaim)
+    return;
+  constexpr std::size_t kUncoveredTokens = 4096;
+  std::vector<cache::Token> tokens;
+  cache::Identity input;
+  {
+    const std::lock_guard lock(impl_->mutex);
+    Impl::Entry* victim = nullptr;
+    for (auto& candidate : impl_->entries) {
+      if (candidate->busy)
+        continue;
+      // A free or small slot, or one holding a frontier this request
+      // continues, means nothing of value is replaced.
+      if (!candidate->live || candidate->live_tokens.size() <= kUncoveredTokens)
+        return;
+      const auto& live = candidate->live_tokens;
+      if (live.size() <= prompt.size() &&
+          std::equal(live.begin(), live.end(), prompt.begin()))
+        return;
+      if (impl_->index.HasCheckpoint(
+              {impl_->identity, live,
+               cache::InputIdentity(live.size(), candidate->live_input)},
+              live.size() - kUncoveredTokens))
+        return;
+      if (!victim || candidate->used < victim->used)
+        victim = candidate.get();
+    }
+    if (!victim)
+      return;
+    tokens = victim->live_tokens;
+    input = victim->live_input;
+  }
+  struct Guard {
+    bool& flag;
+    explicit Guard(bool& f) : flag(f) { flag = true; }
+    ~Guard() { flag = false; }
+  } guard(active);
+  const auto started = Clock::now();
+  const bool done = SpillLiveFrontier(tokens, nullptr, ContextForFrontier(input));
+  Logger::Info(
+      "cache",
+      std::string("schema=component-cache-v1 event=cold_preserve result=") +
+          (done ? "saved" : "skipped") +
+          " tokens=" + std::to_string(tokens.size()) + " ms=" +
+          std::to_string(static_cast<long long>(
+              std::chrono::duration<double, std::milli>(Clock::now() - started)
+                  .count())));
+}
+
 std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     std::span<const ContinuationToken> prompt,
     const std::function<bool()>& cancelled,
@@ -1484,6 +1558,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     std::size_t stable, bool stop_at_eos, bool persist) {
   if (cancelled && cancelled())
     return {};
+  PreserveBeforeColdAssignment(prompt);
   auto input = Inputs(prompt.size(), context.get());
   cache::PrefixLookup found;
   Impl::Entry* entry = nullptr;
@@ -1995,6 +2070,7 @@ bool ComponentTextCache::Lease::TryReserveSnapshot(
   // A capture within the disk step has nowhere to go when the RAM cache is
   // off. Refuse it here so callers do not log it as a failed capture.
   if (!impl_->cache->ram_enabled && purpose != SnapshotPurpose::kBranchPoint &&
+      !impl_->force_persist &&
       impl_->cache->WithinDiskStep(tokens, At(impl_->input, tokens.size())))
     return false;
   impl_->capture_boundary = boundary;
@@ -2221,6 +2297,9 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
   snapshot->bytes = bytes;
   return snapshot;
 }
+void ComponentTextCache::Lease::RequireDurable() noexcept {
+  impl_->force_persist = true;
+}
 std::size_t ComponentTextCache::Lease::PublishSnapshot(
     std::vector<ContinuationToken> tokens,
     std::shared_ptr<const ContinuationSnapshot> snapshot, bool preserve) {
@@ -2229,7 +2308,7 @@ std::size_t ComponentTextCache::Lease::PublishSnapshot(
   if (component && component->durable) {
     const auto started = Clock::now();
     impl_->metrics.disk_queued_bytes +=
-        impl_->cache->Persist(component->durable);
+        impl_->cache->Persist(component->durable, impl_->force_persist);
     impl_->metrics.disk_enqueue_ms +=
         std::chrono::duration<double, std::milli>(Clock::now() - started)
             .count();
@@ -2258,7 +2337,7 @@ std::size_t ComponentTextCache::Lease::PublishSnapshot(
   try {
     const auto started = Clock::now();
     impl_->metrics.disk_queued_bytes +=
-        impl_->cache->Persist(component->checkpoint);
+        impl_->cache->Persist(component->checkpoint, impl_->force_persist);
     impl_->metrics.disk_enqueue_ms +=
         std::chrono::duration<double, std::milli>(Clock::now() - started)
             .count();
