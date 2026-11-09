@@ -1597,6 +1597,7 @@ struct TextGenerationScheduler::Impl {
       }
       const auto start = Clock::now();
       const std::size_t rounds_before = yield_rounds;
+      const double yield_ms_before = yield_ms;
       const auto step =
           request->runner_request.Prefill(budget, work.layer_groups, yield);
       request->result.prefill_yield_rounds += yield_rounds - rounds_before;
@@ -1617,9 +1618,12 @@ struct TextGenerationScheduler::Impl {
         request->hol_reserved = false;
           request->wait_kind.store(0, std::memory_order_relaxed);
       }
+      // Decode rounds between layer groups count as the decoders' time, not
+      // this prompt's.
       const double step_ms =
           std::chrono::duration<double, std::milli>(Clock::now() - start)
-              .count();
+              .count() -
+          (yield_ms - yield_ms_before);
       request->result.prefill_ms += step_ms;
       request->result.prefill_tokens += step.consumed_tokens;
       if (!decoder_runnable && !peer_waiting)
@@ -2225,9 +2229,11 @@ struct TextGenerationScheduler::Impl {
   }
 
   /// One decode work unit: a batch from the front of `decoding`, in turn.
-  void RunDecodeUnit(const sched::DecodeWork& decode,
-                     std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
-                     std::deque<std::shared_ptr<ScheduledRequest>>& capturing) {
+  /// Returns how many requests it stepped.
+  std::size_t RunDecodeUnit(
+      const sched::DecodeWork& decode,
+      std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
+      std::deque<std::shared_ptr<ScheduledRequest>>& capturing) {
     const auto plan = runner_pool->SelectDecodePlan(decode.candidates);
     const std::size_t batch_size =
         plan.kind == TextExecutionPlanKind::kBatched
@@ -2249,25 +2255,79 @@ struct TextGenerationScheduler::Impl {
           decoding.push_back(std::move(request));
       }
     }
+    return batch_size;
+  }
+
+  /// Moves requests whose capture has finished back to their queue. Without
+  /// `prefilling` (inside a pass), a prompt's capture stays in `capturing`.
+  void ResumeCaptured(
+      std::deque<std::shared_ptr<ScheduledRequest>>& capturing,
+      std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
+      std::deque<std::shared_ptr<ScheduledRequest>>* prefilling) {
+    for (std::size_t count = capturing.size(); count != 0; --count) {
+      auto request = std::move(capturing.front());
+      capturing.pop_front();
+      if (request->runner_request.SnapshotPending() ||
+          (prefilling == nullptr &&
+           !request->runner_request.prefill_complete())) {
+        capturing.push_back(std::move(request));
+        continue;
+      }
+      progress.fetch_add(1, std::memory_order_relaxed);
+      if (!CompleteIfStopped(request)) {
+        if (request->runner_request.prefill_complete()) {
+          // Its capture already waited through peer prefill. Resume it
+          // before another bounded chunk, as for any due decoder.
+          request->decode_due = true;
+          decoding.push_back(std::move(request));
+        } else {
+          prefilling->push_back(std::move(request));
+        }
+      }
+    }
   }
 
   /// Between two layer groups of a prompt pass, the prompt's request is in no
-  /// queue: this round only decodes. Nothing is admitted or prefilled, and a
-  /// decoder that starts a capture waits in `capturing` until the pass ends.
+  /// queue: this round only decodes. Every decoder steps once, in batches of
+  /// at most the profile's width, as every due decoder does between ordinary
+  /// prefill chunks. Nothing is admitted or prefilled. A decoder whose
+  /// capture has finished rejoins the round; a prompt's capture waits until
+  /// the pass ends.
   void RunYieldRound(
       std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
       std::deque<std::shared_ptr<ScheduledRequest>>& capturing) noexcept {
     try {
-      decoding_view.clear();
-      for (const auto& request : decoding)
-        decoding_view.push_back({.due = request->decode_due,
-                                 .started = !request->result.tokens.empty()});
-      const auto round = policy.BetweenGroups(decoding_view);
-      if (!round)
+      ResumeCaptured(capturing, decoding, nullptr);
+      if (decoding.empty())
         return;
       progress.fetch_add(1, std::memory_order_relaxed);
       ++yield_rounds;
-      RunDecodeUnit(*round, decoding, capturing);
+      const auto start = Clock::now();
+      struct AddTime {
+        Clock::time_point start;
+        double& total;
+        ~AddTime() {
+          total +=
+              std::chrono::duration<double, std::milli>(Clock::now() - start)
+                  .count();
+        }
+      } add_time{start, yield_ms};
+      // Stepped requests move to the back, so the front `remaining` have not
+      // stepped in this round yet.
+      for (std::size_t remaining = decoding.size();
+           remaining != 0 && !decoding.empty();) {
+        remaining = std::min(remaining, decoding.size());
+        decoding_view.clear();
+        for (std::size_t index = 0; index < remaining; ++index)
+          decoding_view.push_back(
+              {.due = decoding[index]->decode_due,
+               .started = !decoding[index]->result.tokens.empty()});
+        const auto unit = policy.BetweenGroups(decoding_view);
+        if (!unit)
+          break;
+        remaining -=
+            std::min(remaining, RunDecodeUnit(*unit, decoding, capturing));
+      }
     } catch (...) {
       // Decode failures complete their own requests; nothing reaches the
       // prompt's pass.
@@ -2981,25 +3041,7 @@ struct TextGenerationScheduler::Impl {
       memory_stuck_iteration = false;
       ProcessQueuedCancellations();
 
-      for (std::size_t count = capturing.size(); count != 0; --count) {
-        auto request = std::move(capturing.front());
-        capturing.pop_front();
-        if (request->runner_request.SnapshotPending()) {
-          capturing.push_back(std::move(request));
-          continue;
-        }
-        progress.fetch_add(1, std::memory_order_relaxed);
-        if (!CompleteIfStopped(request)) {
-          if (request->runner_request.prefill_complete()) {
-            // Its capture already waited through peer prefill. Resume it
-            // before another bounded chunk, as for any due decoder.
-            request->decode_due = true;
-            decoding.push_back(std::move(request));
-          } else {
-            prefilling.push_back(std::move(request));
-          }
-        }
-      }
+      ResumeCaptured(capturing, decoding, &prefilling);
       Admit(prefilling, decoding, capturing, waiting, stop_token);
       if (device_lost.load(std::memory_order_acquire))
         break;
@@ -3115,8 +3157,10 @@ struct TextGenerationScheduler::Impl {
       }
 
       const auto& prefill = std::get<sched::PrefillWork>(work);
-      auto request = std::move(prefilling.front());
-      prefilling.pop_front();
+      const auto chosen =
+          prefilling.begin() + static_cast<std::ptrdiff_t>(prefill.request);
+      auto request = std::move(*chosen);
+      prefilling.erase(chosen);
       StepPrefill(request, prefill,
                   prefill.layer_groups > 1 ? PrefillYield([&] {
                     RunYieldRound(decoding, capturing);
@@ -3150,6 +3194,8 @@ struct TextGenerationScheduler::Impl {
   std::vector<sched::DecodingRequest> decoding_view;
   // Decode rounds run between layer groups since startup.
   std::size_t yield_rounds{0};
+  // Time those rounds took, which their prompt's pass excludes.
+  double yield_ms{0};
   detail::PublicationWaitEstimate publication_prefill;
   std::shared_ptr<OutputBudget> output_budget;
   std::shared_ptr<SessionTable> sessions;

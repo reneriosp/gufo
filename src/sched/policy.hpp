@@ -18,7 +18,7 @@ inline constexpr std::size_t kDefaultDecodeActivePrefillTokens = 512;
 
 /// Longest a decoder should wait for one layer group of a prompt pass. The
 /// group count follows from the measured pass time, up to the profile's
-/// maximum.
+/// maximum and one group per decode-active budget of the pass's tokens.
 inline constexpr std::chrono::milliseconds kTargetDecoderWait{250};
 
 struct PolicyOptions {
@@ -55,8 +55,11 @@ struct WorkQueues {
   bool after_decode{true};
 };
 
-/// Prefill the front of `prefilling`.
+/// Prefill one request of `prefilling`.
 struct PrefillWork {
+  /// Index of that request in `WorkQueues::prefilling`; the front unless a
+  /// profiled pass lets a peer that one pass finishes go first.
+  std::size_t request{0};
   /// Decoders are runnable and wait for this unit.
   bool beside_decoders{false};
   /// A short prompt or a pending capture waits for this unit.
@@ -94,9 +97,10 @@ public:
   [[nodiscard]] Work Next(const WorkQueues& queues,
                           const PrefillRate& rate = {}) const;
 
-  /// The decode round between two layer groups of a pass: every decoder in
-  /// turn, as many per round as the profile batches. Empty without
-  /// decoders.
+  /// One decode step of the round between two layer groups of a pass, from
+  /// the decoders that have not stepped in it yet: as many as the profile
+  /// batches. The host repeats it until each has stepped once. Empty
+  /// without decoders.
   [[nodiscard]] std::optional<DecodeWork> BetweenGroups(
       std::span<const DecodingRequest> decoding) const;
 

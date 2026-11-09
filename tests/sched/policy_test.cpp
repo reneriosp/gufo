@@ -177,11 +177,16 @@ void ProfiledPassesSplitByLayers() {
   assert(Prefill(policy.Next(queues, tiny)).layer_groups == 1);
 
   // A shorter remainder is a shorter pass, with fewer groups: 1,000 tokens
-  // at 2.1 s per 4,096 take about 513 ms, three groups.
+  // at 2.1 s per 4,096 take about 513 ms, three groups of 250 ms, but get
+  // no more than legacy 512-token chunks would: two.
   const std::vector<PrefillingRequest> tail{{.remaining_tokens = 1000}};
   const WorkQueues tail_queues{.prefilling = tail, .decoding = decoding};
   work = Prefill(policy.Next(tail_queues, rate));
-  assert(work.max_tokens == 4096u && work.layer_groups == 3);
+  assert(work.max_tokens == 4096u && work.layer_groups == 2);
+  // 1,600 tokens take about 820 ms: four groups, the legacy chunk count.
+  const std::vector<PrefillingRequest> mid{{.remaining_tokens = 1600}};
+  assert(Prefill(policy.Next({.prefilling = mid, .decoding = decoding}, rate))
+             .layer_groups == 4);
   // A cached continuation's few tokens run unsplit.
   const std::vector<PrefillingRequest> continuation{{.remaining_tokens = 300}};
   assert(Prefill(policy.Next({.prefilling = continuation, .decoding = decoding},
@@ -195,10 +200,14 @@ void ProfiledPassesSplitByLayers() {
   assert(
       Prefill(policy.Next({.prefilling = budget, .decoding = decoding}, slow))
           .layer_groups == 1);
+  // Past it, a slow pass gets at most one group per legacy chunk: 513 tokens
+  // take about 1 s, four target waits, but two chunks.
   const std::vector<PrefillingRequest> past_budget{{.remaining_tokens = 513}};
   assert(Prefill(policy.Next({.prefilling = past_budget, .decoding = decoding},
                              slow))
-             .layer_groups == 5);
+             .layer_groups == 2);
+  // A slow full pass (8 s) reaches the profile's maximum.
+  assert(Prefill(policy.Next(queues, slow)).layer_groups == 8);
   // Uncalibrated, the most groups scale with the remainder: ceil(8 * 1000 /
   // 4096) = 2, and a continuation still runs unsplit.
   assert(Prefill(policy.Next(tail_queues)).layer_groups == 2);
@@ -213,6 +222,40 @@ void ProfiledPassesSplitByLayers() {
                                                   {.remaining_tokens = 100}};
   work = Prefill(policy.Next({.prefilling = short_peer}, fast));
   assert(work.max_tokens == 512u && work.layer_groups == 1);
+}
+
+void OnePassPeersGoFirst() {
+  const Policy policy({.incremental_prefill = true,
+                       .profile = TextSchedulingProfile{
+                           .pass_tokens = 4096, .max_layer_groups = 8}});
+  const std::vector<DecodingRequest> decoding{{.started = true}};
+  PrefillRate rate;
+  rate.Observe(4096, 2100);
+  // A 12K prompt ahead of two that one pass finishes: the first of those
+  // goes, with groups sized for its own 800 tokens (about 410 ms, two).
+  const std::vector<PrefillingRequest> burst{{.remaining_tokens = 12000},
+                                             {.remaining_tokens = 800},
+                                             {.remaining_tokens = 3000}};
+  auto work =
+      Prefill(policy.Next({.prefilling = burst, .decoding = decoding}, rate));
+  assert(work.request == 1 && work.beside_decoders &&
+         work.max_tokens == 4096u && work.layer_groups == 2);
+  // Exactly one pass still fits; only longer peers keep queue order.
+  const std::vector<PrefillingRequest> full{{.remaining_tokens = 9000},
+                                            {.remaining_tokens = 4097},
+                                            {.remaining_tokens = 4096}};
+  assert(Prefill(policy.Next({.prefilling = full, .decoding = decoding}, rate))
+             .request == 2);
+  const std::vector<PrefillingRequest> longer{{.remaining_tokens = 9000},
+                                              {.remaining_tokens = 5000}};
+  assert(
+      Prefill(policy.Next({.prefilling = longer, .decoding = decoding}, rate))
+          .request == 0);
+  // Without decoders, or without a profile, the front runs.
+  assert(Prefill(policy.Next({.prefilling = burst}, rate)).request == 0);
+  const Policy unprofiled({.incremental_prefill = true});
+  assert(Prefill(unprofiled.Next({.prefilling = burst, .decoding = decoding}))
+             .request == 0);
 }
 
 void RoundsBetweenGroups() {
@@ -258,6 +301,7 @@ int main() {
   CustomBudget();
   PrefillRateTracksRecentWork();
   ProfiledPassesSplitByLayers();
+  OnePassPeersGoFirst();
   RoundsBetweenGroups();
   InvalidProfiles();
 }

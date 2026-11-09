@@ -17,6 +17,7 @@ set(gufo_pr_targets
   extension_runtime_test extension_role_test
   arg_parser_test transcribe_cli_test json_test json_constraint_test gguf_reader_test qwen_config_test qwen_draft_vocab_test
   gguf_identity_test
+  png_decode_test
   heap_placement_test
   admission_memory_test
   platform_publish_test platform_prefault_test platform_mapped_file_test
@@ -35,7 +36,7 @@ set(gufo_pr_targets
   embedding_gemma2_video_processor_test minimax_h3_runtime_test minimax_h3_sampling_test
   qwen27b_continuation_identity_test qwen27b_continuation_layout_test qwen38_flash_next_config_test
   qwen38_flash_next_continuation_identity_test qwen38_flash_next_continuation_layout_test
-  qwen38_flash_next_mtp_sampling_test qwen38_flash_next_rope_scaling_test
+  qwen38_flash_next_mtp_sampling_test qwen38_flash_next_probe_test qwen38_flash_next_rope_scaling_test
   qwen38_flash_next_runner_options_test qwen38_flash_next_xrt_runtime_policy_test
   qwen3_asr_audio_api_test qwen3_asr_config_test qwen3_tts_audio_api_test
   qwen3_tts_config_test qwen_chat_template_test qwen_image_21_test qwen_image_21_weights_test
@@ -52,12 +53,12 @@ endif()
 list(REMOVE_ITEM gufo_pr_tests
   ds4_chat_template_test ds4_cli_test ds4_sampling_test qwen38_flash_next_config_test
   qwen38_flash_next_continuation_layout_test qwen38_flash_next_mtp_sampling_test
-  qwen38_flash_next_rope_scaling_test qwen38_flash_next_runner_options_test
+  qwen38_flash_next_probe_test qwen38_flash_next_rope_scaling_test qwen38_flash_next_runner_options_test
   qwen38_flash_next_xrt_runtime_policy_test)
 list(APPEND gufo_pr_tests
   "ds4\.template" "ds4\.cli" "ds4\.sampling" "qwen38_flash_next\.config"
   "qwen38_flash_next\.continuation_layout" "qwen38_flash_next\.mtp_sampling"
-  "qwen38_flash_next\.rope_scaling" "qwen38_flash_next\.runner_options"
+  "qwen38_flash_next\.probe" "qwen38_flash_next\.rope_scaling" "qwen38_flash_next\.runner_options"
   "qwen38_flash_next\.xrt_runtime_policy")
 # END GENERATED MODEL CTEST OVERRIDES
 list(APPEND gufo_pr_tests
@@ -71,7 +72,7 @@ list(APPEND gufo_pr_tests
   extension_family_graph_gate extension_metadata_test
   check_target_graph_test extension_link_graph_gate
   extension_discovery_test extension_api_policy_test extension_api_surface
-  extension_cli_provenance_test)
+  extension_cli_provenance_test extension_module_cli_test)
 if (WIN32)
   # Linux-only hosted suites: RLIMIT_FSIZE and fork()-based tests, the
   # dup2/mmap/socket fixture tests, the permission-fault disk-store cases,

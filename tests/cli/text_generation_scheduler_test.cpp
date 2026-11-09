@@ -223,6 +223,9 @@ struct FakeControl {
   std::optional<gufo::ext::TextSchedulingProfile> scheduling;
   // Runs on the scheduler thread before each yield of a layered pass.
   std::function<void()> before_yield;
+  // Each decode advance inside a yield takes this long.
+  std::chrono::milliseconds yield_advance_delay{0};
+  std::atomic<bool> yielding{false};
   std::vector<std::string> output_pieces;
   std::uint32_t max_context{128};
   std::optional<std::size_t> stop_after;
@@ -533,7 +536,9 @@ public:
                      .count = group});
       if (control_->before_yield)
         control_->before_yield();
+      control_->yielding = true;
       fake.YieldPrefill();
+      control_->yielding = false;
       control_->Log({.kind = EventKind::kResume,
                      .label = fake.label,
                      .index = fake.position,
@@ -605,6 +610,8 @@ public:
     if (!fake.frontier.has_value() || token != *fake.frontier) {
       throw std::logic_error("scheduler fake frontier mismatch");
     }
+    if (control_->yielding)
+      std::this_thread::sleep_for(control_->yield_advance_delay);
 
     {
       std::unique_lock<std::mutex> lock(control_->mutex);
@@ -1591,7 +1598,7 @@ void TestLayeredPrefillDecodesBetweenGroups() {
   control->scheduling =
       gufo::ext::TextSchedulingProfile{.pass_tokens = 4, .max_layer_groups = 3};
   control->block_advance_label = 1;
-  auto scheduler = MakeScheduler(control, 2, {.decode_active_tokens = 2});
+  auto scheduler = MakeScheduler(control, 2, {.decode_active_tokens = 1});
 
   auto request_a = scheduler->Submit({1}, 30, 0.0F);
   control->WaitForAdvance(1);
@@ -1628,6 +1635,56 @@ void TestLayeredPrefillDecodesBetweenGroups() {
   Expect(result_a.max_prefill_layer_groups == 1 &&
              result_a.prefill_yield_rounds == 0,
          "a lone prompt runs unsplit");
+}
+
+void TestOnePassPromptPrefillsBeforeLongerPeer() {
+  auto control = std::make_shared<FakeControl>();
+  control->scheduling =
+      gufo::ext::TextSchedulingProfile{.pass_tokens = 4, .max_layer_groups = 3};
+  control->block_advance_label = 1;
+  auto scheduler = MakeScheduler(control, 3, {.decode_active_tokens = 2});
+
+  auto decoder = scheduler->Submit({1}, 30, 0.0F);
+  control->WaitForAdvance(1);
+  // Both arrive while the decoder runs: the long prompt first, then one that
+  // a single pass finishes.
+  auto long_prompt =
+      scheduler->Submit({2, 20, 21, 22, 23, 24, 25, 26, 27}, 2, 0.0F);
+  auto short_prompt = scheduler->Submit({3, 30, 31}, 2, 0.0F);
+  control->ReleaseAdvance();
+
+  Expect(decoder.Wait().tokens == ExpectedTokens(1, 30) &&
+             long_prompt.Wait().tokens == ExpectedTokens(2, 2) &&
+             short_prompt.Wait().tokens == ExpectedTokens(3, 2),
+         "reordered prompts keep their trajectories");
+  std::vector<TextRunnerToken> prefill_order;
+  for (const auto& event : control->Events())
+    if (event.kind == EventKind::kPrefill && event.label != 1)
+      prefill_order.push_back(event.label);
+  Expect(!prefill_order.empty() && prefill_order.front() == 3,
+         "beside a decoder, a prompt one pass finishes goes before a longer "
+         "peer");
+}
+
+void TestLayeredPrefillTimeExcludesYieldRounds() {
+  auto control = std::make_shared<FakeControl>();
+  control->scheduling =
+      gufo::ext::TextSchedulingProfile{.pass_tokens = 4, .max_layer_groups = 3};
+  control->yield_advance_delay = std::chrono::milliseconds(25);
+  control->block_advance_label = 1;
+  auto scheduler = MakeScheduler(control, 2, {.decode_active_tokens = 1});
+
+  auto request_a = scheduler->Submit({1}, 30, 0.0F);
+  control->WaitForAdvance(1);
+  auto request_b = scheduler->Submit({2, 20, 21, 22, 23, 24, 25}, 2, 0.0F);
+  control->ReleaseAdvance();
+
+  (void)request_a.Wait();
+  const auto result_b = request_b.Wait();
+  // Four rounds of at least 25 ms ran inside the prompt's passes; the fake
+  // passes themselves take microseconds.
+  Expect(result_b.prefill_yield_rounds == 4 && result_b.prefill_ms < 50.0,
+         "a prompt's prefill time excludes the decode rounds between groups");
 }
 
 void TestLayeredPrefillAloneRunsUnsplit() {
@@ -1677,25 +1734,29 @@ void TestLayeredPrefillBatchesDecodersPerRound(std::size_t width) {
       .pass_tokens = 8, .max_layer_groups = 3, .max_yield_decode_width = width};
   control->supports_batched_advance = true;
   control->block_advance_label = 1;
-  auto scheduler = MakeScheduler(control, 3, {.decode_active_tokens = 2});
+  auto scheduler = MakeScheduler(control, 4, {.decode_active_tokens = 2});
 
   auto request_a = scheduler->Submit({1}, 30, 0.0F);
   control->WaitForAdvance(1);
   auto request_b = scheduler->Submit({2}, 30, 0.0F);
+  auto request_d = scheduler->Submit({4}, 30, 0.0F);
   auto request_c = scheduler->Submit({3, 30, 31, 32, 33, 34, 35}, 2, 0.0F);
   control->ReleaseAdvance();
 
   Expect(request_a.Wait().tokens == ExpectedTokens(1, 30) &&
              request_b.Wait().tokens == ExpectedTokens(2, 30) &&
+             request_d.Wait().tokens == ExpectedTokens(4, 30) &&
              request_c.Wait().tokens == ExpectedTokens(3, 2),
          "batched yield rounds preserve every trajectory");
   const auto rounds = AdvancesPerYield(control->Events(), 3);
   Expect(rounds.size() == 2, "the prompt's pass yields twice");
-  for (const auto& round : rounds)
-    Expect(round.size() == width,
-           "a yield round decodes as many sessions as the profile batches");
-  if (width == 1)
-    Expect(rounds[0] != rounds[1], "single-session rounds take turns");
+  // Three decoders, at most `width` per step: every round still steps each
+  // of them once, as between ordinary prefill chunks.
+  for (auto round : rounds) {
+    std::ranges::sort(round);
+    Expect(round == std::vector<TextRunnerToken>{1, 2, 4},
+           "a yield round decodes every decoder once");
+  }
 }
 
 void TestPromptCancelledInsideYield() {
@@ -1725,7 +1786,7 @@ void TestPromptCancelledInsideYield() {
          "the cancelled prompt takes no further pass and never decodes");
 }
 
-void TestCaptureWaitsForThePassEnd() {
+void TestFinishedCaptureRejoinsYields() {
   auto control = std::make_shared<FakeControl>();
   control->max_context = 4096;
   control->preview_first_token = true;
@@ -1762,11 +1823,14 @@ void TestCaptureWaitsForThePassEnd() {
              b.Wait().tokens == ExpectedTokens(2, 30) &&
              c.Wait().tokens == ExpectedTokens(3, 2),
          "a capture finishing mid-pass keeps every trajectory");
+  // B left capture before the first yield, so every round steps A and B.
   const auto rounds = AdvancesPerYield(control->Events(), 3);
   Expect(rounds.size() == 2, "C's pass yields twice");
-  for (const auto& round : rounds)
-    Expect(round == std::vector<TextRunnerToken>{1},
-           "a request leaving capture waits for the pass end, not a yield");
+  for (auto round : rounds) {
+    std::ranges::sort(round);
+    Expect(round == std::vector<TextRunnerToken>{1, 2},
+           "a decoder whose capture finished mid-pass rejoins the yields");
+  }
 }
 
 void TestSchedulingProfileRequiresIncrementalPrefill() {
@@ -4234,13 +4298,15 @@ int main() {
   }
   TestNonIncrementalRunnerFallsBackSafely();
   TestLayeredPrefillDecodesBetweenGroups();
+  TestOnePassPromptPrefillsBeforeLongerPeer();
+  TestLayeredPrefillTimeExcludesYieldRounds();
   TestLayeredPrefillAloneRunsUnsplit();
   TestDecoderFinishesInsideYield();
   TestLayeredPrefillBatchesDecodersPerRound(1);
   TestLayeredPrefillBatchesDecodersPerRound(2);
   TestSchedulingProfileRequiresIncrementalPrefill();
   TestPromptCancelledInsideYield();
-  TestCaptureWaitsForThePassEnd();
+  TestFinishedCaptureRejoinsYields();
   TestPendingLimitsRejectBeforeStateAdmission();
   TestPendingClientsAreRoundRobinAndIndividuallyBounded();
   TestExpiredQueuedRequestNeverConsumesState();
