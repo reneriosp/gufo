@@ -108,6 +108,9 @@
 #   PAGED_RECLAIM        on|off  idle sessions give memory back when KV runs short                      default on
 #   PAGED_SPILL          on|off  save uncheckpointed work to the disk cache before reclaiming a slot    default on
 #   PAGED_DEBUG          1 = log every map/trim/refuse event (very verbose)                             default off
+#   PREFILL_SERIAL       1 = run prefills one at a time (the oldest finishes before the next starts) instead of
+#                        rotating one pass each. A long prompt then finishes sooner and a client timeout is less
+#                        likely to cancel all of them; a request that arrives later waits behind it. Default 0.
 #   IDLE_SPILL_S         seconds. When the server is idle and a conversation (8192+ tokens) has been unused
 #                        this long, its KV is written to the disk cache and its device memory released; the
 #                        next turn restores it from disk (a few to ~15 s) instead of recomputing (minutes).
@@ -273,6 +276,7 @@ if [ $NPU = 1 ]; then
     -e GUFO_NPU_DIR=/npu -e GUFO_NPU_WHOLE=1 -e GUFO_TWO_BANK=1 -e "GUFO_PREFILL_CHUNK=$CHUNK"
 fi
 if [ $DETACH = 1 ]; then set -- "$@" -d; else set -- "$@" --rm; fi
+[ "${PREFILL_SERIAL:-0}" = 1 ] && set -- "$@" -e GUFO_PREFILL_SERIAL=1
 [ -n "${PAGED_DEBUG:-}" ] && set -- "$@" -e "GUFO_PAGED_KV_DEBUG=$PAGED_DEBUG"
 [ -n "${PREEMPT_PARTIAL_MAX_SHARE:-}" ] && set -- "$@" -e "GUFO_PAGED_KV_PREEMPT_PARTIAL_MAX_SHARE=$PREEMPT_PARTIAL_MAX_SHARE"
 for v in SMALL_TOKENS MEDIUM_TOKENS SMALL_AFTER_MS AFTER_MS AGING_MS MARGIN MAX_PER_SESSION MAX_PAUSED_S \

@@ -3173,6 +3173,10 @@ struct TextGenerationScheduler::Impl {
                    !request->runner_request.ReservationPending()) {
           request->decode_due = true;
           decoding.push_back(std::move(request));
+        } else if (serial_prefill) {
+          // One prefill at a time: the unfinished one runs its next pass
+          // before any peer starts, so the first to arrive finishes first.
+          prefilling.push_front(std::move(request));
         } else {
           prefilling.push_back(std::move(request));
         }
@@ -3238,6 +3242,11 @@ struct TextGenerationScheduler::Impl {
       nullptr};
   std::size_t consecutive_active_prefill_chunks{0};
   std::uint64_t last_prefill_request_id{0};
+  // GUFO_PREFILL_SERIAL=1: prefills run one after another, not in rotation.
+  const bool serial_prefill{[] {
+    const char* on = std::getenv("GUFO_PREFILL_SERIAL");
+    return on != nullptr && *on != '\0' && std::string_view(on) != "0";
+  }()};
   std::atomic<std::uint64_t> next_request_id{1};
   // Written by the scheduler thread and read by the stall monitor. `progress`
   // advances when a request is admitted, a work unit starts, a pending
