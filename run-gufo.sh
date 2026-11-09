@@ -29,6 +29,8 @@
 #   Dense prefill work is offloaded to the XDNA2 NPU. The same binary as everything else (the build has
 #   GUFO_ENABLE_NPU=ON), so the NPU works together with paged KV, preemption and vision.
 #   While the server runs the fabric clock is held and the NPU kept awake; both are restored on stop/exit.
+#   NPU_PMODE (default turbo; empty = leave it) sets the NPU power mode before the server starts: the driver only accepts
+#   turbo while no NPU context is open, so a running server of the same NAME is removed first. Root only.
 #   That needs root: via pkexec when you run it, or directly when this script is started as root.
 #   Passes /dev/accel/accel0 and GUFO_NPU_DIR=/npu GUFO_NPU_WHOLE=1 GUFO_TWO_BANK=1 GUFO_PREFILL_CHUNK=<16384,
 #   or 8192 when CONTEXT x SESSIONS > 524288: two-bank prefill needs a bigger scratch footprint and the load fails
@@ -187,9 +189,32 @@ NPU_PCI=${NPU_PCI:-0000:68:00.1}
 if [ "$NPU" = auto ]; then if [ -e /dev/accel/accel0 ]; then NPU=1; else NPU=0; echo "note: no /dev/accel/accel0, running without the NPU" >&2; fi; fi
 [ "$NPU" = 1 ] && [ ! -e /dev/accel/accel0 ] && { echo "--npu: /dev/accel/accel0 not found" >&2; exit 1; }
 FC=$NPU_DIR/tools/npu/fabric-clock.sh
+NAME=${NAME:-gufo-port}
 as_root() { if [ "$(id -u)" = 0 ]; then sh -c "$1"; else pkexec sh -c "$1"; fi; }
 npu_hold() { as_root "sh $FC hold && echo on > /sys/bus/pci/devices/$NPU_PCI/power/control"; }
 npu_release() { as_root "sh $FC release; echo auto > /sys/bus/pci/devices/$NPU_PCI/power/control"; }
+
+# NPU power mode (NPU_PMODE: turbo | performance | balanced | powersaver | default; empty = leave it). The driver only
+# accepts turbo while no NPU context is open, so a server of this name that is still running is removed first (the
+# new one replaces it anyway); xrt-smi comes from the container image, copied once to NPU_XRT_DIR for root to run.
+NPU_PMODE=${NPU_PMODE-turbo}
+NPU_XRT_DIR=${NPU_XRT_DIR:-/var/lib/gufo-xrt}
+npu_pmode() {
+  [ -n "$NPU_PMODE" ] || return 0
+  [ "$(id -u)" = 0 ] || { echo "NPU power mode needs root; leaving it as it is" >&2; return 0; }
+  runuser -u "$RUN_AS" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$RUN_AS")" podman rm -f "${NAME:-gufo-port}" >/dev/null 2>&1
+  XS=$NPU_XRT_DIR/usr/bin/xrt-smi; XL=$NPU_XRT_DIR/usr/lib/x86_64-linux-gnu
+  if [ ! -x "$XS" ]; then
+    mkdir -p "$NPU_XRT_DIR" && chown "$RUN_AS" "$NPU_XRT_DIR" &&
+    runuser -u "$RUN_AS" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$RUN_AS")" podman run --rm -v "$NPU_XRT_DIR":/out:Z \
+      "${IMAGE:-localhost/gufo-fork-build}" sh -c 'mkdir -p /out/usr/bin /out/usr/lib/x86_64-linux-gnu && cp /usr/bin/xrt-smi /out/usr/bin/ && cp -a /usr/lib/x86_64-linux-gnu/libxrt* /usr/lib/x86_64-linux-gnu/libboost_* /out/usr/lib/x86_64-linux-gnu/' \
+      >/dev/null 2>&1 && chown -R root "$NPU_XRT_DIR" ||
+      { echo "NPU power mode: could not copy xrt-smi from the image; leaving the mode as it is" >&2; return 0; }
+  fi
+  LD_LIBRARY_PATH="$XL" timeout 30 "$XS" configure --pmode "$NPU_PMODE" >/dev/null 2>&1
+  mode=$(LD_LIBRARY_PATH="$XL" timeout 30 "$XS" examine --report platform 2>/dev/null | sed -n 's/.*Power Mode *: *\([a-z]*\).*/\1/p')
+  echo "NPU power mode: ${mode:-unknown} (wanted $NPU_PMODE)" >&2
+}
 
 # Rootless podman storage belongs to the user, not root. A root parent keeps the NPU power state itself and runs
 # the real work as that user (NPU_POWER_DONE=1 tells the child not to do it again).
@@ -201,6 +226,7 @@ if [ "$(id -u)" = 0 ] && [ "$RUN_AS" != root ] && [ -z "${NPU_POWER_DONE:-}" ]; 
   if [ "$NPU" != 1 ]; then child; exit $?; fi
   if [ $STOP = 1 ]; then child; rc=$?; npu_release; exit $rc; fi
   npu_hold || exit 1
+  npu_pmode
   if [ $DETACH = 1 ]; then child; rc=$?; [ $rc != 0 ] && npu_release; exit $rc; fi
   trap npu_release EXIT; trap 'exit 130' INT TERM
   child; exit $?
