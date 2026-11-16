@@ -14,6 +14,7 @@
 #include <type_traits>
 
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
+#include "src/models/qwen38_flash_next/abliteration.hpp"
 #include "src/models/qwen38_flash_next/continuation_hooks.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
@@ -170,11 +171,29 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     }
     m->mtp_weights_ = std::make_unique<MtpWeights>(std::move(*mtp));
   }
+  // Validated against the mapped weights before the long device upload, so a
+  // wrong adapter fails at once.
+  std::optional<Abliteration> adapter;
+  if (!options.abliteration_path.empty()) {
+    adapter = LoadAbliteration(options.abliteration_path, *m->weights_,
+                               options.abliteration_scale, error_msg);
+    if (!adapter) {
+      return nullptr;
+    }
+  }
   m->device_ = rocm::DeviceModel::Upload(*m->weights_, *m->reader_,
                                          m->mtp_weights_.get(),
                                          m->mtp_reader_.get(), error_msg);
   if (!m->device_) {
     return nullptr;
+  }
+  if (adapter) {
+    if (!m->device_->SetAbliteration(*adapter, error_msg)) {
+      return nullptr;
+    }
+    m->adapter_identity_ = "abliterate-v1:" + adapter->fingerprint +
+                           ":scale=" + std::to_string(adapter->scale);
+    m->adapter_summary_ = adapter->summary;
   }
   if (m->mtp_weights_ &&
       m->device_->output().rows > speculative::kDraftVocabPrefix) {

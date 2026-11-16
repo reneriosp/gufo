@@ -170,6 +170,11 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
                   std::uint32_t streams, float eps, hipStream_t stream,
                   float* defer_w = nullptr, float* inject_out = nullptr,
                   const float* inject_w = nullptr);
+/// Removes the unit direction `r` from each of `rows` rows of `hidden` floats
+/// in place: y -= scale * r (r . y). Used for the abliteration adapter on the
+/// adapted block outputs and on the embedding rows.
+void ProjectDirection(float* y, const float* r, float scale, std::uint32_t rows,
+                      std::uint32_t hidden, hipStream_t stream);
 /// Applies the residual update a deferring HcCombineF16 left out (four
 /// streams), with the same arithmetic.
 void HcApplyDeferred(float* res, const float* block_out, const float* w,

@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "src/models/qwen38_flash_next/abliteration.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/npu_gemm.hpp"
 #include "src/models/qwen38_flash_next/weights.hpp"
 
@@ -128,6 +129,21 @@ public:
   [[nodiscard]] bool SetDraftVocab(std::uint32_t prefix_rows,
                                    std::vector<std::int32_t> specials,
                                    std::string* error_msg);
+  /// The abliteration adapter's direction on the device and where it applies
+  /// (see abliteration.hpp); empty when no adapter is loaded.
+  struct DeviceAbliteration {
+    const float* direction{nullptr};
+    float scale{1.0F};
+    std::vector<std::uint8_t> mixer_layers, ffn_layers;
+    bool embedding{false};
+    bool ple_value{false};
+  };
+  [[nodiscard]] bool SetAbliteration(const Abliteration& adapter,
+                                     std::string* error_msg);
+  /// Null when no adapter is loaded.
+  const DeviceAbliteration* abliteration() const noexcept {
+    return abliteration_.direction != nullptr ? &abliteration_ : nullptr;
+  }
   const DeviceMixer& hc_head() const noexcept { return hc_head_; }
   const std::vector<DeviceLayer>& layers() const noexcept { return layers_; }
   /// The NPU GEMM engine, or null when the NPU is not in use.
@@ -165,6 +181,7 @@ private:
   bool npu_m_runtime_{false};
   DeviceLayer mtp_;
   bool has_mtp_{false};
+  DeviceAbliteration abliteration_;
   std::vector<void*> allocations_;
   std::size_t bytes_{0};
   std::size_t max_half_cols_{1};

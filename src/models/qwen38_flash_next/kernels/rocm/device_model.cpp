@@ -458,6 +458,34 @@ DeviceModel::~DeviceModel() {
   }
 }
 
+bool DeviceModel::SetAbliteration(const Abliteration& adapter,
+                                  std::string* error_msg) {
+  const auto fail = [&](const std::string& message) {
+    if (error_msg != nullptr)
+      *error_msg = message;
+    return false;
+  };
+  if (adapter.direction.size() != config_.hidden_size ||
+      adapter.mixer_layers.size() != layers_.size() ||
+      adapter.ffn_layers.size() != layers_.size())
+    return fail("abliteration adapter does not match the model");
+  void* device = nullptr;
+  const std::size_t bytes = adapter.direction.size() * sizeof(float);
+  if (hipMalloc(&device, bytes) != hipSuccess)
+    return fail("cannot allocate the abliteration direction");
+  allocations_.push_back(device);
+  if (hipMemcpy(device, adapter.direction.data(), bytes,
+                hipMemcpyHostToDevice) != hipSuccess)
+    return fail("cannot upload the abliteration direction");
+  abliteration_.direction = static_cast<const float*>(device);
+  abliteration_.scale = adapter.scale;
+  abliteration_.mixer_layers = adapter.mixer_layers;
+  abliteration_.ffn_layers = adapter.ffn_layers;
+  abliteration_.embedding = adapter.embedding;
+  abliteration_.ple_value = adapter.ple_value;
+  return true;
+}
+
 bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
                                 std::vector<std::int32_t> specials,
                                 std::string* error_msg) {

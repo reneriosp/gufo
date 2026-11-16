@@ -8,6 +8,7 @@ gufo_extension_target(
     ngram.cpp
     rope_scaling.cpp
     weights.cpp
+    abliteration.cpp
     bench_yarn.cpp
     probe.cpp
     continuation_identity.cpp

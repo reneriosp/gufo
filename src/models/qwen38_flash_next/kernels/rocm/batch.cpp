@@ -1086,6 +1086,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
     EmbedTokens(model_->token_embd().data,
                 EmbeddingType(model_->token_embd().type), base.tokens, base.res,
                 rows, c.hidden_size, c.hc_count, stream_);
+    ProjectEmbeddings(base.res, rows);
     for (std::size_t i = 0; i < items.size(); ++i) {
       items[i].session->vision_input_.Inject(
           base.res + std::size_t{offsets[i]} * c.HcDim(),
@@ -1275,6 +1276,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                       error)) {
         return false;
       }
+      ProjectMixerOutput(il, base.block_out, rows);
       // This immediate combine/mix pair has no intervening residual reader.
       // Reuse the scalar route's existing exact fused decode implementation;
       // wider rows and deferred/other-format states keep the batched path.
@@ -1294,6 +1296,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       }
       if (!MoeBatch(l, base.mixed, base.block_out, rows, error))
         return false;
+      ProjectFfnOutput(il, base.block_out, rows);
       const float* next_norm =
           il + 1 < c.num_layers
               ? (c.IsPleLayer(il + 1) ? nullptr

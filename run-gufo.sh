@@ -50,6 +50,9 @@
 #   IMAGE        container image                                          default localhost/gufo-fork-build
 #   NAME         container name; only this exact name is ever replaced or stopped    default gufo-port
 #   PORT         host port, bound to 127.0.0.1 only                       default 8080
+#   LORA         abliteration LoRA (a rank-1 GGUF adapter, see src/models/qwen38_flash_next/abliteration.hpp), mounted read-only; the
+#                server checks it against the model at load and refuses one it cannot apply exactly. Default: none.
+#   LORA_SCALE   strength of the removal, 1 = complete (default 1); below 1 removes only that fraction of the direction
 #   GPU_DEVICE   HIP device index of the iGPU when the machine has several GPUs (default: detected from KFD, gfx1151);
 #                "all" leaves HIP's own order (device 0 may then be a discrete card this build cannot run on)
 #   RUN_AS       account owning the rootless podman storage; started as root the script re-runs as this user
@@ -310,6 +313,11 @@ busy=$(cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null | sort -n | 
 set -- podman run --name "$NAME" --device /dev/kfd --device /dev/dri --group-add keep-groups \
   --ulimit memlock=-1 -p "127.0.0.1:$PORT:8080" -v "$GUFO_BUILD":/g:ro,Z -v "$MODEL_DIR":/models:ro
 [ -n "$CACHE_DISK_DIR" ] && set -- "$@" -v "$CACHE_DISK_DIR":/cachedisk:Z
+if [ -n "${LORA:-}" ]; then
+  [ -f "$LORA" ] || { echo "LORA: no such file: $LORA" >&2; exit 1; }
+  set -- "$@" -v "$LORA":/lora/adapter.gguf:ro -e GUFO_LORA=/lora/adapter.gguf -e "GUFO_LORA_SCALE=${LORA_SCALE:-1}"
+  echo "abliteration adapter: $LORA (scale ${LORA_SCALE:-1})" >&2
+fi
 # More than one GPU: HIP device 0 can be a discrete card this build has no code for (a Radeon AI PRO R9700, gfx1201,
 # was added to this machine and became device 0; the load then failed with "quantized GEMM tier initialization
 # failed"). Pin the iGPU (gfx1151 = KFD gfx_target_version 110501) by its index among the GPU nodes, which is the HIP
