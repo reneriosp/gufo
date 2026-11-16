@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -197,6 +198,26 @@ struct DeviceModelTestAccess {
         Half(GgmlType::kBF16, c.indexer_head_dim, c.hidden_size, 0.05F);
     l.indexer_q_norm = F32(1, c.indexer_head_dim, 1.0F, 0.1F);
     l.indexer_k_norm = F32(1, c.indexer_head_dim, 1.0F, 0.1F);
+  }
+
+  /// Keeps only a slice of a built model, as DeviceModel::Upload would upload
+  /// it for one device of a layer split.
+  static void KeepSlice(DeviceModel& m, std::uint32_t first, std::uint32_t end,
+                        bool head, bool mtp) {
+    m.slice_ = DeviceSlice{first, end, true, head, mtp, -1};
+    for (std::uint32_t il = 0; il < m.layers_.size(); ++il) {
+      if (il < first || il >= end)
+        m.layers_[il] = DeviceLayer{};
+    }
+    if (!head) {
+      m.output_ = DeviceTensor{};
+      m.output_bytes_ = 0;
+      m.hc_head_ = DeviceMixer{};
+    }
+    if (!mtp) {
+      m.mtp_ = DeviceLayer{};
+      m.has_mtp_ = false;
+    }
   }
 
   static std::unique_ptr<DeviceModel> Build(const Config& c) {
@@ -637,12 +658,139 @@ int WideChecks(const Executor& exec) {
   return failures == 0 ? 0 : 1;
 }
 
+/// A layer split (front executor, back executor, both on this device) must
+/// give the logits, the draft proposals and the rollbacks of the unsplit
+/// executor to within float rounding: the residual rows only cross pinned
+/// host memory.
+int SplitChecks(const Executor& whole, const Executor& split) {
+  const auto vocab = whole.config().vocab_size;
+  std::string error;
+  int failures = 0;
+  // The whole executor fuses the next layer's norm into the combine that ends
+  // a layer; a layer split leaves that one fusion out at its boundary. The
+  // float rounding differs, and the int8 activations of the next layer turn
+  // that into differences of a fraction of a percent (about 0.5% here) in the
+  // logits; the greedy token must not change. Everything else is the same
+  // kernels.
+  const auto check = [&](std::span<const float> a, std::span<const float> b,
+                         const std::string& what) {
+    bool ok = a.size() == b.size() && !a.empty();
+    double worst = 0, scale = 1e-30;
+    for (std::size_t i = 0; ok && i < a.size(); ++i) {
+      ok = std::isfinite(a[i]) && std::isfinite(b[i]);
+      worst = std::max(worst, std::fabs(static_cast<double>(a[i]) - b[i]));
+      scale = std::max(scale, std::fabs(static_cast<double>(a[i])));
+    }
+    // The greedy token is compared unless the top two logits are closer than
+    // the measured difference (then either order is right).
+    bool token_ok = true;
+    if (ok && a.size() % vocab == 0) {
+      const auto last = a.subspan(a.size() - vocab);
+      const auto top = Argmax(last);
+      float second = -std::numeric_limits<float>::infinity();
+      for (std::size_t i = 0; i < last.size(); ++i)
+        if (static_cast<std::int32_t>(i) != top)
+          second = std::max(second, last[i]);
+      token_ok = last[static_cast<std::size_t>(top)] - second <= 2 * worst ||
+                 top == Argmax(b.subspan(b.size() - vocab));
+    }
+    const bool same = ok && worst <= 3e-2 * scale && token_ok;
+    std::cout << "split " << what << ": max diff " << worst << " of "
+              << scale << (same ? " ok" : " DIFFER") << '\n';
+    failures += !same;
+  };
+  for (const std::uint32_t length : {7U, 300U, 2030U}) {
+    auto a = whole.CreateSession(gufo::core::SessionMode::kSpeculative, 2304,
+                                 &error);
+    auto b = split.CreateSession(gufo::core::SessionMode::kSpeculative, 2304,
+                                 &error);
+    if (!a || !b)
+      Throw("split sessions", error);
+    if (!b->mtp_enabled())
+      throw std::runtime_error("the split session lost MTP");
+    std::vector<std::int32_t> prompt(length);
+    for (std::uint32_t t = 0; t < length; ++t)
+      prompt[t] =
+          static_cast<std::int32_t>((t * 2246822519U + 29U) % (vocab - 2));
+    std::vector<float> la(vocab), lb(vocab);
+    if (!whole.Forward(*a, prompt, 1, la.data(),
+                       Executor::ForwardMode::kPrefill, &error) ||
+        !split.Forward(*b, prompt, 1, lb.data(),
+                       Executor::ForwardMode::kPrefill, &error))
+      Throw("split prefill", error);
+    check(la, lb, "prefill " + std::to_string(length));
+    // A draft step from the kept hidden row, then a verify pass cut back.
+    auto token = Argmax(la);
+    for (int step = 0; step < 3; ++step) {
+      if (!whole.Forward(*a, std::span<const std::int32_t>(&token, 1), 1,
+                         la.data(), Executor::ForwardMode::kDecode, &error) ||
+          !split.Forward(*b, std::span<const std::int32_t>(&token, 1), 1,
+                         lb.data(), Executor::ForwardMode::kDecode, &error))
+        Throw("split decode", error);
+      check(la, lb, "decode " + std::to_string(step));
+      token = Argmax(la);
+    }
+    std::int32_t draft_a = -1, draft_b = -1;
+    float confidence_a = 0, confidence_b = 0;
+    if (!whole.MtpForward(*a, std::span<const std::int32_t>(&token, 1), 0,
+                          {.token = &draft_a, .confidence = &confidence_a},
+                          &error) ||
+        !split.MtpForward(*b, std::span<const std::int32_t>(&token, 1), 0,
+                          {.token = &draft_b, .confidence = &confidence_b},
+                          &error))
+      Throw("split draft", error);
+    const bool draft_same =
+        draft_a == draft_b && std::fabs(confidence_a - confidence_b) <= 2e-3;
+    std::cout << "split draft token " << draft_a << " / " << draft_b
+              << " confidence " << confidence_a << " / " << confidence_b
+              << (draft_same ? ": ok\n" : ": DIFFER\n");
+    failures += !draft_same;
+    for (const std::uint32_t keep : {5U, 3U, 1U}) {
+      std::vector<std::int32_t> chain(5);
+      for (std::uint32_t i = 0; i < 5; ++i)
+        chain[i] = static_cast<std::int32_t>((i * 40503U + length) % (vocab - 2));
+      std::vector<float> va(5 * vocab), vb(5 * vocab);
+      if (!whole.Forward(*a, chain, 5, va.data(),
+                         Executor::ForwardMode::kVerify, &error) ||
+          !split.Forward(*b, chain, 5, vb.data(),
+                         Executor::ForwardMode::kVerify, &error))
+        Throw("split verify", error);
+      check(va, vb, "verify keep=" + std::to_string(keep));
+      std::vector<float> ra(vocab), rb(vocab);
+      if (!whole.Rollback(*a, keep, &error, ra.data()) ||
+          !split.Rollback(*b, keep, &error, rb.data()))
+        Throw("split rollback", error);
+      check(ra, rb, "rollback frontier keep=" + std::to_string(keep));
+      if (a->position() != b->position())
+        throw std::runtime_error("split rollback left another position");
+      token = Argmax(ra);
+      if (!whole.Forward(*a, std::span<const std::int32_t>(&token, 1), 1,
+                         la.data(), Executor::ForwardMode::kDecode, &error) ||
+          !split.Forward(*b, std::span<const std::int32_t>(&token, 1), 1,
+                         lb.data(), Executor::ForwardMode::kDecode, &error))
+        Throw("split continuation", error);
+      check(la, lb, "continuation after keep=" + std::to_string(keep));
+    }
+    // Reset must rewind both halves.
+    a->Reset();
+    b->Reset();
+    if (!whole.Forward(*a, prompt, 1, la.data(),
+                       Executor::ForwardMode::kPrefill, &error) ||
+        !split.Forward(*b, prompt, 1, lb.data(),
+                       Executor::ForwardMode::kPrefill, &error))
+      Throw("split prefill after reset", error);
+    check(la, lb, "prefill after reset " + std::to_string(length));
+  }
+  return failures == 0 ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   const bool graph_only =
       argc == 2 && std::string_view(argv[1]) == "--decode-graph-only";
-  if (argc != 1 && !graph_only)
+  const bool split_only = argc == 2 && std::string_view(argv[1]) == "--split";
+  if (argc != 1 && !graph_only && !split_only)
     return 2;
   try {
     auto config = SyntheticConfig();
@@ -689,6 +837,26 @@ int main(int argc, char** argv) {
                                  &error);
     if (!exec)
       Throw("executor", error);
+    if (split_only) {
+      // The same synthetic weights, split after layer 1 (the PLE layer stays
+      // in front): layers 0-1 and the embedding, then layers 2-3, the head
+      // and the draft block, each in its own executor.
+      auto front_model = rocm::DeviceModelTestAccess::Build(config);
+      auto back_model = rocm::DeviceModelTestAccess::Build(config);
+      rocm::DeviceModelTestAccess::KeepSlice(*front_model, 0, 2, false, false);
+      rocm::DeviceModelTestAccess::KeepSlice(*back_model, 2, 0xFFFFFFFFU, true,
+                                             true);
+      if (!back_model->SetDraftVocab(2048, {8000, 8001}, &error))
+        Throw("draft vocabulary", error);
+      const Executor::Options options{.max_batch = 2048U,
+                                      .max_logit_rows = 8,
+                                      .max_speculative = 8};
+      auto front = Executor::Create(*front_model, ngram.get(), options, &error);
+      auto back = Executor::Create(*back_model, nullptr, options, &error);
+      if (!front || !back || !front->SetBack(std::move(back), &error))
+        Throw("split executors", error);
+      return SplitChecks(*exec, *front);
+    }
     if (graph_only) {
       DecodeGraphChecks(*exec);
       return 0;

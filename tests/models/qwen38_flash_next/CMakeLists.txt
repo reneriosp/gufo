@@ -58,6 +58,12 @@ if (ENGINE_ENABLE_HIP)
     COMMAND qwen38_flash_next_wide_verification_test --decode-graph-only)
   set_tests_properties(qwen38_flash_next.decode_graph PROPERTIES
     LABELS "qwen38_flash_next;hip;gpu;gfx1151")
+  # Layer split: two executors holding disjoint layers must match the whole
+  # executor to float rounding (prefill, decode, draft, verify, rollback, reset).
+  add_test(NAME qwen38_flash_next.split_forward
+    COMMAND qwen38_flash_next_wide_verification_test --split)
+  set_tests_properties(qwen38_flash_next.split_forward PROPERTIES
+    LABELS "qwen38_flash_next;hip;gpu;gfx1151")
   # The rope phase and RMS checks compare against the scalar CPU oracle.
   target_link_libraries(qwen38_flash_next_attention_ops_test PRIVATE
     gufo_qwen38_flash_next_reference)
