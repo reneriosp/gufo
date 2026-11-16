@@ -4,6 +4,7 @@
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include <gufo/ext/hip_wmma.hpp>
 
 #include <cmath>
 #include <cstddef>
@@ -124,11 +125,15 @@ template<int WaveSize>
 __device__ __forceinline__ WmmaQuantAccumulator<WaveSize> WmmaQuant(
     int32x4_t a, int32x4_t b, WmmaQuantAccumulator<WaveSize> c) {
   if constexpr (WaveSize == 64) {
+#if defined(__GFX12__)
+    __builtin_trap();  // wave64 WMMA is not used on gfx12
+    return c;
+#else
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64(true, a, true, b, c,
                                                       true);
+#endif
   } else {
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c,
-                                                      true);
+    return ::gufo::ext::wmma::Iu8<true>(a, b, c);
   }
 }
 // Both wave sizes preserve every K32 accumulator update, including the affine

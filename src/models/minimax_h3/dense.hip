@@ -1,5 +1,6 @@
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
+#include <gufo/ext/hip_wmma.hpp>
 
 #include <cstdint>
 
@@ -140,7 +141,7 @@ __launch_bounds__(256) __global__
       for (int j = 0; j < WTS; j++) {
 #pragma unroll
         for (int i = 0; i < WRS; i++) {
-          acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[i], b[j],
+          acc[i][j] = ::gufo::ext::wmma::Bf16(a[i], b[j],
                                                                   acc[i][j]);
           if (j == WTS - 1)
             a[i] = load_a(i, next);
@@ -223,7 +224,7 @@ __launch_bounds__(256) __global__
       for (int j = 0; j < WTS; j++) {
 #pragma unroll
         for (int i = 0; i < WRS; i++) {
-          acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[i], b[j],
+          acc[i][j] = ::gufo::ext::wmma::Bf16(a[i], b[j],
                                                                   acc[i][j]);
           if (j == WTS - 1)
             a[i] = load_a(i, next);
@@ -336,9 +337,9 @@ __launch_bounds__(256) __global__
     for (int j = 0; j < WT; j++) {
 #pragma unroll
       for (int i = 0; i < WR; i++) {
-        ag[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[0][i], b[j],
+        ag[i][j] = ::gufo::ext::wmma::Bf16(a[0][i], b[j],
                                                                ag[i][j]);
-        au[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[1][i], b[j],
+        au[i][j] = ::gufo::ext::wmma::Bf16(a[1][i], b[j],
                                                                au[i][j]);
         if (j == WT - 1) {
           a[0][i] = la(g, i, min(ks + 1, k / 16 - 1));

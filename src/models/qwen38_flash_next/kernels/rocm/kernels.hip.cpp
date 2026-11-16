@@ -2711,15 +2711,67 @@ __global__ void RerotateKeysKernel(
 using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
+// The two WMMA generations place fragments differently. gfx11 (RDNA3/3.5):
+// sixteen k values per lane, lanes l and l + 16 holding the same row (A) or
+// column (B), and accumulator element i of a lane in half-wave h is output row
+// 2i + h. gfx12 (RDNA4): eight k values per lane (half-wave h holds
+// k = 8h..8h + 7) and accumulator element i is row 8h + i. The kernels stage
+// gfx11 fragments; on gfx12 each lane keeps its half of the k values, and
+// AccRow / AccPos give the row an accumulator element holds.
+#if defined(__GFX12__)
+using v8h_frag = __attribute__((ext_vector_type(8))) _Float16;
+using v8s_frag = __attribute__((ext_vector_type(8))) short;
+using u32x4_frag = __attribute__((ext_vector_type(4))) unsigned;
+
+/// This lane's half of a 16-element fragment (k 8h..8h + 7).
+template <typename V16, typename V8>
+__device__ __forceinline__ V8 FragHalf(V16 f) {
+  static_assert(sizeof(V16) == 32 && sizeof(V8) == 16);
+  const auto w = __builtin_bit_cast(
+      __attribute__((ext_vector_type(8))) unsigned, f);
+  const u32x4_frag lo = {w[0], w[1], w[2], w[3]};
+  const u32x4_frag hi = {w[4], w[5], w[6], w[7]};
+  return __builtin_bit_cast(V8, (__lane_id() & 16) != 0 ? hi : lo);
+}
+#endif
+
+__device__ __host__ constexpr std::uint32_t AccRow(std::uint32_t i,
+                                                   std::uint32_t half) {
+#if defined(__GFX12__)
+  return (8 * half) + i;
+#else
+  return (2 * i) + half;
+#endif
+}
+
+/// Inverse of AccRow: the position half * 8 + i of output row `row`.
+__device__ __host__ constexpr std::uint32_t AccPos(std::uint32_t row) {
+#if defined(__GFX12__)
+  return row;
+#else
+  return ((row % 2) * 8) + (row / 2);
+#endif
+}
+
 __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
+#if defined(__GFX12__)
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+      FragHalf<v16h, v8h_frag>(a), FragHalf<v16h, v8h_frag>(b), c);
+#else
   return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#endif
 }
 
 using v16bf = __attribute__((ext_vector_type(16))) short;
 
 __device__ __forceinline__ v8f WmmaBf16(v16h a, v16h b, v8f c) {
+#if defined(__GFX12__)
+  return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+      FragHalf<v16h, v8s_frag>(a), FragHalf<v16h, v8s_frag>(b), c);
+#else
   return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
       __builtin_bit_cast(v16bf, a), __builtin_bit_cast(v16bf, b), c);
+#endif
 }
 
 // Keep indexer queries in F32: narrowing them before ranking can swap blocks
@@ -4612,7 +4664,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       }
 #pragma unroll
       for (std::uint32_t i = 0; i < 8; ++i) {
-        s_lds[s_kh][s_tile][(2 * i) + half_id][sub] = s_acc[i];
+        s_lds[s_kh][s_tile][AccRow(i, half_id)][sub] = s_acc[i];
       }
     }
   };
@@ -4723,7 +4775,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       // fast-math cannot reassociate the reduction into the update.
       running_sum = __fmaf_rn(prior_scale, running_sum, part_sum);
       if (seg == 0) {
-        row_scale[kVectorSoftmax ? (rb * 16) + ((row % 2) * 8) + (row / 2)
+        row_scale[kVectorSoftmax ? (rb * 16) + AccPos(row)
                                  : rg] = prior_scale;
       }
     }
@@ -4746,7 +4798,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       } else {
 #pragma unroll
         for (std::uint32_t i = 0; i < 8; ++i)
-          scale[i] = row_scale[(rb * 16) + (2 * i) + half_id];
+          scale[i] = row_scale[(rb * 16) + AccRow(i, half_id)];
       }
 #pragma unroll
       for (std::uint32_t t = 0; t < 2; ++t) {
@@ -4781,7 +4833,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
             if (first_key + kKeys - 1 > start_pos + query_start) {
 #pragma unroll
               for (std::uint32_t i = 0; i < 8; ++i) {
-                const std::uint32_t row = (2 * i) + half_id;
+                const std::uint32_t row = AccRow(i, half_id);
                 const std::uint32_t absolute_query =
                     start_pos + row_query(rb, row);
                 if (absolute_query < first_key + kKeys - 1) {
@@ -4882,7 +4934,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       const std::uint32_t dim_tile = wave + (t * 8);
 #pragma unroll
       for (std::uint32_t i = 0; i < 8; ++i) {
-        const std::uint32_t row = (2 * i) + half_id;
+        const std::uint32_t row = AccRow(i, half_id);
         if (!row_live(rb, row)) {
           continue;
         }
@@ -4927,7 +4979,17 @@ using int32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
 
 __device__ __forceinline__ int32x8_t WmmaI8(int32x4_t a, int32x4_t b,
                                             int32x8_t c) {
+#if defined(__GFX12__)
+  // This lane's half of the sixteen k bytes (see Wmma above).
+  using int32x2_t = __attribute__((__vector_size__(2 * sizeof(int)))) int;
+  const bool upper = (__lane_id() & 16) != 0;
+  const int32x2_t a2 = upper ? int32x2_t{a[2], a[3]} : int32x2_t{a[0], a[1]};
+  const int32x2_t b2 = upper ? int32x2_t{b[2], b[3]} : int32x2_t{b[0], b[1]};
+  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a2, true, b2, c,
+                                                          true);
+#else
   return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, true);
+#endif
 }
 
 /// Four elements per lane, eight lanes per 32-wide K block, four blocks per
@@ -5178,7 +5240,7 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
       const int rl = rr % 16;
       s_a[kk][rs][rl] = r_q0[p];
       s_a[kk][rs][16 + rl] = r_q1[p];
-      s_dw[kk][rs][(rl % 2 == 0) ? (rl / 2) : (8 + (rl / 2))] = r_dw[p];
+      s_dw[kk][rs][AccPos(rl)] = r_dw[p];
     }
     if (b_live) {
 #pragma unroll
@@ -5269,9 +5331,9 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
       // scratch[token][row] over 16 tokens x 32 rows.
 #pragma unroll
       for (int l = 0; l < 8; ++l) {
-        tile_scratch[(sub_lane * kOutputStride) + (2 * l) + half_id] =
+        tile_scratch[(sub_lane * kOutputStride) + AccRow(l, half_id)] =
             acc[i][j][l];
-        tile_scratch[(sub_lane * kOutputStride) + 16 + (2 * l) + half_id] =
+        tile_scratch[(sub_lane * kOutputStride) + 16 + AccRow(l, half_id)] =
             acc[i + 1][j][l];
       }
       __builtin_amdgcn_wave_barrier();
@@ -5847,8 +5909,8 @@ __launch_bounds__(256) __global__
         for (int u = 0; u < kWaveRowTiles; ++u) {
 #pragma unroll
           for (int l = 0; l < 8; ++l)
-            scratch[sub_lane * stride + wave_id * 16 + u * 128 + 2 * l +
-                    half_id] = acc[u][j][l];
+            scratch[sub_lane * stride + wave_id * 16 + u * 128 +
+                    AccRow(l, half_id)] = acc[u][j][l];
         }
         __syncthreads();
 #pragma unroll
@@ -5893,7 +5955,7 @@ __launch_bounds__(256) __global__
     for (int j = 0; j < kTokTiles; ++j) {
 #pragma unroll
       for (int l = 0; l < 8; ++l) {
-        tile_scratch[(sub_lane * 16) + (2 * l) + half_id] = acc[u][j][l];
+        tile_scratch[(sub_lane * 16) + AccRow(l, half_id)] = acc[u][j][l];
       }
       __builtin_amdgcn_wave_barrier();
       const int t0 = t_local + (j * 16);
@@ -6142,8 +6204,8 @@ __launch_bounds__(256) __global__
       const int j = part * (kEpiTokens / 16) + jj;
 #pragma unroll
       for (int i = 0; i < 8; ++i)
-        scratch[((jj * 16) + sub_lane) * kOutStride + (wave_id * 16) + (2 * i) +
-                half_id] = __float2half(acc[j][i]);
+        scratch[((jj * 16) + sub_lane) * kOutStride + (wave_id * 16) +
+                AccRow(i, half_id)] = __float2half(acc[j][i]);
     }
     __syncthreads();
 #pragma unroll
@@ -8006,8 +8068,8 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     for (int j = 0; j < kWaveTokTiles; ++j) {
 #pragma unroll
       for (int l = 0; l < 8; ++l) {
-        tile[sub_lane * stride + 2 * l + half_id] = acc[0][j][l];
-        tile[sub_lane * stride + 16 + 2 * l + half_id] = acc[1][j][l];
+        tile[sub_lane * stride + AccRow(l, half_id)] = acc[0][j][l];
+        tile[sub_lane * stride + 16 + AccRow(l, half_id)] = acc[1][j][l];
       }
       __syncthreads();
 #pragma unroll
@@ -8200,7 +8262,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
           tile_scratch[((sub_lane + group * 16) * kOutputStride) + (2 * l) +
                        half_id] = acc[i][j + group][l];
           tile_scratch[((sub_lane + group * 16) * kOutputStride) + 16 +
-                       (2 * l) + half_id] = acc[i + 1][j + group][l];
+                       AccRow(l, half_id)] = acc[i + 1][j + group][l];
         }
       }
       __builtin_amdgcn_wave_barrier();

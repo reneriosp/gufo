@@ -1,3 +1,4 @@
+#include <gufo/ext/hip_wmma.hpp>
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/families/qwen/kernels/prefill_quant_gemm.hpp"
 
@@ -307,8 +308,8 @@ __device__ __forceinline__ void BlockedSwiGluQuantEpilogue(
   for (int j = 0; j < TokTiles; ++j) {
 #pragma unroll
     for (int l = 0; l < 8; ++l) {
-      scratch_lo[(sub_lane * 16) + (2 * l) + half_id] = acc_lo[j][l];
-      scratch_hi[(sub_lane * 16) + (2 * l) + half_id] = acc_hi[j][l];
+      scratch_lo[(sub_lane * 16) + ::gufo::ext::wmma::AccRow(l, half_id)] = acc_lo[j][l];
+      scratch_hi[(sub_lane * 16) + ::gufo::ext::wmma::AccRow(l, half_id)] = acc_hi[j][l];
     }
     __builtin_amdgcn_wave_barrier();
     const std::size_t t0 = t_base + static_cast<std::size_t>(j * 16);
@@ -387,13 +388,7 @@ __device__ __forceinline__ void BlockedSwiGluQuantEpilogue(
 template<bool SubOpsel>
 __device__ __forceinline__ int32x8_t Wmma_16x16x16_iu8(int32x4_t a, int32x4_t b,
                                                        int32x8_t c) {
-#if defined(__has_builtin) && \
-    __has_builtin(__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32)
-  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c,
-                                                    SubOpsel);
-#else
-  return c;
-#endif
+  return ::gufo::ext::wmma::Iu8<SubOpsel>(a, b, c);
 }
 
 // Two-dimensionally blocked W8A8 WMMA GEMM (opt-c163-blocked-w8a8).
@@ -537,7 +532,7 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
       const int rl = rr % 16;
       s_a[kk][rs][rl] = r_q0[p];
       s_a[kk][rs][16 + rl] = r_q1[p];
-      s_dw[kk][rs][(rl % 2 == 0) ? (rl / 2) : (8 + (rl / 2))] = r_dw[p];
+      s_dw[kk][rs][::gufo::ext::wmma::AccPos(rl)] = r_dw[p];
     }
     if (b_live) {
 #pragma unroll
@@ -648,7 +643,7 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
     for (int j = 0; j < kWaveTokTiles; ++j) {
 #pragma unroll
       for (int l = 0; l < 8; ++l) {
-        tile_scratch[(sub_lane * 16) + (2 * l) + half_id] = acc[i][j][l];
+        tile_scratch[(sub_lane * 16) + ::gufo::ext::wmma::AccRow(l, half_id)] = acc[i][j][l];
       }
       __builtin_amdgcn_wave_barrier();
       const std::size_t r0 =

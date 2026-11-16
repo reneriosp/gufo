@@ -1,5 +1,6 @@
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
+#include <gufo/ext/hip_wmma.hpp>
 #include <hipblas/hipblas.h>
 #include <openssl/evp.h>
 
@@ -309,11 +310,12 @@ __global__ __launch_bounds__(256) void FusedAttention(
         const Fragment b = kr < count
                                ? LoadRow(k + std::size_t{kr} * kHeadDim, d)
                                : Fragment{};
-        dot = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, dot);
+        dot = ::gufo::ext::wmma::Bf16(a, b, dot);
       }
 #pragma unroll
       for (unsigned i = 0; i < 8; ++i) {
-        const unsigned row = qoff + (wave / 2) * 16 + 2 * i + lane / 16;
+        const unsigned row = qoff + (wave / 2) * 16 +
+                             ::gufo::ext::wmma::AccRow(i, lane / 16);
         const unsigned key = (wave % 2) * 16 + lane % 16;
         p[key][row] = base + key < count ? dot[i] * scale : -INFINITY;
       }

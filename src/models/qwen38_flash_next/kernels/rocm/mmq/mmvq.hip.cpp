@@ -134,6 +134,32 @@ __launch_bounds__(32, 1) static __global__
     output[row] = sum;
 }
 
+// The accumulator element i of a lane in half-wave h is output row 2i + h on
+// gfx11 and 8h + i on gfx12; gfx12's iu8 WMMA takes eight k bytes per lane, so
+// each lane passes its half of the sixteen the gfx11 form takes.
+__device__ __forceinline__ int AccRowQ8(int i, int half) {
+#if defined(__GFX12__)
+  return 8 * half + i;
+#else
+  return 2 * i + half;
+#endif
+}
+
+template <bool Clamp, typename Int4, typename Int8>
+__device__ __forceinline__ Int8 WmmaIu8(const Int4& a, const Int4& b,
+                                        const Int8& c) {
+#if defined(__GFX12__)
+  using Int2 = __attribute__((__vector_size__(2 * sizeof(int)))) int;
+  const bool upper = (__lane_id() & 16) != 0;
+  const Int2 a2 = upper ? Int2{a[2], a[3]} : Int2{a[0], a[1]};
+  const Int2 b2 = upper ? Int2{b[2], b[3]} : Int2{b[0], b[1]};
+  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a2, true, b2, c,
+                                                          Clamp);
+#else
+  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, Clamp);
+#endif
+}
+
 // Integer matrix products reuse each Q8 weight across up to 48 inputs.
 // Keep four separate K8 sums per wave: merging them into a K32 integer sum
 // would change the scalar kernel's rounded products, FMA chain and reduction.
@@ -162,7 +188,7 @@ __launch_bounds__(256) static __global__ void mul_mat_q8_decode_batch(
     float scales[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i)
-      scales[i] = __shfl(scale, 2 * i + half, 32);
+      scales[i] = __shfl(scale, AccRowQ8(i, half), 32);
     Int4 codes[4];
 #pragma unroll
     for (int part = 0; part < 4; ++part)
@@ -180,8 +206,7 @@ __launch_bounds__(256) static __global__ void mul_mat_q8_decode_batch(
         const Int4 values = {get_int_b4(x->qs, 2 * part),
                               get_int_b4(x->qs, 2 * part + 1), 0, 0};
         Int8 dots{};
-        dots = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
-            true, codes[part], true, values, dots, false);
+        dots = WmmaIu8<false>(codes[part], values, dots);
 #pragma unroll
         for (int i = 0; i < 8; ++i)
           acc[tile][part][i] =
@@ -198,7 +223,7 @@ __launch_bounds__(256) static __global__ void mul_mat_q8_decode_batch(
     for (int part = 0; part < 4; ++part) {
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
-        const int out = sub * 16 + 2 * i + half;
+        const int out = sub * 16 + AccRowQ8(i, half);
         const int swizzle = (out ^ (out >> 4)) & 31;
         partial[out * 32 + ((wave * 4 + part) ^ swizzle)] = acc[tile][part][i];
       }

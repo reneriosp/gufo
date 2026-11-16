@@ -116,6 +116,10 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
         pci_view.find("1002:1588") != std::string_view::npos) {
       inv.gpu.architecture = "gfx1151";
       inv.gpu.availability = "available";
+    } else if (pci_view.find("1002:7551") != std::string_view::npos) {
+      // Radeon AI PRO R9700 (Navi 48, RDNA4)
+      inv.gpu.architecture = "gfx1201";
+      inv.gpu.availability = "available";
     } else {
       inv.gpu.architecture = primary_gpu.pci_id;
       inv.gpu.availability = "unsupported GPU (" + primary_gpu.pci_id + ")";
@@ -134,10 +138,13 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
       inv.gpu.compute_units =
           static_cast<std::uint32_t>(prop.multiProcessorCount);
 
-      // Normalize architecture to gfx1151
+      // Normalize architecture to a supported name
       const std::string_view raw_view(prop.gcnArchName);
       if (raw_view.find("gfx1151") != std::string_view::npos) {
         inv.gpu.architecture = "gfx1151";
+        inv.gpu.availability = "available";
+      } else if (raw_view.find("gfx1201") != std::string_view::npos) {
+        inv.gpu.architecture = "gfx1201";
         inv.gpu.availability = "available";
       } else {
         inv.gpu.architecture = prop.gcnArchName;

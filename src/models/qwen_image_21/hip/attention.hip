@@ -1,5 +1,6 @@
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
+#include <gufo/ext/hip_wmma.hpp>
 
 #include "src/models/qwen_image_21/hip/bf16.hpp"
 #include "src/models/qwen_image_21/hip/runtime.hpp"
@@ -178,7 +179,7 @@ FusedAttentionBody(const std::uint16_t* queries, const std::uint16_t* keys,
           else
             k = Load(keys + static_cast<std::size_t>(kr) * 128 + d);
         }
-        dot = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(q, k, dot);
+        dot = ::gufo::ext::wmma::Bf16(q, k, dot);
       }
 #pragma unroll
       for (int i = 0; i < 8; ++i) {

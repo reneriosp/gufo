@@ -2,6 +2,7 @@
 // Copyright (c) 2018-2023 Advanced Micro Devices, Inc. All rights reserved.
 // MIT; see licenses/composable_kernel.txt. No CK headers/runtime are required.
 #include <cstddef>
+#include <gufo/ext/hip_wmma.hpp>
 
 #include "src/models/minimax_h3/attention.hip.hpp"
 
@@ -139,7 +140,7 @@ __global__ __launch_bounds__(256, 1) void WmmaAttention(
         const Fragment k =
             LoadFragment(staged_key[half * 16 + lane % 16] + d * 16);
         scores[half] =
-            __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(k, q[d], scores[half]);
+            ::gufo::ext::wmma::Bf16(k, q[d], scores[half]);
       }
       __builtin_amdgcn_sched_barrier(0);
     }
@@ -205,7 +206,7 @@ __global__ __launch_bounds__(256, 1) void WmmaAttention(
         const Fragment v =
             LoadFragment(staged_value[d * 16 + lane % 16] + half * 16);
         result[d] =
-            __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(v, p, result[d]);
+            ::gufo::ext::wmma::Bf16(v, p, result[d]);
         if (d % 2 == 1)
           __builtin_amdgcn_sched_barrier(0);
       }
@@ -274,7 +275,7 @@ __global__ __launch_bounds__(128) void ShortAttention(
         const auto k =
             LoadFragment(staging.key[half * 16 + swizzled_lane] + d * 16);
         scores[half] =
-            __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(k, q, scores[half]);
+            ::gufo::ext::wmma::Bf16(k, q, scores[half]);
       }
       __builtin_amdgcn_sched_barrier(0);
     }
@@ -322,7 +323,7 @@ __global__ __launch_bounds__(128) void ShortAttention(
 #pragma unroll
         for (int i = 0; i < 16; ++i)
           v[i] = staging.pv.value[half * 16 + i][d * 16 + swizzled_lane];
-        partial = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(v, p, partial);
+        partial = ::gufo::ext::wmma::Bf16(v, p, partial);
         __builtin_amdgcn_sched_barrier(0);
       }
       for (int i = 0; i < 8; ++i)

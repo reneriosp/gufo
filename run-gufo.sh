@@ -2,7 +2,7 @@
 # run-gufo.sh - launcher for the Gufo text server (Qwen3.8 Flash-Next Q4_K_XL, MTP drafting) in a container.
 #
 # USAGE
-#   run-gufo.sh [--npu|--no-npu] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
+#   run-gufo.sh [--gpu igpu|r9700|both] [--npu|--no-npu] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
 #
 #   The old form `run-gufo.sh [--npu] [context] [sessions]` still works (the context default is unchanged; sessions now default to 3).
 #   Every setting is an environment variable with the default shown below; a variable that is unset is simply
@@ -14,6 +14,17 @@
 #     run-gufo.sh preempt 256 3                    256 = 256000 tokens; 400 or 400k = 400000                 paged KV + preemption, 3 sessions
 #     PREEMPT_MARGIN=10 run-gufo.sh preempt-partial 131072 3
 #     THINK=off TEMPERATURE=0 run-gufo.sh
+#
+# GPU SELECTION  (--gpu or GPU=; default igpu)
+#   igpu    the Ryzen AI Max+ 395's Radeon 8060S (gfx1151, unified memory). The NPU may be used. Port 8080.
+#   r9700   the Radeon AI PRO R9700 (gfx1201, 32 GiB VRAM, OCuLink). Own container name (gufo-r9700), port 8081,
+#           disk-cache directory and no NPU. A model larger than its VRAM falls back to managed (host) memory.
+#   both    start both servers at once, one per card (a model is never shared between two servers' memory:
+#           two copies of the 104 GiB Flash-Next do not fit in RAM). The iGPU server uses the usual settings;
+#           the R9700 server takes R9700_MODEL (required), R9700_MTP_MODEL, R9700_MMPROJ, R9700_CONTEXT,
+#           R9700_SESSIONS, R9700_PORT. --stop with --gpu both stops both.
+#   The HIP device of each card is looked up by its KFD gfx_target_version (gfx1151 = 110501, gfx1201 = 120001),
+#   never by position, because adding a card renumbers the others.
 #
 # PROFILES  (name as an argument, or PROFILE=...)
 #   plain            Upstream behaviour: every session allocates its whole context up front.
@@ -37,7 +48,8 @@
 #   otherwise>. With --detach the clock stays held until `run-gufo.sh --stop`.
 #   --npu        require the NPU (error if the device is missing); --no-npu  GPU only, no root needed
 #   NPU_DIR      tree with tools/npu (fabric-clock.sh, NPU kernels)        default: the directory of this script
-#   NPU_PCI      NPU PCI address (power control)                           default 0000:68:00.1
+#   NPU_PCI      NPU PCI address (power control)                           default: found by device id 1022:17f0
+#                (bus numbers move when a card is added; 0000:68:00.1 became the R9700's audio device)
 #
 # CONTAINER / PATHS
 #   MODEL_DIR    GGUF directory, mounted read-only at /models. The model is never copied.
@@ -50,8 +62,7 @@
 #   IMAGE        container image                                          default localhost/gufo-fork-build
 #   NAME         container name; only this exact name is ever replaced or stopped    default gufo-port
 #   PORT         host port, bound to 127.0.0.1 only                       default 8080
-#   GPU_DEVICE   HIP device index of the iGPU when the machine has several GPUs (default: detected from KFD, gfx1151);
-#                "all" leaves HIP's own order (device 0 may then be a discrete card this build cannot run on)
+#   GPU_DEVICE   HIP device index to use (default: detected from KFD for the --gpu choice); "all" leaves HIP's own order
 #   RUN_AS       account owning the rootless podman storage; started as root the script re-runs as this user
 #                                                                          default user
 #
@@ -173,9 +184,11 @@
 #   is reported and left alone. Warns when the GPU is already busy (two servers will not both fit the model).
 set -u
 
-DETACH=0; STOP=0; NPU=auto; NUMS=0
+DETACH=0; STOP=0; NPU=auto; NUMS=0; GPU=${GPU:-igpu}
 while [ $# -gt 0 ]; do
   case "$1" in
+    --gpu) shift; GPU=${1:-} ;;
+    --gpu=*) GPU=${1#--gpu=} ;;
     --detach|-d) DETACH=1 ;;
     --stop) STOP=1 ;;
     --npu) NPU=1 ;;
@@ -191,8 +204,38 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+case "$GPU" in igpu|r9700|both) ;; *) echo "bad --gpu: '$GPU' (igpu, r9700 or both)" >&2; exit 2 ;; esac
+export GPU
+# The device id never changes, the bus number does.
+find_npu_pci() {
+  for d in /sys/bus/pci/devices/*; do
+    [ "$(cat "$d/vendor" 2>/dev/null)" = 0x1022 ] && [ "$(cat "$d/device" 2>/dev/null)" = 0x17f0 ] && { basename "$d"; return 0; }
+  done
+  return 1
+}
 NPU_DIR=${NPU_DIR:-$(dirname "$(readlink -f "$0")")}
-NPU_PCI=${NPU_PCI:-0000:68:00.1}
+NPU_PCI=${NPU_PCI:-$(find_npu_pci || echo 0000:6a:00.1)}
+# --gpu both: one server per card, each by this same script (settings of the second come from R9700_*).
+if [ "$GPU" = both ]; then
+  self=$(readlink -f "$0")
+  [ -n "${R9700_MODEL:-}" ] || [ $STOP = 1 ] || { echo "--gpu both needs R9700_MODEL (a GGUF in MODEL_DIR that fits the R9700's 32 GiB; two copies of Flash-Next do not fit in RAM)" >&2; exit 2; }
+  pass=""; [ $DETACH = 1 ] && pass="--detach"; [ $STOP = 1 ] && pass="$pass --stop"
+  # shellcheck disable=SC2086
+  GPU=igpu NAME=${NAME:-gufo-port} PORT=${PORT:-8080} "$self" --gpu igpu $( [ "$NPU" = 1 ] && echo --npu; [ "$NPU" = 0 ] && echo --no-npu ) $pass ${PROFILE:-} ${CONTEXT:-} ${SESSIONS:-}
+  rc1=$?
+  # shellcheck disable=SC2086
+  GPU=r9700 MODEL=${R9700_MODEL:-} MTP_MODEL=${R9700_MTP_MODEL:-${MTP_MODEL:-}} MMPROJ=${R9700_MMPROJ:-off} \
+    CONTEXT=${R9700_CONTEXT:-${CONTEXT:-}} SESSIONS=${R9700_SESSIONS:-${SESSIONS:-}} PORT=${R9700_PORT:-8081} NAME=gufo-r9700 \
+    "$self" --gpu r9700 --no-npu $pass
+  rc2=$?
+  [ $rc1 = 0 ] && [ $rc2 = 0 ]; exit $?
+fi
+if [ "$GPU" = r9700 ]; then
+  if [ "$NPU" = 1 ]; then echo "--gpu r9700: the NPU belongs to the iGPU's server; ignoring --npu" >&2; fi
+  NPU=0
+  : "${NAME:=gufo-r9700}" "${PORT:=8081}"
+  [ -n "${CACHE_DISK_DIR+x}" ] || CACHE_DISK_DIR=/home/user/.cache/gufo-paged-r9700
+fi
 if [ "$NPU" = auto ]; then if [ -e /dev/accel/accel0 ]; then NPU=1; else NPU=0; echo "note: no /dev/accel/accel0, running without the NPU" >&2; fi; fi
 [ "$NPU" = 1 ] && [ ! -e /dev/accel/accel0 ] && { echo "--npu: /dev/accel/accel0 not found" >&2; exit 1; }
 FC=$NPU_DIR/tools/npu/fabric-clock.sh
@@ -310,23 +353,26 @@ busy=$(cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null | sort -n | 
 set -- podman run --name "$NAME" --device /dev/kfd --device /dev/dri --group-add keep-groups \
   --ulimit memlock=-1 -p "127.0.0.1:$PORT:8080" -v "$GUFO_BUILD":/g:ro,Z -v "$MODEL_DIR":/models:ro
 [ -n "$CACHE_DISK_DIR" ] && set -- "$@" -v "$CACHE_DISK_DIR":/cachedisk:Z
-# More than one GPU: HIP device 0 can be a discrete card this build has no code for (a Radeon AI PRO R9700, gfx1201,
-# was added to this machine and became device 0; the load then failed with "quantized GEMM tier initialization
-# failed"). Pin the iGPU (gfx1151 = KFD gfx_target_version 110501) by its index among the GPU nodes, which is the HIP
-# index. GPU_DEVICE: empty = detect (default); a number = that HIP device; "all" = leave HIP's own order.
-GPU_DEVICE=${GPU_DEVICE-}
-if [ -z "$GPU_DEVICE" ]; then
-  gpu_index=0; gpu_found=""
+# More than one GPU: the HIP index of a card changes when a card is added (the R9700 became device 0 and the iGPU
+# device 1). Find the wanted card by its KFD gfx_target_version (gfx1151 = 110501, gfx1201 = 120001); HIP numbers
+# the GPU nodes in KFD order. GPU_DEVICE: empty = detect; a number = that HIP device; "all" = leave HIP's own order.
+hip_index_of() {
+  gpu_index=0
   for node in $(ls -d /sys/class/kfd/kfd/topology/nodes/* 2>/dev/null | sort -V); do
     [ "$(awk '/^simd_count/{print $2}' "$node/properties" 2>/dev/null)" -gt 0 ] 2>/dev/null || continue
-    [ "$(awk '/^gfx_target_version/{print $2}' "$node/properties")" = 110501 ] && gpu_found=$gpu_index
+    [ "$(awk '/^gfx_target_version/{print $2}' "$node/properties")" = "$1" ] && { echo "$gpu_index"; return 0; }
     gpu_index=$((gpu_index + 1))
   done
-  if [ "$gpu_index" -gt 1 ] && [ -n "$gpu_found" ]; then GPU_DEVICE=$gpu_found; fi
+  return 1
+}
+GPU_DEVICE=${GPU_DEVICE-}
+if [ -z "$GPU_DEVICE" ]; then
+  if [ "$GPU" = r9700 ]; then want=120001; else want=110501; fi
+  GPU_DEVICE=$(hip_index_of "$want") || { echo "no $GPU found among the GPU nodes (gfx_target_version $want)" >&2; exit 1; }
 fi
 if [ -n "$GPU_DEVICE" ] && [ "$GPU_DEVICE" != all ]; then
   set -- "$@" -e "HIP_VISIBLE_DEVICES=$GPU_DEVICE"
-  echo "GPU: HIP device $GPU_DEVICE (the gfx1151 iGPU among several GPUs; GPU_DEVICE=all to disable)" >&2
+  echo "GPU: $GPU = HIP device $GPU_DEVICE (GPU_DEVICE=all to disable)" >&2
 fi
 if [ $NPU = 1 ]; then
   CHUNK=16384; [ $((CONTEXT * SESSIONS)) -gt 524288 ] && CHUNK=8192

@@ -1,6 +1,7 @@
 #if defined(ENGINE_ENABLE_HIP)
 
 #include <hip/hip_runtime.h>
+#include <gufo/ext/hip_wmma.hpp>
 
 #include <cmath>
 #include <cstddef>
@@ -317,7 +318,7 @@ __global__ __launch_bounds__(128) void WmmaAttentionKernel(
                 HD +
             wave * kQuarter + c * 16);
         scores[h] =
-            __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(k, q[c], scores[h]);
+            ::gufo::ext::wmma::Bf16(k, q[c], scores[h]);
       }
     }
 
@@ -399,7 +400,7 @@ __global__ __launch_bounds__(128) void WmmaAttentionKernel(
       for (int h = 0; h < 2; ++h) {
         const Fragment v =
             LoadFragment(value_t + column_row * value_stride + base + h * 16);
-        result[t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+        result[t] = ::gufo::ext::wmma::Bf16(
             v, probabilities[h], result[t]);
       }
     }

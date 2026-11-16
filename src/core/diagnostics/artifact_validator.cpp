@@ -89,7 +89,7 @@ ValidationResult ValidateArtifactContent(std::string_view content) {
     const auto check_architecture = [&](const json::Value& object) {
       if (object.contains("gpuArchitecture")) {
         const auto arch = String(object, "gpuArchitecture");
-        if (!arch.empty() && arch != "gfx1151")
+        if (!arch.empty() && arch != "gfx1151" && arch != "gfx1201")
           fail("Incompatible GPU architecture: " + arch);
       }
     };

@@ -1,5 +1,6 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <stdexcept>
+#include <gufo/ext/hip_wmma.hpp>
 
 #include "src/families/qwen/kernels/prefill_quant_gemm.hpp"
 #include "src/families/qwen/kernels/ops/prefill_fp16.hpp"
@@ -18,7 +19,7 @@ using v16bf = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 __device__ __forceinline__ v8f WmmaHalf(v16bf a, v16bf b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return ::gufo::ext::wmma::F16(a, b, c);
 }
 
 // Permute 16-byte halves and the LDS row to avoid repeated bank conflicts.
@@ -568,7 +569,7 @@ __launch_bounds__(WM * WN * 32) __global__
         const int t0 = t_block + (wt * WTS + j) * 16;
 #pragma unroll
         for (int l = 0; l < 8; ++l) {
-          const int token = t0 + 2 * l + hi;
+          const int token = t0 + ::gufo::ext::wmma::AccRow(l, hi);
           if (Complete || (row < m && token < batch)) {
             const float g = acc[i][j][l], u = acc[i + 1][j][l];
             const float sig = 1.0F / (1.0F + expf(-g));
@@ -587,7 +588,7 @@ __launch_bounds__(WM * WN * 32) __global__
         const int t0 = t_block + ((wt * WTS + j) * 16);
 #pragma unroll
         for (int l = 0; l < 8; ++l) {
-          const int token = t0 + 2 * l + hi;
+          const int token = t0 + ::gufo::ext::wmma::AccRow(l, hi);
           if (Complete || (row < m && token < batch))
             store(std::size_t(token) * m + row, acc[i][j][l]);
         }
@@ -609,7 +610,9 @@ __launch_bounds__(WM * WN * 32) __global__
       for (int j = 0; j < WTS; ++j) {
 #pragma unroll
         for (int l = 0; l < 256 / WaveSize; ++l) {
-          scratch[(sl * 16) + ((WaveSize / 16) * l) + hi] = acc[i][j][l];
+          scratch[(sl * 16) +
+                (WaveSize == 32 ? ::gufo::ext::wmma::AccRow(l, hi) : (WaveSize / 16) * l + hi)] =
+            acc[i][j][l];
         }
         __builtin_amdgcn_wave_barrier();
         const int r0 = r_block + (((wr * WRS) + i) * 16);

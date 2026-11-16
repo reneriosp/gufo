@@ -171,10 +171,14 @@ diagnostics::DiagnosticReport CollectDiagnostics(
     if (inventory.gpu.architecture == "gfx1151") {
       check.status = diagnostics::DiagnosticStatus::kPass;
       check.message = "Detected AMD Strix Halo GPU (gfx1151)";
+    } else if (inventory.gpu.architecture == "gfx1201") {
+      check.status = diagnostics::DiagnosticStatus::kPass;
+      check.message = "Detected AMD Radeon AI PRO R9700 (gfx1201)";
     } else {
       check.status = diagnostics::DiagnosticStatus::kFail;
       check.message =
-          "Unsupported GPU architecture: expected gfx1151, detected " +
+          "Unsupported GPU architecture: expected gfx1151 or gfx1201, "
+          "detected " +
           inventory.gpu.architecture;
       report.AddError("Unsupported GPU architecture: " +
                       inventory.gpu.architecture);

@@ -60,6 +60,7 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include <gufo/ext/hip_wmma.hpp>
 
 #include <cmath>
 #include <cstddef>
@@ -100,7 +101,7 @@ using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return ::gufo::ext::wmma::F16(a, b, c);
 }
 
 // A fragment is 16 contiguous halves = 32 bytes. Reading it element by element
@@ -347,7 +348,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
       // read-modify-write that would need a barrier between the halves.
 #pragma unroll
       for (std::uint32_t i = 0; i < 8; ++i) {
-        s_lds[s_kh][s_tile][(2 * i) + half_id][sub] = s_acc[i];
+        s_lds[s_kh][s_tile][::gufo::ext::wmma::AccRow(i, half_id)][sub] = s_acc[i];
       }
     }
     __syncthreads();
@@ -412,7 +413,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
         float scale[8];
 #pragma unroll
         for (std::uint32_t i = 0; i < 8; ++i) {
-          scale[i] = row_scale[(rb * 16) + (2 * i) + half_id];
+          scale[i] = row_scale[(rb * 16) + ::gufo::ext::wmma::AccRow(i, half_id)];
         }
 #pragma unroll
         for (std::uint32_t t = 0; t < 2; ++t) {
@@ -459,7 +460,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
       if constexpr (kHeadMajor) {
 #pragma unroll
         for (std::uint32_t i = 0; i < 8; ++i)
-          scale[i] = row_scale[outer * 16 + 2 * i + half_id];
+          scale[i] = row_scale[outer * 16 + ::gufo::ext::wmma::AccRow(i, half_id)];
       }
 #pragma unroll
       for (std::uint32_t inner = 0; inner < (kHeadMajor ? 2 : kRowBlocks);
@@ -502,22 +503,19 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
               const float value = static_cast<float>(v_frag[kb][key]);
 #pragma unroll
               for (std::uint32_t i = 0; i < 8; ++i) {
-                if (static_cast<int>(half_id) <
-                        relative_key + 15 - static_cast<int>(2 * i) &&
-                    static_cast<int>(half_id) >= relative_key +
-                                                     static_cast<int>(key) -
-                                                     static_cast<int>(2 * i)) {
+                const int acc_row = static_cast<int>(::gufo::ext::wmma::AccRow(i, half_id));
+                if (acc_row < relative_key + 15 &&
+                    acc_row >= relative_key + static_cast<int>(key)) {
                   tail[i] =
                       fmaf(__half2float(
-                               p_lds[rb * 16 + 2 * i + half_id][kb * 16 + key]),
+                               p_lds[rb * 16 + ::gufo::ext::wmma::AccRow(i, half_id)][kb * 16 + key]),
                            value, tail[i]);
                 }
               }
             }
 #pragma unroll
             for (std::uint32_t i = 0; i < 8; ++i)
-              if (static_cast<int>(half_id) <
-                  relative_key + 15 - static_cast<int>(2 * i))
+              if (static_cast<int>(::gufo::ext::wmma::AccRow(i, half_id)) < relative_key + 15)
                 next[i] = tail[i];
           }
           o_acc[rb][t] = next;
@@ -563,7 +561,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
       const std::uint32_t dim_tile = wave + (t * 8);
 #pragma unroll
       for (std::uint32_t i = 0; i < 8; ++i) {
-        const std::uint32_t row = (2 * i) + half_id;
+        const std::uint32_t row = ::gufo::ext::wmma::AccRow(i, half_id);
         const std::uint32_t local_query = query_start + row_offset + row;
         if (local_query >= batch_size) {
           continue;

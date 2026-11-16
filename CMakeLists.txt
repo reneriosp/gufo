@@ -134,9 +134,17 @@ endif()
 option(ENGINE_ENABLE_HIP "Build the gfx1151 HIP backend" ON)
 include(cmake/GufoExtensionDiscovery.cmake)
 gufo_discover_extensions()
-set(CMAKE_HIP_ARCHITECTURES gfx1151 CACHE STRING "HIP architecture")
-if (ENGINE_ENABLE_HIP AND NOT CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1151")
-  message(FATAL_ERROR "Gufo kernels require CMAKE_HIP_ARCHITECTURES=gfx1151")
+# gfx1151 (Strix Halo iGPU, RDNA3.5) and gfx1201 (Radeon AI PRO R9700, RDNA4)
+# are supported, alone or together (a fat binary: "gfx1151;gfx1201").
+set(CMAKE_HIP_ARCHITECTURES gfx1151 CACHE STRING "HIP architecture(s)")
+if (ENGINE_ENABLE_HIP)
+  foreach(_gufo_arch IN LISTS CMAKE_HIP_ARCHITECTURES)
+    if (NOT _gufo_arch MATCHES "^(gfx1151|gfx1201)$")
+      message(FATAL_ERROR
+        "Gufo kernels support gfx1151 and gfx1201, not '${_gufo_arch}' "
+        "(CMAKE_HIP_ARCHITECTURES=${CMAKE_HIP_ARCHITECTURES})")
+    endif()
+  endforeach()
 endif()
 # Standard ROCm installations; custom prefixes use CMAKE_PREFIX_PATH. As a
 # system prefix /opt/rocm is searched after CMAKE_PREFIX_PATH in the
