@@ -28,9 +28,9 @@
 #   split   ONE Flash-Next server on both cards (layer split): the first layers and the embedding on the iGPU, the last
 #           layers, the output head and the MTP block on the R9700 (about a quarter of the model fits its 32 GiB), the
 #           residual rows handed over once per pass through pinned host memory. Decode is 19-30% faster than the iGPU
-#           alone [measured], prefill level. The iGPU server's name and port; profile plain, 1 session, no NPU, RAM
-#           prefix cache off (a live slot keeps its conversation between requests; SPLIT_CACHE_RAM= overrides, but the
-#           cache cannot capture state that lives on two devices yet); more sessions (-j) decode one after the other.
+#           alone [measured], prefill level. The iGPU server's name and port; profile plain, 1 session, no NPU. The
+#           RAM prefix cache works (state of both halves is captured and restored); more sessions (-j) decode one
+#           after the other. Not available: NPU, paged KV, preemption, disk cache, prefill checkpoints.
 #           SPLIT_LAYER=N (first layer on the R9700), SPLIT_RESERVE_MIB (R9700 memory kept free, default 6400 plus the
 #           sessions' K/V), SPLIT_BACK_MIB (cap on the R9700's layer weights), SPLIT_PROFILE=1 (time of each half),
 #           DEBUG_LAYER_ERRORS=1, CONTAINER_ENV="A=1 B=2" (extra server environment).
