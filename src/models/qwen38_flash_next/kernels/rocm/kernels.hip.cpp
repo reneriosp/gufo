@@ -2,10 +2,10 @@
 
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
-#include <gufo/ext/hip_wmma.hpp>
 
 #include <cmath>
 #include <cstdint>
+#include <gufo/ext/hip_wmma.hpp>
 #include <hipcub/block/block_radix_sort.hpp>
 #include <stdexcept>
 #include <type_traits>
@@ -4750,8 +4750,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       // fast-math cannot reassociate the reduction into the update.
       running_sum = __fmaf_rn(prior_scale, running_sum, part_sum);
       if (seg == 0) {
-        row_scale[kVectorSoftmax ? (rb * 16) + AccPos(row)
-                                 : rg] = prior_scale;
+        row_scale[kVectorSoftmax ? (rb * 16) + AccPos(row) : rg] = prior_scale;
       }
     }
   };
@@ -8689,9 +8688,8 @@ void CopyMapped(const void* src, void* dst, std::size_t bytes,
                      reinterpret_cast<std::uintptr_t>(src) % 4 == 0 &&
                      reinterpret_cast<std::uintptr_t>(dst) % 4 == 0;
   if (words) {
-    hipLaunchKernelGGL(CopyWordsKernel, dim3(Blocks(bytes / 4)),
-                       dim3(kThreads), 0, stream,
-                       static_cast<const std::uint32_t*>(src),
+    hipLaunchKernelGGL(CopyWordsKernel, dim3(Blocks(bytes / 4)), dim3(kThreads),
+                       0, stream, static_cast<const std::uint32_t*>(src),
                        static_cast<std::uint32_t*>(dst), bytes / 4);
   } else {
     hipLaunchKernelGGL(CopyBytesKernel, dim3(Blocks(bytes)), dim3(kThreads), 0,

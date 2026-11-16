@@ -2,8 +2,8 @@
 
 // WMMA across RDNA generations (device code only).
 //
-// gfx11 (RDNA3 / 3.5, gfx1151) and gfx12 (RDNA4, gfx1201) both multiply 16x16x16
-// tiles per wave32, but place the fragments differently:
+// gfx11 (RDNA3 / 3.5, gfx1151) and gfx12 (RDNA4, gfx1201) both multiply
+// 16x16x16 tiles per wave32, but place the fragments differently:
 //
 //   gfx11  A/B: sixteen k values per lane; lanes l and l + 16 hold the same
 //          row (A) or column (B).  C/D: element i of a lane in half-wave h is
@@ -44,9 +44,9 @@ __device__ __host__ constexpr std::uint32_t AccPos(std::uint32_t row) {
 #if defined(__GFX12__)
 /// The value of `v` in the same position of the other half-wave (lane ^ 16).
 __device__ __forceinline__ unsigned OtherHalfWave(unsigned v) {
-  return static_cast<unsigned>(__builtin_amdgcn_permlanex16(
-      static_cast<int>(v), static_cast<int>(v), 0x76543210, 0xfedcba98, false,
-      false));
+  return static_cast<unsigned>(
+      __builtin_amdgcn_permlanex16(static_cast<int>(v), static_cast<int>(v),
+                                   0x76543210, 0xfedcba98, false, false));
 }
 
 // Which lanes' operand registers a gfx11 WMMA actually reads (measured on
@@ -60,7 +60,7 @@ __device__ __forceinline__ unsigned OtherHalfWave(unsigned v) {
 // half-wave 1, i.e. 32-bit words 0..3 / 4..7 of the source lane.
 
 /// This lane's share of an A fragment (see above).
-template <typename V8, typename V16>
+template<typename V8, typename V16>
 __device__ __forceinline__ V8 FragHalfA(const V16& fragment) {
   static_assert(sizeof(V16) == 32 && sizeof(V8) == 16);
   using U8 = __attribute__((ext_vector_type(8))) unsigned;
@@ -75,14 +75,14 @@ __device__ __forceinline__ V8 FragHalfA(const V16& fragment) {
     // Send the words the partner lane may need (its half is the other one).
     const unsigned from_partner =
         OtherHalfWave(upper ? words[q] : words[4 + q]);
-    half[q] = (upper == odd_row) ? (upper ? words[4 + q] : words[q])
-                                 : from_partner;
+    half[q] =
+        (upper == odd_row) ? (upper ? words[4 + q] : words[q]) : from_partner;
   }
   return __builtin_bit_cast(V8, half);
 }
 
 /// This lane's share of a B fragment (see above).
-template <typename V8, typename V16>
+template<typename V8, typename V16>
 __device__ __forceinline__ V8 FragHalfB(const V16& fragment) {
   static_assert(sizeof(V16) == 32 && sizeof(V8) == 16);
   using U8 = __attribute__((ext_vector_type(8))) unsigned;
@@ -102,7 +102,7 @@ __device__ __forceinline__ V8 FragHalfB(const V16& fragment) {
 /// loads a fragment by `lane % 16`): each lane simply keeps its own half, with
 /// no cross-lane traffic. Wrong for kernels that park other data in the lanes
 /// gfx11 does not read; those use FragHalfA / FragHalfB.
-template <typename V8, typename V16>
+template<typename V8, typename V16>
 __device__ __forceinline__ V8 FragHalfOwn(const V16& fragment) {
   static_assert(sizeof(V16) == 32 && sizeof(V8) == 16);
   using U8 = __attribute__((ext_vector_type(8))) unsigned;
@@ -111,19 +111,20 @@ __device__ __forceinline__ V8 FragHalfOwn(const V16& fragment) {
   const bool upper = (__lane_id() & 16) != 0;
   U4 half;
 #pragma unroll
-  for (int q = 0; q < 4; ++q) half[q] = upper ? words[4 + q] : words[q];
+  for (int q = 0; q < 4; ++q)
+    half[q] = upper ? words[4 + q] : words[q];
   return __builtin_bit_cast(V8, half);
 }
 #endif
 
 /// C += A * B, F16 inputs, F32 accumulate. A and B are any 32-byte fragment
 /// type holding sixteen halves.
-template <typename V16, typename Acc>
+template<typename V16, typename Acc>
 __device__ __forceinline__ Acc F16(const V16& a, const V16& b, const Acc& c) {
 #if defined(__GFX12__)
   using V8 = __attribute__((ext_vector_type(8))) _Float16;
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
-      FragHalfA<V8>(a), FragHalfB<V8>(b), c);
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(FragHalfA<V8>(a),
+                                                          FragHalfB<V8>(b), c);
 #else
   using V16h = __attribute__((ext_vector_type(16))) _Float16;
   return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
@@ -132,12 +133,12 @@ __device__ __forceinline__ Acc F16(const V16& a, const V16& b, const Acc& c) {
 }
 
 /// C += A * B, BF16 inputs, F32 accumulate.
-template <typename V16, typename Acc>
+template<typename V16, typename Acc>
 __device__ __forceinline__ Acc Bf16(const V16& a, const V16& b, const Acc& c) {
 #if defined(__GFX12__)
   using V8 = __attribute__((ext_vector_type(8))) short;
-  return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
-      FragHalfA<V8>(a), FragHalfB<V8>(b), c);
+  return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(FragHalfA<V8>(a),
+                                                           FragHalfB<V8>(b), c);
 #else
   using V16s = __attribute__((ext_vector_type(16))) short;
   return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
@@ -147,7 +148,7 @@ __device__ __forceinline__ Acc Bf16(const V16& a, const V16& b, const Acc& c) {
 
 /// C += A * B, signed 8-bit inputs (sixteen bytes per lane as four ints),
 /// 32-bit integer accumulate.
-template <bool Clamp, typename Int4, typename Acc>
+template<bool Clamp, typename Int4, typename Acc>
 __device__ __forceinline__ Acc Iu8(const Int4& a, const Int4& b, const Acc& c) {
 #if defined(__GFX12__)
   using Int2 = __attribute__((__vector_size__(2 * sizeof(int)))) int;
@@ -162,8 +163,8 @@ __device__ __forceinline__ Acc Iu8(const Int4& a, const Int4& b, const Acc& c) {
   int a_half[2], b_half[2];
 #pragma unroll
   for (int q = 0; q < 2; ++q) {
-    const int from_partner = static_cast<int>(OtherHalfWave(
-        static_cast<unsigned>(upper ? av[q] : av[2 + q])));
+    const int from_partner = static_cast<int>(
+        OtherHalfWave(static_cast<unsigned>(upper ? av[q] : av[2 + q])));
     a_half[q] = (upper == odd_row) ? (upper ? av[2 + q] : av[q]) : from_partner;
     const int from_lower =
         static_cast<int>(OtherHalfWave(static_cast<unsigned>(bv[2 + q])));
@@ -183,7 +184,7 @@ __device__ __forceinline__ Acc Iu8(const Int4& a, const Int4& b, const Acc& c) {
 // (fragments loaded by lane % 16): identical results on gfx11, and on gfx12
 // no cross-lane permutes.
 
-template <typename V16, typename Acc>
+template<typename V16, typename Acc>
 __device__ __forceinline__ Acc F16Dup(const V16& a, const V16& b,
                                       const Acc& c) {
 #if defined(__GFX12__)
@@ -195,7 +196,7 @@ __device__ __forceinline__ Acc F16Dup(const V16& a, const V16& b,
 #endif
 }
 
-template <typename V16, typename Acc>
+template<typename V16, typename Acc>
 __device__ __forceinline__ Acc Bf16Dup(const V16& a, const V16& b,
                                        const Acc& c) {
 #if defined(__GFX12__)
@@ -207,7 +208,7 @@ __device__ __forceinline__ Acc Bf16Dup(const V16& a, const V16& b,
 #endif
 }
 
-template <bool Clamp, typename Int4, typename Acc>
+template<bool Clamp, typename Int4, typename Acc>
 __device__ __forceinline__ Acc Iu8Dup(const Int4& a, const Int4& b,
                                       const Acc& c) {
 #if defined(__GFX12__)

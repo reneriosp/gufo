@@ -4,12 +4,12 @@
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
-#include <gufo/ext/hip_wmma.hpp>
 
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <gufo/ext/hip_wmma.hpp>
 #include <type_traits>
 
 #include "src/core/hip/hip_utils.hpp"
