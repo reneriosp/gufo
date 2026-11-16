@@ -1,4 +1,5 @@
 #if defined(ENGINE_ENABLE_HIP)
+#include <gufo/ext/hip_wmma.hpp>
 #include "src/families/qwen/kernels/small_batch_gemm.hpp"
 #include "src/families/qwen/kernels/small_batch_quant16_wave64.hpp"
 #include "src/families/qwen/kernels/ops/gemm.hpp"
@@ -307,6 +308,8 @@ bool TryLaunchQ8SmallBatchWave64(const void* w, const float* x, float* y,
                                  std::size_t batch, std::size_t m,
                                  std::size_t k, hipStream_t stream,
                                  std::size_t groups) {
+  if (!::gufo::ext::wmma::Wave64Supported())
+    return false;
   const bool up = k == 5120 && (m == 17408 || m == 34816);
   const bool down = m == 5120 && k == 17408;
   const bool medium =
@@ -394,6 +397,8 @@ bool TryLaunchBf16SmallBatchWave64(const void* w, const float* x, float* y,
                                    std::size_t batch, std::size_t m,
                                    std::size_t k, hipStream_t stream,
                                    std::size_t groups) {
+  if (!::gufo::ext::wmma::Wave64Supported())
+    return false;
   if (groups > 1) {
     const bool up =
         k == 5120 && (m == 1024 || m == 12288 || m == 17408 || m == 248320);
@@ -491,6 +496,8 @@ bool TryLaunchKQuantSmallBatchWave64(core::GgmlType type, const void* w,
                                      std::size_t k, hipStream_t stream,
                                      std::size_t groups,
                                      std::size_t valid_rows) {
+  if (!::gufo::ext::wmma::Wave64Supported())
+    return false;
   // A masked sixteen-row group replaces a split of nine to fifteen rows.
   if (valid_rows != 0 &&
       (batch != 16 || groups != 1 || valid_rows < 9 || valid_rows > 15))

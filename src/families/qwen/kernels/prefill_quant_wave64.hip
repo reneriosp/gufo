@@ -1,4 +1,5 @@
 #if defined(ENGINE_ENABLE_HIP)
+#include <gufo/ext/hip_wmma.hpp>
 #include "src/families/qwen/kernels/prefill_quant_gemm.hpp"
 
 namespace gufo::hip::detail {
@@ -7,6 +8,9 @@ bool TryLaunchQuantPrefillWave64(core::GgmlType type, const void* w,
                                  const void* x, float* y, std::size_t batch,
                                  std::size_t m, std::size_t k,
                                  hipStream_t stream) {
+  if (!::gufo::ext::wmma::Wave64Supported()) {
+    return false;
+  }
   if (batch < 96 || m < 1024 || k < 1024 || k % 256 != 0) {
     return false;
   }

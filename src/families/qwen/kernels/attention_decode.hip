@@ -10,6 +10,7 @@
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/families/qwen/hip_common/attention_policy.hpp"
 #include "src/families/qwen/kernels/attention_decode_split_k.hpp"
+#include <gufo/ext/hip_wmma.hpp>
 #include "src/families/qwen/kernels/attention_decode_verify_wave64.hpp"
 #include "src/families/qwen/kernels/ops/attention.hpp"
 
@@ -791,7 +792,8 @@ static void LaunchSplitKAttentionHalfPartials(
   // and verification. Rows retain independent causal endpoints and scratch.
   if (num_heads == 6 * num_kv_heads &&
       static_cast<std::size_t>(start_pos) + 1 >= 512) {
-    if (rows > 1 && num_kv_heads % 2 == 0) {
+    if (rows > 1 && num_kv_heads % 2 == 0 &&
+        ::gufo::ext::wmma::Wave64Supported()) {
       // Three wave64 per pair of KV heads; same arithmetic and scratch.
       detail::LaunchVerifySplitKAttentionHalfPartialsWave64(
           q, k_cache, v_cache, scratch, layer_idx, start_pos, rows, max_context,

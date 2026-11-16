@@ -1,4 +1,5 @@
 #if defined(ENGINE_ENABLE_HIP)
+#include <gufo/ext/hip_wmma.hpp>
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -152,7 +153,12 @@ void LaunchExactBf16GEMMFp32SmallBatch(const void* A, const float* X, float* Y,
       const std::size_t remaining = batch_size - offset;
       // Wider supported projections already took the grouped sixteen-row
       // launch. Here, 28 rows split evenly into sixteen and twelve.
-      const std::size_t width = wide && remaining >= 24 && remaining != 28 ? 24
+      // A 24-wide chunk is only launched by the wave64 kernel; without it
+      // (gfx12) it would split into itself, so use sixteen.
+      const bool wave64 = ::gufo::ext::wmma::Wave64Supported();
+      const std::size_t width = wide && wave64 && remaining >= 24 &&
+                                        remaining != 28
+                                    ? 24
                                 : remaining >= 16                          ? 16
                                 : exact_width && remaining > 8 ? remaining
                                 : remaining >= 12

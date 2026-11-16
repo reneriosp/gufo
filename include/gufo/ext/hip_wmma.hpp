@@ -18,7 +18,10 @@
 
 #include <hip/hip_runtime.h>
 
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 namespace gufo::ext::wmma {
 
@@ -97,6 +100,30 @@ __device__ __forceinline__ Acc Iu8(const Int4& a, const Int4& b, const Acc& c) {
 #else
   return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, Clamp);
 #endif
+}
+
+/// Whether the wave64 matrix kernels may run on the current device. They use
+/// gfx11's wave64 WMMA layout; gfx12 has its own, not ported, so on gfx12 the
+/// callers fall back to the wave32 kernels. GUFO_GFX12_WAVE64=1 forces them on
+/// (they trap on gfx12 where a wave64 WMMA is reached).
+__host__ inline bool Wave64Supported() {
+  static std::atomic<int> cache[16] = {};
+  int device = 0;
+  if (hipGetDevice(&device) != hipSuccess || device < 0 || device >= 16)
+    return true;
+  int value = cache[device].load(std::memory_order_relaxed);
+  if (value == 0) {
+    hipDeviceProp_t properties{};
+    bool supported = true;
+    if (hipGetDeviceProperties(&properties, device) == hipSuccess &&
+        std::strncmp(properties.gcnArchName, "gfx12", 5) == 0) {
+      const char* force = std::getenv("GUFO_GFX12_WAVE64");
+      supported = force != nullptr && force[0] == '1';
+    }
+    value = supported ? 1 : 2;
+    cache[device].store(value, std::memory_order_relaxed);
+  }
+  return value == 1;
 }
 
 }  // namespace gufo::ext::wmma

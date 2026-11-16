@@ -355,7 +355,7 @@ __launch_bounds__(WM * WN * WaveSize, 1) __global__
       const int rs = rr / 16;
       const int rl = rr % 16;
       const int slot = WaveSize == 32
-                           ? ((rl % 2 == 0) ? (rl / 2) : (8 + (rl / 2)))
+                           ? static_cast<int>(::gufo::ext::wmma::AccPos(rl))
                            : ((rl % 4) * 4 + rl / 4);
       weight_stage(kk)[rs][rl] = r_q0[p];
       weight_stage(kk)[rs][16 + rl] = r_q1[p];
@@ -532,8 +532,11 @@ __launch_bounds__(WM * WN * WaveSize, 1) __global__
       for (int j = 0; j < kWaveTokTiles; ++j) {
 #pragma unroll
         for (int l = 0; l < kAccumulatorElements; ++l) {
-          tile_scratch[(sub_lane * 16) + ((WaveSize / 16) * l) + half_id] =
-              acc[i][j][l];
+          tile_scratch[(sub_lane * 16) +
+                       (WaveSize == 32
+                            ? static_cast<int>(
+                                  ::gufo::ext::wmma::AccRow(l, half_id))
+                            : (WaveSize / 16) * l + half_id)] = acc[i][j][l];
         }
         __builtin_amdgcn_wave_barrier();
         const std::size_t r0 =
