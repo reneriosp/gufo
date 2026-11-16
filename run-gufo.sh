@@ -65,6 +65,8 @@
 #   NAME         container name; only this exact name is ever replaced or stopped    default gufo-port
 #   PORT         host port, bound to 127.0.0.1 only                       default 8080
 #   GPU_DEVICE   HIP device index to use (default: detected from KFD for the --gpu choice); "all" leaves HIP's own order
+#   VISION_GPU   r9700 = with --gpu igpu, run the image (vision) encoder on the R9700 while the language model stays on
+#                the iGPU: one server using both cards. Default same (the encoder shares the model's card).
 #   RUN_AS       account owning the rootless podman storage; started as root the script re-runs as this user
 #                                                                          default user
 #
@@ -378,8 +380,17 @@ if [ -z "$GPU_DEVICE" ]; then
   GPU_DEVICE=$(hip_index_of "$want") || { echo "no $GPU found among the GPU nodes (gfx_target_version $want)" >&2; exit 1; }
 fi
 if [ -n "$GPU_DEVICE" ] && [ "$GPU_DEVICE" != all ]; then
-  set -- "$@" -e "HIP_VISIBLE_DEVICES=$GPU_DEVICE"
-  echo "GPU: $GPU = HIP device $GPU_DEVICE (GPU_DEVICE=all to disable)" >&2
+  # VISION_GPU=r9700 (with --gpu igpu): one server on the iGPU whose vision encoder runs on the R9700. Both cards are
+  # made visible with the iGPU first, so the engine keeps using device 0; the encoder takes device 1 (GUFO_VISION_DEVICE)
+  # and copies each image embedding over to the iGPU.
+  if [ "${VISION_GPU:-same}" = r9700 ] && [ "$GPU" = igpu ]; then
+    vision_idx=$(hip_index_of 120001) || { echo "VISION_GPU=r9700: no R9700 found" >&2; exit 1; }
+    set -- "$@" -e "HIP_VISIBLE_DEVICES=$GPU_DEVICE,$vision_idx" -e GUFO_VISION_DEVICE=1
+    echo "GPU: igpu = HIP device $GPU_DEVICE, vision encoder on the R9700 (HIP device $vision_idx)" >&2
+  else
+    set -- "$@" -e "HIP_VISIBLE_DEVICES=$GPU_DEVICE"
+    echo "GPU: $GPU = HIP device $GPU_DEVICE (GPU_DEVICE=all to disable)" >&2
+  fi
 fi
 if [ $NPU = 1 ]; then
   CHUNK=16384; [ $((CONTEXT * SESSIONS)) -gt 524288 ] && CHUNK=8192
@@ -393,6 +404,8 @@ if [ $DETACH = 1 ]; then set -- "$@" -d; else set -- "$@" --rm; fi
 [ -n "${PRESSURE_RELEASE_MIB:-}" ] && set -- "$@" -e "GUFO_PAGED_KV_PRESSURE_RELEASE_MIB=$PRESSURE_RELEASE_MIB"
 [ "${PREFILL_SERIAL:-0}" = 1 ] && set -- "$@" -e GUFO_PREFILL_SERIAL=1
 [ -n "${PAGED_DEBUG:-}" ] && set -- "$@" -e "GUFO_PAGED_KV_DEBUG=$PAGED_DEBUG"
+# VISION_DEVICE=N: the vision encoder's device among the visible ones (set automatically by VISION_GPU=r9700)
+[ -n "${VISION_DEVICE:-}" ] && set -- "$@" -e "GUFO_VISION_DEVICE=$VISION_DEVICE"
 # GFX12_WAVE64=1: let the wave64 matrix kernels run on gfx12 (they are not ported and trap there)
 [ -n "${GFX12_WAVE64:-}" ] && set -- "$@" -e "GUFO_GFX12_WAVE64=$GFX12_WAVE64"
 [ -n "${PREEMPT_PARTIAL_MAX_SHARE:-}" ] && set -- "$@" -e "GUFO_PAGED_KV_PREEMPT_PARTIAL_MAX_SHARE=$PREEMPT_PARTIAL_MAX_SHARE"

@@ -434,9 +434,55 @@ std::size_t EmbeddingDiskLimitBytes() {
   const auto configured = core::GetEmbeddingCacheSettings().disk_bytes;
   return configured != 0 ? configured : std::size_t{8192} << 20;
 }
+
+/// The HIP device the encoder runs on: GUFO_VISION_DEVICE (an index among the
+/// visible devices), or -1 for whatever device the caller has current. This
+/// lets the encoder use a second GPU while the language model runs on the
+/// first; the embedding is copied to the caller's device before it is returned.
+int VisionDevice() {
+  const char* env = std::getenv("GUFO_VISION_DEVICE");
+  if (env == nullptr || *env == '\0')
+    return -1;
+  char* end = nullptr;
+  const long parsed = std::strtol(env, &end, 10);
+  int count = 0;
+  if (end == env || *end != '\0' || parsed < 0 ||
+      hipGetDeviceCount(&count) != hipSuccess || parsed >= count) {
+    std::fprintf(stderr,
+                 "GUFO_VISION_DEVICE=%s is not a visible device; using the "
+                 "current one\n",
+                 env);
+    return -1;
+  }
+  return static_cast<int>(parsed);
+}
+
+/// Makes `device` the thread's current device for the scope (no-op for -1 or
+/// when it already is) and restores the previous one.
+class DeviceScope {
+public:
+  explicit DeviceScope(int device) {
+    if (device < 0 || hipGetDevice(&previous_) != hipSuccess ||
+        previous_ == device)
+      return;
+    if (hipSetDevice(device) == hipSuccess)
+      switched_ = true;
+  }
+  ~DeviceScope() {
+    if (switched_)
+      (void)hipSetDevice(previous_);
+  }
+  DeviceScope(const DeviceScope&) = delete;
+  DeviceScope& operator=(const DeviceScope&) = delete;
+
+private:
+  int previous_{-1};
+  bool switched_{false};
+};
 }  // namespace
 
 struct Encoder::Impl {
+  const int device{VisionDevice()};
   std::unique_ptr<core::GgufReader> reader;
   std::uint32_t output_width;
   /// Encoded images by exact pixel grid, most recently used first. Serialized
@@ -651,7 +697,11 @@ struct Encoder::Impl {
 
 Encoder::Encoder(const std::filesystem::path& path, std::uint32_t width)
     : impl_(std::make_unique<Impl>(path, width)) {}
-Encoder::~Encoder() = default;
+Encoder::~Encoder() {
+  // The stream, hipBLAS handle and weights belong to the encoder's device.
+  DeviceScope scope(impl_ ? impl_->device : -1);
+  impl_.reset();
+}
 std::shared_ptr<Encoder> Encoder::Open(const std::filesystem::path& target,
                                        const std::filesystem::path& sidecar,
                                        std::uint32_t width) {
@@ -693,9 +743,16 @@ const std::string& Encoder::identity() const {
   return impl_->identity;
 }
 std::size_t Encoder::ResidentBytes() const noexcept {
+  // The weights of an encoder on another device take nothing from the
+  // caller's device memory budget.
+  int current = -1;
+  if (impl_->device >= 0 && hipGetDevice(&current) == hipSuccess &&
+      current != impl_->device)
+    return 0;
   return impl_->resident_bytes.load();
 }
 void Encoder::Upload() {
+  DeviceScope scope(impl_->device);
   impl_->Upload();
 }
 Encoder::Embedding::~Embedding() {
@@ -714,6 +771,37 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
 }
 
 std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
+    const LazyImage& source, const Observer& observer,
+    const CancellationCheck& is_cancelled) {
+  int home = -1;
+  if (impl_->device < 0 || hipGetDevice(&home) != hipSuccess ||
+      home == impl_->device)
+    return EncodeOnDevice(source, observer, is_cancelled);
+  // Run on the encoder's device, then hand the caller a buffer on its own.
+  std::shared_ptr<const Embedding> local;
+  {
+    DeviceScope scope(impl_->device);
+    local = EncodeOnDevice(source, observer, is_cancelled);
+  }
+  auto moved = std::shared_ptr<Embedding>(new Embedding);
+  moved->rows_ = local->rows_;
+  moved->width_ = local->width_;
+  const std::size_t bytes =
+      std::size_t{moved->rows_} * moved->width_ * sizeof(float);
+  // Through host memory: a peer copy between an iGPU and a discrete GPU is
+  // not dependable, and an embedding is a few megabytes.
+  std::vector<float> staging(bytes / sizeof(float));
+  {
+    DeviceScope scope(impl_->device);
+    Check(hipMemcpy(staging.data(), local->data_, bytes,
+                    hipMemcpyDeviceToHost));
+  }
+  Check(hipMalloc(&moved->data_, bytes));
+  Check(hipMemcpy(moved->data_, staging.data(), bytes, hipMemcpyHostToDevice));
+  return moved;
+}
+
+std::shared_ptr<const Encoder::Embedding> Encoder::EncodeOnDevice(
     const LazyImage& source, const Observer& observer,
     const CancellationCheck& is_cancelled) {
   const auto check_cancelled = [&] {

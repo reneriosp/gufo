@@ -76,6 +76,12 @@ public:
       const CancellationCheck& is_cancelled = {});
 
 private:
+  /// Encode on the encoder's own device (GUFO_VISION_DEVICE, else the
+  /// caller's). The result's buffer is on that device.
+  [[nodiscard]] std::shared_ptr<const Embedding> EncodeOnDevice(
+      const LazyImage& image, const Observer& observer,
+      const CancellationCheck& is_cancelled);
+
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
