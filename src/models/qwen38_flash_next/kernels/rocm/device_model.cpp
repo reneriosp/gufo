@@ -14,8 +14,8 @@
 
 #include "src/core/platform/tuning.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/npu_platform.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
+#include "src/models/qwen38_flash_next/kernels/rocm/npu_platform.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
 namespace {

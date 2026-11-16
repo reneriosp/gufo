@@ -347,16 +347,18 @@ std::size_t LayerBytes(const LayerWeights& l) noexcept {
   mixer(l.hc_attn);
   mixer(l.hc_ffn);
   for (const TensorRef* t :
-       {&l.ssm_qkv,     &l.ssm_gate,       &l.ssm_conv1d,  &l.ssm_alpha,
-        &l.ssm_beta,    &l.ssm_dt,         &l.ssm_a,       &l.ssm_norm,
-        &l.ssm_out,     &l.attn_q,         &l.attn_k,      &l.attn_v,
-        &l.attn_out,    &l.attn_q_norm,    &l.attn_k_norm, &l.indexer_q,
-        &l.indexer_k,   &l.indexer_q_norm, &l.indexer_k_norm,
-        &l.ple_key,     &l.ple_value,      &l.ple_norm_key,
-        &l.ple_norm_query, &l.ple_norm_conv, &l.ple_conv1d, &l.router,
-        &l.ffn_gate_exps, &l.ffn_up_exps,  &l.ffn_down_exps,
-        &l.shexp_gate_inp, &l.shexp_gate,  &l.shexp_up,    &l.shexp_down,
-        &l.nextn_enorm, &l.nextn_hnorm,    &l.nextn_eh_proj})
+       {&l.ssm_qkv,        &l.ssm_gate,       &l.ssm_conv1d,
+        &l.ssm_alpha,      &l.ssm_beta,       &l.ssm_dt,
+        &l.ssm_a,          &l.ssm_norm,       &l.ssm_out,
+        &l.attn_q,         &l.attn_k,         &l.attn_v,
+        &l.attn_out,       &l.attn_q_norm,    &l.attn_k_norm,
+        &l.indexer_q,      &l.indexer_k,      &l.indexer_q_norm,
+        &l.indexer_k_norm, &l.ple_key,        &l.ple_value,
+        &l.ple_norm_key,   &l.ple_norm_query, &l.ple_norm_conv,
+        &l.ple_conv1d,     &l.router,         &l.ffn_gate_exps,
+        &l.ffn_up_exps,    &l.ffn_down_exps,  &l.shexp_gate_inp,
+        &l.shexp_gate,     &l.shexp_up,       &l.shexp_down,
+        &l.nextn_enorm,    &l.nextn_hnorm,    &l.nextn_eh_proj})
     add(*t);
   mixer(l.nextn_head);
   return bytes;

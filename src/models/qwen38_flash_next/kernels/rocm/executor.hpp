@@ -357,7 +357,9 @@ public:
   [[nodiscard]] bool SetBack(std::unique_ptr<Executor> back,
                              std::string* error_msg);
   [[nodiscard]] bool split() const noexcept { return back_ != nullptr; }
-  [[nodiscard]] int device_id() const noexcept { return model_->slice().device; }
+  [[nodiscard]] int device_id() const noexcept {
+    return model_->slice().device;
+  }
   /// This executor's sessions carry the PLE convolution history.
   [[nodiscard]] bool HasPle() const noexcept {
     return config().ple_layer >= 0 &&

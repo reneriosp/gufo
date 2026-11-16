@@ -695,8 +695,8 @@ int SplitChecks(const Executor& whole, const Executor& split) {
                  top == Argmax(b.subspan(b.size() - vocab));
     }
     const bool same = ok && worst <= 3e-2 * scale && token_ok;
-    std::cout << "split " << what << ": max diff " << worst << " of "
-              << scale << (same ? " ok" : " DIFFER") << '\n';
+    std::cout << "split " << what << ": max diff " << worst << " of " << scale
+              << (same ? " ok" : " DIFFER") << '\n';
     failures += !same;
   };
   for (const std::uint32_t length : {7U, 300U, 2030U}) {
@@ -748,7 +748,8 @@ int SplitChecks(const Executor& whole, const Executor& split) {
     for (const std::uint32_t keep : {5U, 3U, 1U}) {
       std::vector<std::int32_t> chain(5);
       for (std::uint32_t i = 0; i < 5; ++i)
-        chain[i] = static_cast<std::int32_t>((i * 40503U + length) % (vocab - 2));
+        chain[i] =
+            static_cast<std::int32_t>((i * 40503U + length) % (vocab - 2));
       std::vector<float> va(5 * vocab), vb(5 * vocab);
       if (!whole.Forward(*a, chain, 5, va.data(),
                          Executor::ForwardMode::kVerify, &error) ||
@@ -848,9 +849,8 @@ int main(int argc, char** argv) {
                                              true);
       if (!back_model->SetDraftVocab(2048, {8000, 8001}, &error))
         Throw("draft vocabulary", error);
-      const Executor::Options options{.max_batch = 2048U,
-                                      .max_logit_rows = 8,
-                                      .max_speculative = 8};
+      const Executor::Options options{
+          .max_batch = 2048U, .max_logit_rows = 8, .max_speculative = 8};
       auto front = Executor::Create(*front_model, ngram.get(), options, &error);
       auto back = Executor::Create(*back_model, nullptr, options, &error);
       if (!front || !back || !front->SetBack(std::move(back), &error))

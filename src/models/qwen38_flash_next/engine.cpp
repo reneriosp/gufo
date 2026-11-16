@@ -1,5 +1,7 @@
 #include "src/models/qwen38_flash_next/engine.hpp"
 
+#include <hip/hip_runtime.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -10,7 +12,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <gufo/ext/gguf_reader.hpp>
-#include <hip/hip_runtime.h>
 #include <limits>
 #include <optional>
 #include <type_traits>
@@ -62,8 +63,6 @@ void AssignError(std::string* error_msg, std::string_view message) {
   if (error_msg != nullptr) {
     *error_msg = message;
   }
-
-
 }
 
 /// Where the layers go when GUFO_SPLIT_DEVICE names a second device.
@@ -136,7 +135,8 @@ SplitPlan PlanSplit(const ModelWeights& w, const MtpWeights* mtp,
     // layer (and of the draft block, an attention layer), recurrent state of
     // each linear layer, rollback rows and the kept hidden rows.
     const std::uint64_t ctx = options.max_context;
-    const std::uint64_t sessions = std::max<std::uint32_t>(1, options.decode_concurrency);
+    const std::uint64_t sessions =
+        std::max<std::uint32_t>(1, options.decode_concurrency);
     const std::uint64_t raw_rows = std::bit_ceil(std::min<std::uint64_t>(
         ctx, std::uint64_t{c.indexer_top_k} + max_batch));
     const std::uint64_t attention_bytes =
@@ -148,9 +148,10 @@ SplitPlan PlanSplit(const ModelWeights& w, const MtpWeights* mtp,
         (std::uint64_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels() +
          std::uint64_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim) *
         sizeof(float) * (mtp != nullptr ? 8 : 1);
-    std::uint64_t per_session_fixed = mtp != nullptr
-        ? attention_bytes + std::uint64_t{16} * c.HcDim() * sizeof(float)
-        : 0;
+    std::uint64_t per_session_fixed =
+        mtp != nullptr
+            ? attention_bytes + std::uint64_t{16} * c.HcDim() * sizeof(float)
+            : 0;
     // The device heap keeps 4 GiB free for command submission, and the
     // executor's own scratch takes about 2 GiB at a 4096-row chunk.
     const std::uint64_t reserve = env_mib("GUFO_SPLIT_RESERVE_MIB", 6400) << 20;
@@ -305,17 +306,16 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     back_slice = {split.first_back, 0xFFFFFFFFU, true, true, true,
                   split.back_device};
   }
-  m->device_ = rocm::DeviceModel::Upload(*m->weights_, *m->reader_,
-                                         m->mtp_weights_.get(),
-                                         m->mtp_reader_.get(), error_msg,
-                                         front_slice);
+  m->device_ = rocm::DeviceModel::Upload(
+      *m->weights_, *m->reader_, m->mtp_weights_.get(), m->mtp_reader_.get(),
+      error_msg, front_slice);
   if (!m->device_) {
     return nullptr;
   }
   if (split.valid) {
     m->back_device_ = rocm::DeviceModel::Upload(
-        *m->weights_, *m->reader_, m->mtp_weights_.get(),
-        m->mtp_reader_.get(), error_msg, back_slice);
+        *m->weights_, *m->reader_, m->mtp_weights_.get(), m->mtp_reader_.get(),
+        error_msg, back_slice);
     if (!m->back_device_)
       return nullptr;
     (void)hipSetDevice(split.front_device);
@@ -360,18 +360,18 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     return nullptr;
   }
   if (m->back_device_) {
-    auto back = rocm::Executor::Create(*m->back_device_, nullptr, exec,
-                                       error_msg);
+    auto back =
+        rocm::Executor::Create(*m->back_device_, nullptr, exec, error_msg);
     if (!back || !m->executor_->SetBack(std::move(back), error_msg))
       return nullptr;
-    std::fprintf(stderr,
-                 "layer split: layers 0-%u on device %d (%.1f GiB), layers "
-                 "%u-%u, head and MTP on device %d (%.1f GiB)\n",
-                 split.first_back - 1, split.front_device,
-                 static_cast<double>(m->device_->resident_bytes()) / (1 << 30),
-                 split.first_back, c.num_layers - 1, split.back_device,
-                 static_cast<double>(m->back_device_->resident_bytes()) /
-                     (1 << 30));
+    std::fprintf(
+        stderr,
+        "layer split: layers 0-%u on device %d (%.1f GiB), layers "
+        "%u-%u, head and MTP on device %d (%.1f GiB)\n",
+        split.first_back - 1, split.front_device,
+        static_cast<double>(m->device_->resident_bytes()) / (1 << 30),
+        split.first_back, c.num_layers - 1, split.back_device,
+        static_cast<double>(m->back_device_->resident_bytes()) / (1 << 30));
   }
   return m;
 }

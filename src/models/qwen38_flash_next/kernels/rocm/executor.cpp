@@ -4,11 +4,11 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
-#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -1123,7 +1123,8 @@ Session::KvSwapIn Session::SwapInKv(const std::string& file,
     return finish(KvSwapIn::kFailed);
   }
   if (PagedKvDebug())
-    std::fprintf(stderr, "[pagedkv] session=%p swapped in; device free %zu MiB\n",
+    std::fprintf(stderr,
+                 "[pagedkv] session=%p swapped in; device free %zu MiB\n",
                  static_cast<void*>(this), DeviceFreeMiB());
   return finish(KvSwapIn::kRestored);
 #endif
@@ -1265,8 +1266,9 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
   // would), and the K/V rows and raw indexer keys before it stay in place
   // because the ring holds top_k + max_batch rows.
   if (back_ != nullptr) {
-    AssignError(error_msg, "prefill checkpoints are not available when the "
-                           "layers are split across two devices");
+    AssignError(error_msg,
+                "prefill checkpoints are not available when the "
+                "layers are split across two devices");
     return nullptr;
   }
   if (source.owner_ != this || prefix == 0 || prefix > tokens.size() ||
@@ -1773,10 +1775,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // a Q8_0 down projection.
   const std::size_t first_owned =
       std::min<std::size_t>(model.slice().first, model.layers().size() - 1);
-  e->wide_mixer_ = c.hc_count == 4 && c.hidden_size % 32 == 0 &&
-                   !model.layers().empty() &&
-                   model.layers()[first_owned].hc_ffn.down.type ==
-                       GgmlType::kQ8_0;
+  e->wide_mixer_ =
+      c.hc_count == 4 && c.hidden_size % 32 == 0 && !model.layers().empty() &&
+      model.layers()[first_owned].hc_ffn.down.type == GgmlType::kQ8_0;
   if (NpuGemm* npu = model.npu(); npu != nullptr) {
     std::string npu_error;
     constexpr std::uint32_t kMaxGroups = 4;
@@ -1936,8 +1937,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
 bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
   decode_overlap_ = false;
   const auto& all_layers = model_->layers();
-  const std::span<const DeviceLayer> layers(
-      all_layers.data() + layer_begin(), layer_end() - layer_begin());
+  const std::span<const DeviceLayer> layers(all_layers.data() + layer_begin(),
+                                            layer_end() - layer_begin());
   // Only Q8_0 shared experts overlap (see Moe).
   if (std::none_of(layers.begin(), layers.end(), [](const DeviceLayer& l) {
         return l.shexp_gate.type == GgmlType::kQ8_0 &&
@@ -2001,8 +2002,7 @@ bool Executor::SetBack(std::unique_ptr<Executor> back, std::string* error_msg) {
   }
   const auto& c = config();
   if (layer_begin() != 0 || layer_end() >= c.num_layers ||
-      back->layer_begin() != layer_end() ||
-      back->layer_end() != c.num_layers ||
+      back->layer_begin() != layer_end() || back->layer_end() != c.num_layers ||
       back->options_.max_batch != options_.max_batch) {
     AssignError(error_msg, "the two executors do not cover the layers once");
     return false;
@@ -2457,16 +2457,15 @@ std::size_t Executor::DeferredScratchBytes() const {
   const auto conv = std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
   const auto state =
       std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
-  const auto ple =
-      HasPle() ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
+  const auto ple = HasPle() ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
   const auto mutable_bytes = (linear * (conv + state) + ple) * sizeof(float);
   // Slot 0 holds a pass's first in-pass checkpoint. A pass with more takes
   // the others only while it runs (ReleasePassCheckpointStorage).
   if (!checkpoint_storage_[0]) {
-    bytes +=
-        mutable_bytes + (model_->has_mtp() ? std::size_t{options_.max_speculative} *
-                                         c.HcDim() * sizeof(float)
-                                   : 0);
+    bytes += mutable_bytes + (model_->has_mtp()
+                                  ? std::size_t{options_.max_speculative} *
+                                        c.HcDim() * sizeof(float)
+                                  : 0);
   }
   // Rollback rows of a wide copy verification's later segments.
   const std::size_t wide_segments = max_copy_rows() / 8;
@@ -3156,7 +3155,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
     xn_half_ = false;
     xn_q8_ready_ = {};
     RmsNormRows(res, m.norm.f32(), s_.xn, n_tokens, c.HcDim(), c.hc_count,
-                c.rms_eps, stream_);    DebugStep("HcMix RmsNormRows", capturing_, m.norm.data);
+                c.rms_eps, stream_);
+    DebugStep("HcMix RmsNormRows", capturing_, m.norm.data);
   }
   const bool extras = n_tokens <= options_.max_batch &&
                       c.hidden_size <= model_->max_half_cols();
@@ -4091,13 +4091,12 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   // Create measured it to pay for its joins (decode_overlap_). The
   // intermediate 9-32-row route keeps its previous serial dispatch until it
   // is separately qualified. Rows are the total token rows, not sessions.
-  const bool overlap =
-      npu_shexp_groups != 0 ||
-      ((ExpertMatrixRows(n_tokens) ||
-        (decode_overlap_ && n_tokens <= kVecBatch)) &&
-       !last_only && l.shexp_gate.type == GgmlType::kQ8_0 &&
-       l.shexp_up.type == GgmlType::kQ8_0 &&
-       l.shexp_down.type == GgmlType::kQ8_0);
+  const bool overlap = npu_shexp_groups != 0 ||
+                       ((ExpertMatrixRows(n_tokens) ||
+                         (decode_overlap_ && n_tokens <= kVecBatch)) &&
+                        !last_only && l.shexp_gate.type == GgmlType::kQ8_0 &&
+                        l.shexp_up.type == GgmlType::kQ8_0 &&
+                        l.shexp_down.type == GgmlType::kQ8_0);
   const hipStream_t main = stream_;
   if (overlap) {
     if (!Check(hipEventRecord(side_start_, main), "side stream fork",
@@ -4545,8 +4544,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     return ForwardStage(session, tokens, n_logits, logits, mode, error_msg,
                         checkpoints, next);
   if (!checkpoints.empty() || session.back_ == nullptr) {
-    AssignError(error_msg, "prefill checkpoints are not available when the "
-                           "layers are split across two devices");
+    AssignError(error_msg,
+                "prefill checkpoints are not available when the "
+                "layers are split across two devices");
     return false;
   }
   // The front layers end by writing the residual rows to the back's pinned
@@ -4559,8 +4559,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                     checkpoints, next))
     return false;
   const auto t1 = std::chrono::steady_clock::now();
-  const bool ok = back_->Forward(*session.back_, tokens, n_logits, logits,
-                                 mode, error_msg, checkpoints, next);
+  const bool ok = back_->Forward(*session.back_, tokens, n_logits, logits, mode,
+                                 error_msg, checkpoints, next);
   if (profile && tokens.size() <= 8) {
     static double front_us = 0, back_us = 0;
     static unsigned count = 0;
@@ -4754,8 +4754,8 @@ bool Executor::ForwardStage(Session& session,
     return res_out_host_ == nullptr ||
            CopyPinned(s_.res, res_out_host_,
                       static_cast<std::size_t>(n) * c.HcDim() * sizeof(float),
-                      hipMemcpyDeviceToHost, stream_,
-                      "split residual download", error_msg);
+                      hipMemcpyDeviceToHost, stream_, "split residual download",
+                      error_msg);
   };
   // The prefix is already queued. Wait once before the suffix so recording
   // its graph can reuse these pinned rows while the eager pass executes.
@@ -4962,11 +4962,11 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                   c.hidden_size, c.hc_count, stream_);
       session.vision_input_.Inject(s_.res, start_pos, n, c.hidden_size,
                                    c.hc_count, stream_);
-    } else if (!CopyPinned(res_in_host_, s_.res,
-                           static_cast<std::size_t>(n) * c.HcDim() *
-                               sizeof(float),
-                           hipMemcpyHostToDevice, stream_,
-                           "split residual upload", error_msg)) {
+    } else if (!CopyPinned(
+                   res_in_host_, s_.res,
+                   static_cast<std::size_t>(n) * c.HcDim() * sizeof(float),
+                   hipMemcpyHostToDevice, stream_, "split residual upload",
+                   error_msg)) {
       return false;
     }
   }
@@ -4977,7 +4977,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
   bool normed = false;  ///< xn holds the next mixer's grouped norm of res
   // GUFO_DEBUG_LAYER_ERRORS=1 drains the device after each step of each layer
   // of an eager pass and reports the first step that left an error behind.
-  static const bool debug_layers = std::getenv("GUFO_DEBUG_LAYER_ERRORS") != nullptr;
+  static const bool debug_layers =
+      std::getenv("GUFO_DEBUG_LAYER_ERRORS") != nullptr;
   const auto check_step = [&](const char* what, std::uint32_t layer) {
     if (!debug_layers || capturing_)
       return;
@@ -4986,7 +4987,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     if (drained != hipSuccess || last != hipSuccess) {
       int dev = -1;
       (void)hipGetDevice(&dev);
-      std::fprintf(stderr, "[layer-debug] layer %u after %s on device %d: %s / %s\n",
+      std::fprintf(stderr,
+                   "[layer-debug] layer %u after %s on device %d: %s / %s\n",
                    layer, what, dev, hipGetErrorString(drained),
                    hipGetErrorString(last));
     }
@@ -5184,11 +5186,10 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     }
     check_step("head projection", end_layer);
     if (download_logits &&
-        !CopyPinned(s_.logits, logits_host_,
-                    static_cast<std::size_t>(n_logits) * c.vocab_size *
-                        sizeof(float),
-                    hipMemcpyDeviceToHost, stream_, "logits download",
-                    error_msg)) {
+        !CopyPinned(
+            s_.logits, logits_host_,
+            static_cast<std::size_t>(n_logits) * c.vocab_size * sizeof(float),
+            hipMemcpyDeviceToHost, stream_, "logits download", error_msg)) {
       return false;
     }
   }
@@ -6171,8 +6172,9 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
                             std::shared_ptr<SnapshotState>* deferred,
                             std::shared_ptr<void> storage) const {
   if (back_ != nullptr) {
-    AssignError(error_msg, "snapshots are not available when the layers are "
-                           "split across two devices");
+    AssignError(error_msg,
+                "snapshots are not available when the layers are "
+                "split across two devices");
     return false;
   }
   if (session.owner_ != this) {
@@ -6348,8 +6350,9 @@ bool Executor::RestoreSnapshot(Session& session,
                                std::uint32_t next_drafts,
                                const SnapshotState* deferred) const {
   if (back_ != nullptr) {
-    AssignError(error_msg, "snapshots are not available when the layers are "
-                           "split across two devices");
+    AssignError(error_msg,
+                "snapshots are not available when the layers are "
+                "split across two devices");
     return false;
   }
   if (session.owner_ != this) {
