@@ -293,7 +293,9 @@ fi
 NAME=${NAME:-gufo-port}
 if [ $STOP = 1 ]; then podman rm -f "$NAME"; rc=$?; [ "$NPU" = 1 ] && [ -z "${NPU_POWER_DONE:-}" ] && npu_release; exit $rc; fi
 
-PROFILE=${PROFILE:-preempt-partial}
+# Paged KV and preemption exist only in the Flash-Next engine, and were built for the iGPU's unified memory: the R9700
+# server defaults to `plain` (name another profile to try it).
+if [ "$GPU" = r9700 ]; then PROFILE=${PROFILE:-plain}; else PROFILE=${PROFILE:-preempt-partial}; fi
 case "${IDLE_SPILL_S:-0}" in
   *[!0-9]*) echo "bad IDLE_SPILL_S: $IDLE_SPILL_S (seconds, e.g. 300)" >&2; exit 2 ;;
 esac
@@ -325,7 +327,8 @@ case "$CONTEXT" in
   *[!0-9]*) echo "bad CONTEXT: $CONTEXT (use a token count, or a number of thousands like 400 or 400k)" >&2; exit 2 ;;
   *) [ "$CONTEXT" -gt 0 ] && [ "$CONTEXT" -lt 1000 ] && CONTEXT=$((CONTEXT * 1000)) ;;
 esac
-SESSIONS=${SESSIONS:-3}
+# The R9700 has 32 GiB: the 27B's weights take 16.5 and one 131k session about 10.5 (admission refuses more).
+if [ "$GPU" = r9700 ]; then SESSIONS=${SESSIONS:-1}; else SESSIONS=${SESSIONS:-3}; fi
 if [ -z "${SERVED_NAME:-}" ]; then
   # name carries the context so clients and logs show what this server was started with: 131072 -> 128k, 400000 -> 400k
   c=$CONTEXT; [ "$c" = 0 ] && c=262144
