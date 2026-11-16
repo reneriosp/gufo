@@ -101,7 +101,7 @@ using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
-  return ::gufo::ext::wmma::F16(a, b, c);
+  return ::gufo::ext::wmma::F16Dup(a, b, c);
 }
 
 // A fragment is 16 contiguous halves = 32 bytes. Reading it element by element

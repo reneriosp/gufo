@@ -310,7 +310,7 @@ __global__ __launch_bounds__(256) void FusedAttention(
         const Fragment b = kr < count
                                ? LoadRow(k + std::size_t{kr} * kHeadDim, d)
                                : Fragment{};
-        dot = ::gufo::ext::wmma::Bf16(a, b, dot);
+        dot = ::gufo::ext::wmma::Bf16Dup(a, b, dot);
       }
 #pragma unroll
       for (unsigned i = 0; i < 8; ++i) {

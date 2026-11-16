@@ -133,7 +133,7 @@ __device__ __forceinline__ WmmaQuantAccumulator<WaveSize> WmmaQuant(
                                                       true);
 #endif
   } else {
-    return ::gufo::ext::wmma::Iu8<true>(a, b, c);
+    return ::gufo::ext::wmma::Iu8Dup<true>(a, b, c);
   }
 }
 // Both wave sizes preserve every K32 accumulator update, including the affine

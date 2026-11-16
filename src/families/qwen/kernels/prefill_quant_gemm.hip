@@ -388,7 +388,7 @@ __device__ __forceinline__ void BlockedSwiGluQuantEpilogue(
 template<bool SubOpsel>
 __device__ __forceinline__ int32x8_t Wmma_16x16x16_iu8(int32x4_t a, int32x4_t b,
                                                        int32x8_t c) {
-  return ::gufo::ext::wmma::Iu8<SubOpsel>(a, b, c);
+  return ::gufo::ext::wmma::Iu8Dup<SubOpsel>(a, b, c);
 }
 
 // Two-dimensionally blocked W8A8 WMMA GEMM (opt-c163-blocked-w8a8).

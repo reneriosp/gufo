@@ -97,6 +97,23 @@ __device__ __forceinline__ V8 FragHalfB(const V16& fragment) {
   }
   return __builtin_bit_cast(V8, half);
 }
+
+/// For operands that hold the same data in both half-waves (every kernel that
+/// loads a fragment by `lane % 16`): each lane simply keeps its own half, with
+/// no cross-lane traffic. Wrong for kernels that park other data in the lanes
+/// gfx11 does not read; those use FragHalfA / FragHalfB.
+template <typename V8, typename V16>
+__device__ __forceinline__ V8 FragHalfOwn(const V16& fragment) {
+  static_assert(sizeof(V16) == 32 && sizeof(V8) == 16);
+  using U8 = __attribute__((ext_vector_type(8))) unsigned;
+  using U4 = __attribute__((ext_vector_type(4))) unsigned;
+  const U8 words = __builtin_bit_cast(U8, fragment);
+  const bool upper = (__lane_id() & 16) != 0;
+  U4 half;
+#pragma unroll
+  for (int q = 0; q < 4; ++q) half[q] = upper ? words[4 + q] : words[q];
+  return __builtin_bit_cast(V8, half);
+}
 #endif
 
 /// C += A * B, F16 inputs, F32 accumulate. A and B are any 32-byte fragment
@@ -159,6 +176,49 @@ __device__ __forceinline__ Acc Iu8(const Int4& a, const Int4& b, const Acc& c) {
                                                           Clamp);
 #else
   return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, Clamp);
+#endif
+}
+
+// Variants for kernels whose A and B hold the same data in both half-waves
+// (fragments loaded by lane % 16): identical results on gfx11, and on gfx12
+// no cross-lane permutes.
+
+template <typename V16, typename Acc>
+__device__ __forceinline__ Acc F16Dup(const V16& a, const V16& b,
+                                      const Acc& c) {
+#if defined(__GFX12__)
+  using V8 = __attribute__((ext_vector_type(8))) _Float16;
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+      FragHalfOwn<V8>(a), FragHalfOwn<V8>(b), c);
+#else
+  return F16(a, b, c);
+#endif
+}
+
+template <typename V16, typename Acc>
+__device__ __forceinline__ Acc Bf16Dup(const V16& a, const V16& b,
+                                       const Acc& c) {
+#if defined(__GFX12__)
+  using V8 = __attribute__((ext_vector_type(8))) short;
+  return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+      FragHalfOwn<V8>(a), FragHalfOwn<V8>(b), c);
+#else
+  return Bf16(a, b, c);
+#endif
+}
+
+template <bool Clamp, typename Int4, typename Acc>
+__device__ __forceinline__ Acc Iu8Dup(const Int4& a, const Int4& b,
+                                      const Acc& c) {
+#if defined(__GFX12__)
+  using Int2 = __attribute__((__vector_size__(2 * sizeof(int)))) int;
+  const bool upper = (__lane_id() & 16) != 0;
+  const Int2 a2 = upper ? Int2{a[2], a[3]} : Int2{a[0], a[1]};
+  const Int2 b2 = upper ? Int2{b[2], b[3]} : Int2{b[0], b[1]};
+  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a2, true, b2, c,
+                                                          Clamp);
+#else
+  return Iu8<Clamp>(a, b, c);
 #endif
 }
 

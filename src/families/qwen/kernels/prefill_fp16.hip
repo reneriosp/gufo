@@ -19,7 +19,7 @@ using v16bf = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 __device__ __forceinline__ v8f WmmaHalf(v16bf a, v16bf b, v8f c) {
-  return ::gufo::ext::wmma::F16(a, b, c);
+  return ::gufo::ext::wmma::F16Dup(a, b, c);
 }
 
 // Permute 16-byte halves and the LDS row to avoid repeated bank conflicts.
