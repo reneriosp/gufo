@@ -2548,6 +2548,11 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
   if (!dynamic_yarn_ || factor == s.yarn_factor_) {
     return true;
   }
+  ScopedDevice device_scope(device());
+  // A layer split: the back's layers, draft block and rope constants follow.
+  if (back_ != nullptr &&
+      (s.back_ == nullptr || !back_->SetYarnFactor(*s.back_, factor, error_msg)))
+    return false;
   const Config& c = config();
   YarnRope to{};
   if (factor != 1.0F) {
@@ -2615,6 +2620,8 @@ void Executor::CopyNativeKeys(const Session& s, const __half* rows,
 void Executor::AdoptYarnFactor(Session& s, float factor) {
   if (!dynamic_yarn_)
     return;
+  if (back_ != nullptr && s.back_ != nullptr)
+    back_->AdoptYarnFactor(*s.back_, factor);
   const Config& c = config();
   YarnRope rope{};
   if (factor != 1.0F) {
@@ -6872,10 +6879,26 @@ bool Executor::MtpForward(Session& session,
                           std::int32_t hidden_row, MtpOutput output,
                           std::string* error_msg,
                           const float* hidden_source) const {
-  if (back_ != nullptr && hidden_source == nullptr)
-    return session.back_ != nullptr &&
-           back_->MtpForward(*session.back_, tokens, hidden_row, output,
-                             error_msg, hidden_source);
+  if (back_ != nullptr && hidden_source == nullptr) {
+    static const bool profile = std::getenv("GUFO_SPLIT_PROFILE") != nullptr;
+    const auto start = std::chrono::steady_clock::now();
+    const bool ok = session.back_ != nullptr &&
+                    back_->MtpForward(*session.back_, tokens, hidden_row,
+                                      output, error_msg, hidden_source);
+    if (profile && tokens.size() <= 8) {
+      static double total_us = 0;
+      static unsigned count = 0;
+      total_us += std::chrono::duration<double, std::micro>(
+                      std::chrono::steady_clock::now() - start)
+                      .count();
+      if (++count % 500 == 0) {
+        std::fprintf(stderr, "[split-profile] %u draft steps: %.0f us each\n",
+                     count, total_us / 500);
+        total_us = 0;
+      }
+    }
+    return ok;
+  }
   ScopedDevice device_scope(device());
   DropReadyQ8();
   const auto n = static_cast<std::uint32_t>(tokens.size());
