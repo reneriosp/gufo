@@ -1,3 +1,5 @@
+#include <gufo/ext/hip_wmma.hpp>
+
 #include "qfn_mmq_prelude.h"
 namespace qfn_mmq {
 #include "mmvq.hpp"
@@ -148,16 +150,7 @@ __device__ __forceinline__ int AccRowQ8(int i, int half) {
 template <bool Clamp, typename Int4, typename Int8>
 __device__ __forceinline__ Int8 WmmaIu8(const Int4& a, const Int4& b,
                                         const Int8& c) {
-#if defined(__GFX12__)
-  using Int2 = __attribute__((__vector_size__(2 * sizeof(int)))) int;
-  const bool upper = (__lane_id() & 16) != 0;
-  const Int2 a2 = upper ? Int2{a[2], a[3]} : Int2{a[0], a[1]};
-  const Int2 b2 = upper ? Int2{b[2], b[3]} : Int2{b[0], b[1]};
-  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a2, true, b2, c,
-                                                          Clamp);
-#else
-  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, Clamp);
-#endif
+  return ::gufo::ext::wmma::Iu8<Clamp>(a, b, c);
 }
 
 // Integer matrix products reuse each Q8 weight across up to 48 inputs.

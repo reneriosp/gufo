@@ -2719,23 +2719,8 @@ using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 // k = 8h..8h + 7) and accumulator element i is row 8h + i. The kernels stage
 // gfx11 fragments; on gfx12 each lane keeps its half of the k values, and
 // AccRow / AccPos give the row an accumulator element holds.
-#if defined(__GFX12__)
-using v8h_frag = __attribute__((ext_vector_type(8))) _Float16;
-using v8s_frag = __attribute__((ext_vector_type(8))) short;
-using u32x4_frag = __attribute__((ext_vector_type(4))) unsigned;
-
-/// This lane's half of a 16-element fragment (k 8h..8h + 7).
-template <typename V16, typename V8>
-__device__ __forceinline__ V8 FragHalf(V16 f) {
-  static_assert(sizeof(V16) == 32 && sizeof(V8) == 16);
-  const auto w = __builtin_bit_cast(
-      __attribute__((ext_vector_type(8))) unsigned, f);
-  const u32x4_frag lo = {w[0], w[1], w[2], w[3]};
-  const u32x4_frag hi = {w[4], w[5], w[6], w[7]};
-  return __builtin_bit_cast(V8, (__lane_id() & 16) != 0 ? hi : lo);
-}
-#endif
-
+// (The operand emulation, including which lanes gfx11 really reads, is in
+// <gufo/ext/hip_wmma.hpp>.)
 __device__ __host__ constexpr std::uint32_t AccRow(std::uint32_t i,
                                                    std::uint32_t half) {
 #if defined(__GFX12__)
@@ -2755,24 +2740,13 @@ __device__ __host__ constexpr std::uint32_t AccPos(std::uint32_t row) {
 }
 
 __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
-#if defined(__GFX12__)
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
-      FragHalf<v16h, v8h_frag>(a), FragHalf<v16h, v8h_frag>(b), c);
-#else
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
-#endif
+  return ::gufo::ext::wmma::F16(a, b, c);
 }
 
 using v16bf = __attribute__((ext_vector_type(16))) short;
 
 __device__ __forceinline__ v8f WmmaBf16(v16h a, v16h b, v8f c) {
-#if defined(__GFX12__)
-  return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
-      FragHalf<v16h, v8s_frag>(a), FragHalf<v16h, v8s_frag>(b), c);
-#else
-  return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
-      __builtin_bit_cast(v16bf, a), __builtin_bit_cast(v16bf, b), c);
-#endif
+  return ::gufo::ext::wmma::Bf16(a, b, c);
 }
 
 // Keep indexer queries in F32: narrowing them before ranking can swap blocks
@@ -4980,17 +4954,7 @@ using int32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
 
 __device__ __forceinline__ int32x8_t WmmaI8(int32x4_t a, int32x4_t b,
                                             int32x8_t c) {
-#if defined(__GFX12__)
-  // This lane's half of the sixteen k bytes (see Wmma above).
-  using int32x2_t = __attribute__((__vector_size__(2 * sizeof(int)))) int;
-  const bool upper = (__lane_id() & 16) != 0;
-  const int32x2_t a2 = upper ? int32x2_t{a[2], a[3]} : int32x2_t{a[0], a[1]};
-  const int32x2_t b2 = upper ? int32x2_t{b[2], b[3]} : int32x2_t{b[0], b[1]};
-  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a2, true, b2, c,
-                                                          true);
-#else
-  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, true);
-#endif
+  return ::gufo::ext::wmma::Iu8<true>(a, b, c);
 }
 
 /// Four elements per lane, eight lanes per 32-wide K block, four blocks per
@@ -6496,6 +6460,25 @@ __launch_bounds__(256) __global__
   for (int j = 0; j < kTokTiles; ++j) {
     if (j >= live_tok_tiles)
       continue;
+#if defined(__GFX12__)
+    // gfx12: gate rows 0-7 are accumulator i of half-wave 0 and the matching
+    // up rows 8-15 accumulator i of half-wave 1, so a pair is split across
+    // lane l and lane l + 16. Each lane takes its partner's value and the
+    // half-waves store four outputs each; the arithmetic is the same.
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+      const float other = XorLane(acc[j][l], 16);
+      const float gate = half_id == 0 ? acc[j][l] : other;
+      const float up = half_id == 0 ? other : acc[j][l];
+      float product = up * gate;
+      asm volatile("" : "+v"(product));
+      float value = product * SigmoidF(gate);
+      asm volatile("" : "+v"(value));
+      if ((l >> 2) == half_id)
+        scratch[(j * 16 + sub_lane) * kPairStride + wave_id * 8 + l] =
+            __float2half(value);
+    }
+#else
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
       float product = acc[j][l + 4] * acc[j][l];
@@ -6505,6 +6488,7 @@ __launch_bounds__(256) __global__
       scratch[(j * 16 + sub_lane) * kPairStride + wave_id * 8 + 2 * l +
               half_id] = __float2half(value);
     }
+#endif
   }
   __syncthreads();
 #pragma unroll
@@ -8162,7 +8146,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
 #pragma unroll
             for (int l = 0; l < 8; ++l) {
               const unsigned row =
-                  (wave_row * kWaveRowTiles + i) * 16 + 2 * l + half_id;
+                  (wave_row * kWaveRowTiles + i) * 16 + AccRow(l, half_id);
               gates[(row % 4) * kPlane + sub_lane * kStreamStride + row / 4] =
                   acc[i][j][l];
             }
@@ -8261,8 +8245,8 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
         // scratch[token][row], with 32 output rows per token.
 #pragma unroll
         for (int l = 0; l < 8; ++l) {
-          tile_scratch[((sub_lane + group * 16) * kOutputStride) + (2 * l) +
-                       half_id] = acc[i][j + group][l];
+          tile_scratch[((sub_lane + group * 16) * kOutputStride) +
+                       AccRow(l, half_id)] = acc[i][j + group][l];
           tile_scratch[((sub_lane + group * 16) * kOutputStride) + 16 +
                        AccRow(l, half_id)] = acc[i + 1][j + group][l];
         }

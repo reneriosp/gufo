@@ -392,6 +392,8 @@ if [ $DETACH = 1 ]; then set -- "$@" -d; else set -- "$@" --rm; fi
 [ -n "${PRESSURE_RELEASE_MIB:-}" ] && set -- "$@" -e "GUFO_PAGED_KV_PRESSURE_RELEASE_MIB=$PRESSURE_RELEASE_MIB"
 [ "${PREFILL_SERIAL:-0}" = 1 ] && set -- "$@" -e GUFO_PREFILL_SERIAL=1
 [ -n "${PAGED_DEBUG:-}" ] && set -- "$@" -e "GUFO_PAGED_KV_DEBUG=$PAGED_DEBUG"
+# GFX12_WAVE64=1: let the wave64 matrix kernels run on gfx12 (they are not ported and trap there)
+[ -n "${GFX12_WAVE64:-}" ] && set -- "$@" -e "GUFO_GFX12_WAVE64=$GFX12_WAVE64"
 [ -n "${PREEMPT_PARTIAL_MAX_SHARE:-}" ] && set -- "$@" -e "GUFO_PAGED_KV_PREEMPT_PARTIAL_MAX_SHARE=$PREEMPT_PARTIAL_MAX_SHARE"
 for v in SMALL_TOKENS MEDIUM_TOKENS SMALL_AFTER_MS AFTER_MS AGING_MS MARGIN MAX_PER_SESSION MAX_PAUSED_S \
          IMMUNE_GRACE_MS FINISH_SOON_MS MAX_PER_MIN MAX_VICTIMS WAIT_SMALL_MS WAIT_MEDIUM_MS WAIT_BIG_MS \
