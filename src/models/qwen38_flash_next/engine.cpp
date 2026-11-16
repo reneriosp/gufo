@@ -347,6 +347,19 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   }
   rocm::Executor::Options exec;
   exec.max_batch = m->PrefillThroughCapacity();
+  if (split.valid) {
+    // One pass holds at most this many rows in scratch (on both devices); a
+    // larger chunk runs as several overlapping passes (Executor::Forward).
+    // GUFO_SPLIT_PASS_ROWS overrides it.
+    std::uint32_t pass = kDefaultPrefillChunkTokens + kPrefillTailTokens;
+    if (const char* v = std::getenv("GUFO_SPLIT_PASS_ROWS");
+        v != nullptr && std::atoi(v) >= 1024)
+      pass = static_cast<std::uint32_t>(std::atoi(v));
+    if (pass < exec.max_batch) {
+      exec.pipeline_rows = exec.max_batch;
+      exec.max_batch = pass;
+    }
+  }
   exec.max_logit_rows =
       m->mtp_weights_
           ? static_cast<std::uint32_t>(std::min<std::uint64_t>(

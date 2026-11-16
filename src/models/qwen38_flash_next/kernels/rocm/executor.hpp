@@ -342,6 +342,11 @@ public:
     /// Largest session context. Zero selects the native context; values
     /// above it require YaRN (Config::MaxContextLength()).
     std::uint32_t max_context{0};
+    /// Layer split only: rows a prefill Forward of the front executor may
+    /// take. Larger than max_batch (the rows one pass holds in scratch), it
+    /// runs as several passes whose back halves overlap the next front
+    /// pass. Zero: max_batch.
+    std::uint32_t pipeline_rows{0};
   };
 
   ~Executor();
@@ -653,7 +658,8 @@ public:
     return model_->config();
   }
   [[nodiscard]] std::uint32_t max_batch() const noexcept {
-    return options_.max_batch;
+    return back_ != nullptr ? std::max(options_.max_batch, pipeline_rows_)
+                            : options_.max_batch;
   }
   [[nodiscard]] std::uint32_t max_speculative() const noexcept {
     return options_.max_speculative;
@@ -670,8 +676,14 @@ private:
   Executor* back_{nullptr};
   /// Pinned residual rows the front's last layer writes and the back's first
   /// layer reads ([max_batch][hc_dim] floats). Allocated by the back.
-  float* res_in_host_{nullptr};
-  float* res_out_host_{nullptr};  ///< front: the back's res_in_host_
+  mutable float* res_in_host_{nullptr};
+  float* split_res_[2]{nullptr, nullptr};  ///< alternating residual buffers
+  std::uint32_t pipeline_rows_{0};
+  bool ForwardPipelined(Session& session, std::span<const std::int32_t> tokens,
+                        std::uint32_t n_logits, float* logits,
+                        std::string* error_msg,
+                        std::span<const std::int32_t> next) const;
+  mutable float* res_out_host_{nullptr};
   [[nodiscard]] std::uint32_t layer_begin() const noexcept {
     return std::min(model_->slice().first, config().num_layers);
   }

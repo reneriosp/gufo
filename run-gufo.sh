@@ -31,6 +31,7 @@
 #           alone [measured], prefill level. The iGPU server's name and port; profile plain, 1 session, no NPU. The
 #           RAM prefix cache works (state of both halves is captured and restored); more sessions (-j) decode one
 #           after the other. Not available: NPU, paged KV, preemption, disk cache, prefill checkpoints.
+#           Prefill chunks are 16384 rows (SPLIT_PREFILL_CHUNK) run as passes of 4224 whose halves overlap.
 #           SPLIT_LAYER=N (first layer on the R9700), SPLIT_RESERVE_MIB (R9700 memory kept free, default 6400 plus the
 #           sessions' K/V), SPLIT_BACK_MIB (cap on the R9700's layer weights), SPLIT_PROFILE=1 (time of each half),
 #           DEBUG_LAYER_ERRORS=1, CONTAINER_ENV="A=1 B=2" (extra server environment).
@@ -407,6 +408,8 @@ if [ -n "$GPU_DEVICE" ] && [ "$GPU_DEVICE" != all ]; then
     split_idx=$(hip_index_of 120001) || { echo "--gpu split: no R9700 found" >&2; exit 1; }
     set -- "$@" -e "HIP_VISIBLE_DEVICES=$GPU_DEVICE,$split_idx" -e GUFO_SPLIT_DEVICE=1
     [ "${VISION_GPU:-same}" = r9700 ] && set -- "$@" -e GUFO_VISION_DEVICE=1
+    # Chunks of 4 passes: the front half of a pass overlaps the back half of the one before.
+    set -- "$@" -e "GUFO_PREFILL_CHUNK=${SPLIT_PREFILL_CHUNK:-16384}"
     for v in SPLIT_LAYER SPLIT_BACK_MIB SPLIT_RESERVE_MIB SPLIT_PROFILE DEBUG_LAYER_ERRORS; do
       eval "val=\${$v:-}"
       [ -n "$val" ] && set -- "$@" -e "GUFO_$v=$val"

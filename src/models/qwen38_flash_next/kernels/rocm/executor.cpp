@@ -6,6 +6,8 @@
 #include <bit>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -1663,6 +1665,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->ngram_ = ngram;
   e->options_ = options;
   e->options_.max_batch = std::max<std::uint32_t>(1, options.max_batch);
+  e->pipeline_rows_ = options.pipeline_rows;
   e->options_.max_logit_rows = std::clamp<std::uint32_t>(
       options.max_logit_rows, 1, e->options_.max_batch);
   e->options_.max_speculative = std::clamp<std::uint32_t>(
@@ -2020,16 +2023,20 @@ bool Executor::SetBack(std::unique_ptr<Executor> back, std::string* error_msg) {
   }
   // The residual rows travel through pinned host memory both devices map.
   ScopedDevice device_scope(back->device());
-  void* pinned = nullptr;
-  if (!Check(back->host_allocations_.Allocate(
-                 &pinned,
-                 std::size_t{options_.max_batch} * c.HcDim() * sizeof(float),
-                 hipHostMallocPortable | hipHostMallocMapped |
-                     hipHostMallocCoherent),
-             "pinned split residual buffer", error_msg))
-    return false;
-  back->res_in_host_ = static_cast<float*>(pinned);
-  res_out_host_ = static_cast<float*>(pinned);
+  // Two buffers: a pipelined prefill fills one while the back reads the other.
+  for (auto& buffer : split_res_) {
+    void* pinned = nullptr;
+    if (!Check(back->host_allocations_.Allocate(
+                   &pinned,
+                   std::size_t{options_.max_batch} * c.HcDim() * sizeof(float),
+                   hipHostMallocPortable | hipHostMallocMapped |
+                       hipHostMallocCoherent),
+               "pinned split residual buffer", error_msg))
+      return false;
+    buffer = static_cast<float*>(pinned);
+  }
+  back->res_in_host_ = split_res_[0];
+  res_out_host_ = split_res_[0];
   back_owner_ = std::move(back);
   back_ = back_owner_.get();
   return true;
@@ -4557,6 +4564,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   if (back_ == nullptr)
     return ForwardStage(session, tokens, n_logits, logits, mode, error_msg,
                         checkpoints, next);
+  if (tokens.size() > options_.max_batch && checkpoints.empty() &&
+      mode == ForwardMode::kPrefill && tokens.size() <= max_batch())
+    return ForwardPipelined(session, tokens, n_logits, logits, error_msg, next);
   if (!checkpoints.empty() || session.back_ == nullptr) {
     AssignError(error_msg,
                 "prefill checkpoints are not available when the "
@@ -4575,6 +4585,13 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   const auto t1 = std::chrono::steady_clock::now();
   const bool ok = back_->Forward(*session.back_, tokens, n_logits, logits, mode,
                                  error_msg, checkpoints, next);
+  if (profile && tokens.size() >= 1000) {
+    const auto t2 = std::chrono::steady_clock::now();
+    std::fprintf(stderr, "[split-profile] prefill %zu rows: front %.0f ms, back %.0f ms\n",
+                 tokens.size(),
+                 std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                 std::chrono::duration<double, std::milli>(t2 - t1).count());
+  }
   if (profile && tokens.size() <= 8) {
     static double front_us = 0, back_us = 0;
     static unsigned count = 0;
@@ -4589,6 +4606,170 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       front_us = back_us = 0;
     }
   }
+  return ok;
+}
+
+/// A prefill of more rows than one pass holds, on a layer split: the rows run
+/// as passes of at most max_batch rows. The front half of each pass runs on
+/// this thread while a worker runs the back half of the previous one, so the
+/// two devices work at the same time; the passes and the draft catch-up
+/// between them are exactly what the engine does between chunks.
+bool Executor::ForwardPipelined(Session& session,
+                                std::span<const std::int32_t> tokens,
+                                std::uint32_t n_logits, float* logits,
+                                std::string* error_msg,
+                                std::span<const std::int32_t> next) const {
+  const auto& c = config();
+  const std::size_t n = tokens.size();
+  const std::size_t limit = options_.max_batch;
+  const std::size_t ratio = std::max<std::uint32_t>(1, c.compress_ratio);
+  const std::size_t parts = (n + limit - 1) / limit;
+  const std::size_t base = (n / parts + ratio - 1) / ratio * ratio;
+  std::vector<std::size_t> first(parts + 1, 0);
+  for (std::size_t j = 0; j < parts; ++j)
+    first[j + 1] = std::min(n, first[j] + base);
+  if (first[parts] != n || n - first[parts - 1] < 96 || session.back_ == nullptr) {
+    AssignError(error_msg, "cannot split this prefill into passes");
+    return false;
+  }
+  // The cache hooks run on this thread, once for the whole span; the passes
+  // below must not call them from the worker.
+  Session& back_session = *session.back_;
+  ContinuationHooks* hooks = session.continuation_hooks_;
+  if (hooks != nullptr) {
+    const auto end = session.position_ + static_cast<std::uint32_t>(n);
+    hooks->BeforeWrite(false, session.position_, end, session.blocks_,
+                       end > c.indexer_top_k ? end / c.compress_ratio
+                                             : session.blocks_);
+    if (back_session.mtp_enabled_) {
+      const auto at = back_session.mtp_.position;
+      const auto to = at + static_cast<std::uint32_t>(n);
+      hooks->BeforeWrite(true, at, to, back_session.mtp_.blocks,
+                         to > c.indexer_top_k ? to / c.compress_ratio
+                                              : back_session.mtp_.blocks);
+    }
+  }
+  struct HooksOff {
+    Session& front;
+    Session& back;
+    ContinuationHooks* saved;
+    HooksOff(Session& f, Session& b) : front(f), back(b), saved(f.continuation_hooks_) {
+      front.continuation_hooks_ = nullptr;
+      back.continuation_hooks_ = nullptr;
+    }
+    ~HooksOff() {
+      front.continuation_hooks_ = saved;
+      back.continuation_hooks_ = saved;
+    }
+  } hooks_off(session, back_session);
+
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::size_t submitted = 0;
+  std::size_t finished = 0;
+  bool stop = false;
+  std::string worker_error;
+  const auto run_back = [&](std::size_t j) {
+    const auto rows = tokens.subspan(first[j], first[j + 1] - first[j]);
+    const bool last = j + 1 == parts;
+    std::string error;
+    back_->res_in_host_ = split_res_[j & 1];
+    const auto following =
+        last ? next
+             : tokens.subspan(first[j + 1],
+                              std::min<std::size_t>(first[j + 2 > parts ? parts : j + 2] -
+                                                        first[j + 1],
+                                                    options_.max_batch));
+    bool ok = back_->Forward(back_session, rows, last ? n_logits : 0,
+                             last ? logits : nullptr, ForwardMode::kPrefill,
+                             &error, {}, following);
+    // Between passes the engine feeds the draft block the token that starts
+    // the next one, from the hidden row the pass kept.
+    if (ok && !last && back_session.mtp_enabled_) {
+      const auto kept = static_cast<std::int32_t>(
+          std::min<std::size_t>(rows.size(), options_.max_speculative));
+      ok = back_->MtpForward(back_session, tokens.subspan(first[j + 1], 1),
+                             kept - 1, {.kv_only = true}, &error);
+    }
+    if (!ok)
+      worker_error = error.empty() ? "back half of a prefill pass failed" : error;
+    return ok;
+  };
+  std::thread worker([&] {
+    for (std::size_t j = 0; j < parts; ++j) {
+      {
+        std::unique_lock lock(mutex);
+        changed.wait(lock, [&] { return submitted > j || stop; });
+        if (stop)
+          break;
+      }
+      bool ok = false;
+      try {
+        ok = worker_error.empty() && run_back(j);
+      } catch (const std::exception& e) {
+        worker_error = e.what();
+      }
+      {
+        const std::lock_guard lock(mutex);
+        if (!ok)
+          stop = true;
+        finished = j + 1;
+      }
+      changed.notify_all();
+    }
+  });
+  bool ok = true;
+  for (std::size_t j = 0; j < parts && ok; ++j) {
+    {
+      // Buffer j & 1 was last read by pass j - 2's back half.
+      std::unique_lock lock(mutex);
+      changed.wait(lock, [&] { return finished + 2 > j || stop; });
+      if (stop) {
+        ok = false;
+        break;
+      }
+    }
+    res_out_host_ = split_res_[j & 1];
+    const auto rows = tokens.subspan(first[j], first[j + 1] - first[j]);
+    const auto following =
+        j + 1 == parts
+            ? next
+            : tokens.subspan(first[j + 1],
+                             std::min<std::size_t>(first[std::min(j + 2, parts)] -
+                                                       first[j + 1],
+                                                   options_.max_batch));
+    try {
+      ok = ForwardStage(session, rows, 0, nullptr, ForwardMode::kPrefill,
+                        error_msg, {}, following);
+    } catch (...) {
+      const std::lock_guard lock(mutex);
+      stop = true;
+      changed.notify_all();
+      worker.join();
+      res_out_host_ = split_res_[0];
+      throw;
+    }
+    {
+      const std::lock_guard lock(mutex);
+      submitted = j + 1;
+    }
+    changed.notify_all();
+  }
+  {
+    std::unique_lock lock(mutex);
+    if (!ok)
+      stop = true;
+    else
+      changed.wait(lock, [&] { return finished == parts || stop; });
+  }
+  changed.notify_all();
+  worker.join();
+  res_out_host_ = split_res_[0];
+  back_->res_in_host_ = split_res_[0];
+  if (ok && !worker_error.empty())
+    ok = false;
+  if (!worker_error.empty())
+    AssignError(error_msg, worker_error);
   return ok;
 }
 
