@@ -1480,11 +1480,13 @@ void TestShortArrivalBehindWaitingPrefill() {
          "three independent requests preserve their outputs");
   const auto events = control->Events();
   const auto second_start = EventIndex(events, EventKind::kPrefill, 2);
-  Expect(events[second_start].count == 2,
-         "a long peer gets bounded work ahead of a waiting short request");
-  Expect(second_start < EventIndex(events, EventKind::kPrefill, 3) &&
-             EventIndex(events, EventKind::kAdvance, 3) <
-                 EventIndex(events, EventKind::kPrefill, 1, 1),
+  // Fork policy (sched/policy.cpp): a prompt that one pass finishes goes ahead
+  // of longer peers, so the short request runs before the long peer starts
+  // (upstream gives the long peer one bounded turn first).
+  Expect(EventIndex(events, EventKind::kPrefill, 3) < second_start,
+         "a short request goes ahead of a waiting long peer");
+  Expect(EventIndex(events, EventKind::kAdvance, 3) <
+             EventIndex(events, EventKind::kPrefill, 1, 1),
          "the short newcomer gets its first token without repeating the round");
 }
 
@@ -1722,7 +1724,7 @@ void TestYieldGivesDecodersSeveralRoundsByDefault() {
   control->scheduling =
       gufo::ext::TextSchedulingProfile{.pass_tokens = 4, .max_layer_groups = 3};
   control->block_advance_label = 1;
-  auto scheduler = MakeScheduler(control, 2);
+  auto scheduler = MakeScheduler(control, 2, 1);
 
   auto request_a = scheduler->Submit({1}, 30, 0.0F);
   control->WaitForAdvance(1);
@@ -3223,10 +3225,10 @@ void TestCapturedPrefillResumesBeforeRepeatedPeerPrefill() {
            "both requests have a partial prefill continuation");
     Expect(first_resume < peer_repeat,
            "ready partial prefill resumes before its peer repeats");
-    if (older_waiter) {
-      Expect(EventIndex(events, EventKind::kPrefill, 3, 1) < first_resume,
-             "resumed capture preserves an older queued prefill's turn");
-    }
+    // Fork policy: a prompt that one pass finishes goes ahead of longer peers
+    // even with nothing decoding (sched/policy.cpp), so a resumed capture whose
+    // remainder fits a pass may precede an older, longer waiter. The older
+    // prefill must still complete with its exact prompt work (checked above).
   }
   std::cout << "Captured prefill resume cases: "
             << std::chrono::duration<double, std::milli>(

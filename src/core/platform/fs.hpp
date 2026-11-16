@@ -89,7 +89,6 @@ private:
   friend bool MakeDirectoryAt(const Directory&, std::string_view,
                               std::error_code&) noexcept;
   friend bool SyncDirectory(const Directory&, std::error_code&) noexcept;
-  friend bool SyncFilesystem(const Directory&, std::error_code&) noexcept;
   friend bool SyncAncestors(const Directory&, std::error_code&) noexcept;
   friend bool ListDirectory(
       const Directory&,
@@ -175,12 +174,6 @@ bool SyncFile(PlatformFile file, std::error_code& ec) noexcept;
 /// platforms without a directory flush. Returns false and sets `ec` on
 /// failure.
 bool SyncDirectory(const Directory& dir, std::error_code& ec) noexcept;
-
-/// Flushes every dirty file on the filesystem holding `dir` with one call, so a
-/// batch of freshly written files costs one device flush instead of one per
-/// file. Returns false and sets `ec` where the platform has no such call or it
-/// fails; callers then flush each file with SyncFile.
-bool SyncFilesystem(const Directory& dir, std::error_code& ec) noexcept;
 
 /// Flushes `dir` and every ancestor directory up to the filesystem root, so
 /// entries created beneath `dir` survive a crash. Returns false and sets
