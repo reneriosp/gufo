@@ -36,7 +36,7 @@
 #   or 8192 when CONTEXT x SESSIONS > 524288: two-bank prefill needs a bigger scratch footprint and the load fails
 #   otherwise>. With --detach the clock stays held until `run-gufo.sh --stop`.
 #   --npu        require the NPU (error if the device is missing); --no-npu  GPU only, no root needed
-#   NPU_DIR      tree with tools/npu (fabric-clock.sh, NPU kernels)        default /home/user/gufo-port
+#   NPU_DIR      tree with tools/npu (fabric-clock.sh, NPU kernels)        default: the directory of this script
 #   NPU_PCI      NPU PCI address (power control)                           default 0000:68:00.1
 #
 # CONTAINER / PATHS
@@ -50,6 +50,8 @@
 #   IMAGE        container image                                          default localhost/gufo-fork-build
 #   NAME         container name; only this exact name is ever replaced or stopped    default gufo-port
 #   PORT         host port, bound to 127.0.0.1 only                       default 8080
+#   GPU_DEVICE   HIP device index of the iGPU when the machine has several GPUs (default: detected from KFD, gfx1151);
+#                "all" leaves HIP's own order (device 0 may then be a discrete card this build cannot run on)
 #   RUN_AS       account owning the rootless podman storage; started as root the script re-runs as this user
 #                                                                          default user
 #
@@ -189,7 +191,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-NPU_DIR=${NPU_DIR:-/home/user/gufo-port}
+NPU_DIR=${NPU_DIR:-$(dirname "$(readlink -f "$0")")}
 NPU_PCI=${NPU_PCI:-0000:68:00.1}
 if [ "$NPU" = auto ]; then if [ -e /dev/accel/accel0 ]; then NPU=1; else NPU=0; echo "note: no /dev/accel/accel0, running without the NPU" >&2; fi; fi
 [ "$NPU" = 1 ] && [ ! -e /dev/accel/accel0 ] && { echo "--npu: /dev/accel/accel0 not found" >&2; exit 1; }
@@ -308,6 +310,24 @@ busy=$(cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null | sort -n | 
 set -- podman run --name "$NAME" --device /dev/kfd --device /dev/dri --group-add keep-groups \
   --ulimit memlock=-1 -p "127.0.0.1:$PORT:8080" -v "$GUFO_BUILD":/g:ro,Z -v "$MODEL_DIR":/models:ro
 [ -n "$CACHE_DISK_DIR" ] && set -- "$@" -v "$CACHE_DISK_DIR":/cachedisk:Z
+# More than one GPU: HIP device 0 can be a discrete card this build has no code for (a Radeon AI PRO R9700, gfx1201,
+# was added to this machine and became device 0; the load then failed with "quantized GEMM tier initialization
+# failed"). Pin the iGPU (gfx1151 = KFD gfx_target_version 110501) by its index among the GPU nodes, which is the HIP
+# index. GPU_DEVICE: empty = detect (default); a number = that HIP device; "all" = leave HIP's own order.
+GPU_DEVICE=${GPU_DEVICE-}
+if [ -z "$GPU_DEVICE" ]; then
+  gpu_index=0; gpu_found=""
+  for node in $(ls -d /sys/class/kfd/kfd/topology/nodes/* 2>/dev/null | sort -V); do
+    [ "$(awk '/^simd_count/{print $2}' "$node/properties" 2>/dev/null)" -gt 0 ] 2>/dev/null || continue
+    [ "$(awk '/^gfx_target_version/{print $2}' "$node/properties")" = 110501 ] && gpu_found=$gpu_index
+    gpu_index=$((gpu_index + 1))
+  done
+  if [ "$gpu_index" -gt 1 ] && [ -n "$gpu_found" ]; then GPU_DEVICE=$gpu_found; fi
+fi
+if [ -n "$GPU_DEVICE" ] && [ "$GPU_DEVICE" != all ]; then
+  set -- "$@" -e "HIP_VISIBLE_DEVICES=$GPU_DEVICE"
+  echo "GPU: HIP device $GPU_DEVICE (the gfx1151 iGPU among several GPUs; GPU_DEVICE=all to disable)" >&2
+fi
 if [ $NPU = 1 ]; then
   CHUNK=16384; [ $((CONTEXT * SESSIONS)) -gt 524288 ] && CHUNK=8192
   set -- "$@" --device /dev/accel/accel0 -v "$NPU_DIR/tools/npu":/npu:ro,Z \
