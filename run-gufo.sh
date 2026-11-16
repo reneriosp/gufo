@@ -21,8 +21,10 @@
 #           disk-cache directory and no NPU. A model larger than its VRAM falls back to managed (host) memory.
 #   both    start both servers at once, one per card (a model is never shared between two servers' memory:
 #           two copies of the 104 GiB Flash-Next do not fit in RAM). The iGPU server uses the usual settings;
-#           the R9700 server takes R9700_MODEL (required), R9700_MTP_MODEL, R9700_MMPROJ, R9700_CONTEXT,
-#           R9700_SESSIONS, R9700_PORT. --stop with --gpu both stops both.
+#           the R9700 server takes R9700_MODEL (required), R9700_MODEL_DIR (default MODEL_DIR), R9700_SPECULATIVE
+#           (default off), R9700_PROFILE, R9700_MTP_MODEL, R9700_MMPROJ (default off), R9700_CONTEXT, R9700_SESSIONS,
+#           R9700_PORT (8081). --stop with --gpu both stops both. Example, Flash-Next on the iGPU + the 27B on the R9700:
+#             R9700_MODEL_DIR=<dir of the 27B> R9700_MODEL=Qwen3.8-27B-UD-Q4_K_M.gguf run-gufo.sh --gpu both --no-npu --detach
 #   The HIP device of each card is looked up by its KFD gfx_target_version (gfx1151 = 110501, gfx1201 = 120001),
 #   never by position, because adding a card renumbers the others.
 #
@@ -224,8 +226,10 @@ if [ "$GPU" = both ]; then
   GPU=igpu NAME=${NAME:-gufo-port} PORT=${PORT:-8080} "$self" --gpu igpu $( [ "$NPU" = 1 ] && echo --npu; [ "$NPU" = 0 ] && echo --no-npu ) $pass ${PROFILE:-} ${CONTEXT:-} ${SESSIONS:-}
   rc1=$?
   # shellcheck disable=SC2086
-  GPU=r9700 MODEL=${R9700_MODEL:-} MTP_MODEL=${R9700_MTP_MODEL:-${MTP_MODEL:-}} MMPROJ=${R9700_MMPROJ:-off} \
-    CONTEXT=${R9700_CONTEXT:-${CONTEXT:-}} SESSIONS=${R9700_SESSIONS:-${SESSIONS:-}} PORT=${R9700_PORT:-8081} NAME=gufo-r9700 \
+  GPU=r9700 MODEL=${R9700_MODEL:-} MODEL_DIR=${R9700_MODEL_DIR:-${MODEL_DIR:-}} SPECULATIVE=${R9700_SPECULATIVE:-off} \
+    SERVED_NAME=${R9700_SERVED_NAME:-} MTP_MODEL=${R9700_MTP_MODEL:-${MTP_MODEL:-}} MMPROJ=${R9700_MMPROJ:-off} \
+    PROFILE=${R9700_PROFILE:-${PROFILE:-}} CONTEXT=${R9700_CONTEXT:-${CONTEXT:-}} SESSIONS=${R9700_SESSIONS:-${SESSIONS:-}} \
+    PORT=${R9700_PORT:-8081} NAME=gufo-r9700 \
     "$self" --gpu r9700 --no-npu $pass
   rc2=$?
   [ $rc1 = 0 ] && [ $rc2 = 0 ]; exit $?
@@ -234,7 +238,8 @@ if [ "$GPU" = r9700 ]; then
   if [ "$NPU" = 1 ]; then echo "--gpu r9700: the NPU belongs to the iGPU's server; ignoring --npu" >&2; fi
   NPU=0
   : "${NAME:=gufo-r9700}" "${PORT:=8081}"
-  [ -n "${CACHE_DISK_DIR+x}" ] || CACHE_DISK_DIR=/home/user/.cache/gufo-paged-r9700
+  # Never the iGPU server's cache: an empty value (inherited by --gpu both) must not fall back to it either.
+  [ -n "${CACHE_DISK_DIR:-}" ] || CACHE_DISK_DIR=/home/user/.cache/gufo-paged-r9700
 fi
 if [ "$NPU" = auto ]; then if [ -e /dev/accel/accel0 ]; then NPU=1; else NPU=0; echo "note: no /dev/accel/accel0, running without the NPU" >&2; fi; fi
 [ "$NPU" = 1 ] && [ ! -e /dev/accel/accel0 ] && { echo "--npu: /dev/accel/accel0 not found" >&2; exit 1; }
@@ -324,7 +329,8 @@ if [ -z "${SERVED_NAME:-}" ]; then
   if [ "$c" -ge 1000 ] 2>/dev/null; then
     if [ $((c % 1024)) = 0 ]; then ctxname="$((c / 1024))k"; elif [ $((c % 1000)) = 0 ]; then ctxname="$((c / 1000))k"; else ctxname="${c}"; fi
   else ctxname="${c}"; fi
-  SERVED_NAME="Qwen3.8 Flash Next $ctxname"
+  stem=${MODEL%.gguf}; stem=${stem%%-UD-*}; stem=${stem%%-0000*}; stem=${stem%%-Q[0-9]*}
+  SERVED_NAME="$(echo "$stem" | tr - ' ') $ctxname"
 fi
 PORT=${PORT:-8080}
 IMAGE=${IMAGE:-localhost/gufo-fork-build}
