@@ -29,6 +29,7 @@ include/gufo/ext/experimental/snapshot_transfer.hpp
 include/gufo/ext/experimental/weight_upload.hpp
 include/gufo/ext/gguf_identity.hpp
 include/gufo/ext/gguf_reader.hpp
+include/gufo/ext/hip_wmma.hpp
 include/gufo/ext/host.hpp
 include/gufo/ext/host_budget.hpp
 include/gufo/ext/image.hpp
