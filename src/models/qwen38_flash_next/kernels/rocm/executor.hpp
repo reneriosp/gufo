@@ -116,6 +116,12 @@ public:
   [[nodiscard]] std::uint32_t max_context() const noexcept {
     return max_context_;
   }
+  /// Layer split: the session holding the state of `layer`, and the one
+  /// holding the draft block (this session without a split).
+  [[nodiscard]] Session& Holder(std::uint32_t layer);
+  [[nodiscard]] const Session& Holder(std::uint32_t layer) const;
+  [[nodiscard]] Session& Draft() { return back_ ? *back_ : *this; }
+  [[nodiscard]] const Session& Draft() const { return back_ ? *back_ : *this; }
   /// Drops every token; the next Forward starts at position 0. Cache slot
   /// reassignment may retain bounded MTP scratch and its recorded graphs.
   void Reset(bool reuse_mtp = false);

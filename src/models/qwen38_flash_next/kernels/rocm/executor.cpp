@@ -777,6 +777,13 @@ Session::~Session() {
   }
 }
 
+Session& Session::Holder(std::uint32_t layer) {
+  return back_ && layer >= owner_->layer_end() ? *back_ : *this;
+}
+const Session& Session::Holder(std::uint32_t layer) const {
+  return back_ && layer >= owner_->layer_end() ? *back_ : *this;
+}
+
 void Session::RestoreVisionLayout(const qwen::vision::RopeLayout& layout,
                                   hipStream_t stream) {
   if (back_) {

@@ -39,6 +39,59 @@ bool Pool(ContinuationPart part) {
   return part == ContinuationPart::kPooledKeys ||
          part == ContinuationPart::kDraftPooledKeys;
 }
+
+/// Layer split: state of the back layers lives on another device. The
+/// cache's transfer streams belong to the primary device, so those pieces are
+/// copied synchronously on their own device (the copy is ordered after the
+/// back executor's work through the legacy stream).
+int DeviceOf(const void* pointer) {
+  hipPointerAttribute_t attributes{};
+  if (hipPointerGetAttributes(&attributes, pointer) != hipSuccess) {
+    (void)hipGetLastError();
+    return -1;
+  }
+  return attributes.device;
+}
+class DeviceScope {
+public:
+  explicit DeviceScope(int device) {
+    if (hipGetDevice(&previous_) == hipSuccess && device >= 0 &&
+        device != previous_ && hipSetDevice(device) == hipSuccess)
+      restore_ = true;
+  }
+  ~DeviceScope() {
+    if (restore_)
+      (void)hipSetDevice(previous_);
+  }
+
+private:
+  int previous_{0};
+  bool restore_{false};
+};
+int PrimaryDevice() {
+  static const int device = [] {
+    int d = 0;
+    (void)hipGetDevice(&d);
+    return d;
+  }();
+  return device;
+}
+hipError_t CopyToHost(void* destination, const void* device, std::size_t bytes,
+                      hipStream_t stream) {
+  const int where = DeviceOf(device);
+  if (where < 0 || where == PrimaryDevice())
+    return hip::CopySnapshotToHost(destination, device, bytes, stream);
+  DeviceScope scope(where);
+  return hipMemcpy(destination, device, bytes, hipMemcpyDeviceToHost);
+}
+hipError_t CopyToDevice(void* device, const void* source, std::size_t bytes,
+                        hipStream_t stream) {
+  const int where = DeviceOf(device);
+  if (where < 0 || where == PrimaryDevice())
+    return hip::CopySnapshotToDevice(device, source, bytes, stream);
+  DeviceScope scope(where);
+  return hipMemcpy(device, source, bytes, hipMemcpyHostToDevice);
+}
 struct Metadata {
   std::uint32_t version{2};
   std::uint32_t target{}, draft{}, blocks{}, draft_blocks{}, hidden_base{};
@@ -70,6 +123,8 @@ public:
       : adapter(adapter), guard(guard), session(std::move(session)) {
     this->session->continuation_hooks_ = this;
     this->session->session_->continuation_hooks_ = this;
+    if (this->session->session_->back_)
+      this->session->session_->back_->continuation_hooks_ = this;
   }
   struct Job {
     State* owner;
@@ -112,6 +167,8 @@ public:
     BeforeRelease();
     session->continuation_hooks_ = nullptr;
     session->session_->continuation_hooks_ = nullptr;
+    if (session->session_->back_)
+      session->session_->back_->continuation_hooks_ = nullptr;
   }
   bool IsValid() const noexcept override {
     return !restoring && !failed && (guarding || session->IsValid());
@@ -329,8 +386,8 @@ std::vector<cache::ComponentPosition> ContinuationAdapter::Positions(
   if (!state.IsValid())
     throw std::logic_error("cannot query an invalid Flash-Next slot");
   const auto& native = state.CaptureState();
-  return layout_.Positions(native.position_, native.mtp_.position,
-                           native.blocks_, native.mtp_.blocks);
+  return layout_.Positions(native.position_, native.Draft().mtp_.position,
+                           native.blocks_, native.Draft().mtp_.blocks);
 }
 std::vector<Rows> ContinuationAdapter::PlanPrefill(const cache::Slot& slot,
                                                    Rows first, Rows end) const {
@@ -368,7 +425,7 @@ ContinuationAdapter::PrefillCheckpointPositions(const cache::Slot& slot,
       boundary > config.indexer_top_k ? boundary / config.compress_ratio
                                       : native.blocks_,
       draft > config.indexer_top_k ? draft / config.compress_ratio
-                                   : native.mtp_.blocks);
+                                   : native.Draft().mtp_.blocks);
 }
 const ContinuationComponent& ContinuationAdapter::Component(
     cache::ComponentId id) const {
@@ -383,17 +440,17 @@ void* ContinuationAdapter::RowData(
     case ContinuationPart::kTokens:
       return state.session->tokens_.data();
     case ContinuationPart::kKey:
-      return native.attention_[component.layer].k_cache;
+      return native.Holder(component.layer).attention_[component.layer].k_cache;
     case ContinuationPart::kValue:
-      return native.attention_[component.layer].v_cache;
+      return native.Holder(component.layer).attention_[component.layer].v_cache;
     case ContinuationPart::kPooledKeys:
-      return native.attention_[component.layer].block_k;
+      return native.Holder(component.layer).attention_[component.layer].block_k;
     case ContinuationPart::kDraftKey:
-      return native.mtp_.k_cache;
+      return native.Draft().mtp_.k_cache;
     case ContinuationPart::kDraftValue:
-      return native.mtp_.v_cache;
+      return native.Draft().mtp_.v_cache;
     case ContinuationPart::kDraftPooledKeys:
-      return native.mtp_.block_k;
+      return native.Draft().mtp_.block_k;
     default:
       throw std::invalid_argument("component has no append rows");
   }
@@ -507,20 +564,20 @@ ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
       add(state.metadata.data(), bytes, true);
       break;
     case ContinuationPart::kConvolution:
-      add(native.linear_[component.layer].conv_state, bytes);
+      add(native.Holder(component.layer).linear_[component.layer].conv_state, bytes);
       break;
     case ContinuationPart::kRecurrent:
-      add(native.linear_[component.layer].state, bytes);
+      add(native.Holder(component.layer).linear_[component.layer].state, bytes);
       break;
     case ContinuationPart::kPleHistory:
       add(native.ple_history_, bytes);
       break;
     case ContinuationPart::kDraftResidual:
-      if (loading || native.mtp_.residual_valid)
-        add(native.mtp_.h, bytes);
+      if (loading || native.Draft().mtp_.residual_valid)
+        add(native.Draft().mtp_.h, bytes);
       break;
     case ContinuationPart::kKeptHidden:
-      add(native.mtp_.target_hidden,
+      add(native.Draft().mtp_.target_hidden,
           loading ? bytes
                   : std::size_t{state.checkpoint ? state.checkpoint->hidden_rows
                                                  : session.KeptHiddenRows()} *
@@ -547,8 +604,8 @@ ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
       const auto tail = std::min(rows, native.index_capacity_ - physical);
       const auto width = std::size_t{c.indexer_head_dim} * sizeof(float);
       auto* pointer = reinterpret_cast<std::byte*>(
-          draft ? native.mtp_.index_k
-                : native.attention_[component.layer].index_k);
+          draft ? native.Draft().mtp_.index_k
+                : native.Holder(component.layer).attention_[component.layer].index_k);
       add(pointer + physical * width, tail * width);
       add(pointer, (rows - tail) * width, false, tail * width);
       break;
@@ -584,9 +641,9 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
     auto& native = state.CaptureState();
     Metadata metadata{};
     metadata.target = native.position_;
-    metadata.draft = native.mtp_.position;
+    metadata.draft = native.Draft().mtp_.position;
     metadata.blocks = native.blocks_;
-    metadata.draft_blocks = native.mtp_.blocks;
+    metadata.draft_blocks = native.Draft().mtp_.blocks;
     // The base a restore rebuilds from the rows a frontier keeps (none
     // without MTP), whichever pass produced it: a split pass, an in-pass
     // checkpoint, a live boundary capture and a native restore record the
@@ -594,7 +651,7 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
     metadata.hidden_base =
         native.position_ - (state.checkpoint ? state.checkpoint->hidden_rows
                                              : session.KeptHiddenRows());
-    metadata.residual_valid = native.mtp_.residual_valid;
+    metadata.residual_valid = native.Draft().mtp_.residual_valid;
     metadata.ngram = native.ngram_;
     metadata.policy = session.draft_length_.State();
     metadata.lookup = session.lookup_.Save();
@@ -646,7 +703,7 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
           if (piece.host)
             std::memcpy(destination, source, end - first);
           else
-            Check(hip::CopySnapshotToHost(destination, source, end - first,
+            Check(CopyToHost(destination, source, end - first,
                                           transfer.Native()));
         }
       });
@@ -697,7 +754,7 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(
             if (piece.host)
               std::memcpy(destination, source, end - first);
             else
-              Check(hip::CopySnapshotToDevice(destination, source, end - first,
+              Check(CopyToDevice(destination, source, end - first,
                                               transfer.Native()));
           }
         });
@@ -719,8 +776,8 @@ cache::Completion ContinuationAdapter::CopyRowsOut(const cache::Slot& slot,
   const auto rows =
       component.part == ContinuationPart::kTokens ? native.position_
       : Pool(component.part)
-          ? (Draft(component.part) ? native.mtp_.blocks : native.blocks_)
-          : (Draft(component.part) ? native.mtp_.position : native.position_);
+          ? (Draft(component.part) ? native.Draft().mtp_.blocks : native.blocks_)
+          : (Draft(component.part) ? native.Draft().mtp_.position : native.position_);
   const auto row = component.descriptor.row_bytes;
   if (!row || first > end || end > rows || bytes.size() != (end - first) * row)
     throw std::invalid_argument("invalid Flash-Next row capture");
@@ -736,7 +793,7 @@ cache::Completion ContinuationAdapter::CopyRowsOut(const cache::Slot& slot,
                  native.yarn_factor_ != 1.0F)
           CopyNativeKeys(native, component, first, end, bytes, transfer);
         else if (!bytes.empty())
-          Check(hip::CopySnapshotToHost(bytes.data(), source, bytes.size(),
+          Check(CopyToHost(bytes.data(), source, bytes.size(),
                                         transfer.Native()));
       });
 }
@@ -748,16 +805,39 @@ void ContinuationAdapter::CopyNativeKeys(
   const bool draft = Draft(component.part);
   const auto* rows = reinterpret_cast<const __half*>(
       component.part == ContinuationPart::kKey
-          ? native.attention_[component.layer].k_cache
+          ? native.Holder(component.layer).attention_[component.layer].k_cache
       : component.part == ContinuationPart::kPooledKeys
-          ? native.attention_[component.layer].block_k
-      : component.part == ContinuationPart::kDraftKey ? native.mtp_.k_cache
-                                                      : native.mtp_.block_k);
-  const auto* rope = draft ? native.vision_input_.rope()
-                           : native.attention_[component.layer].rope;
+          ? native.Holder(component.layer).attention_[component.layer].block_k
+      : component.part == ContinuationPart::kDraftKey ? native.Draft().mtp_.k_cache
+                                                      : native.Draft().mtp_.block_k);
+  const auto* rope = draft ? native.Draft().vision_input_.rope()
+                           : native.Holder(component.layer).attention_[component.layer].rope;
+  const rocm::Session& holder =
+      draft ? native.Draft() : native.Holder(component.layer);
+  if (const int where = DeviceOf(rows);
+      where >= 0 && where != PrimaryDevice()) {
+    // The rows live on the back device: rotate there, then copy out.
+    DeviceScope scope(where);
+    hipStream_t own{};
+    void* staging{};
+    Check(hipStreamCreate(&own));
+    Check(hipMalloc(&staging, bytes.size()));
+    model_->executor_->CopyNativeKeys(
+        holder, rows, static_cast<std::uint32_t>(first),
+        static_cast<std::uint32_t>(end - first), Pool(component.part), rope,
+        static_cast<__half*>(staging), own);
+    const auto done = hipStreamSynchronize(own);
+    const auto copied = hipMemcpy(bytes.data(), staging, bytes.size(),
+                                  hipMemcpyDeviceToHost);
+    (void)hipFree(staging);
+    (void)hipStreamDestroy(own);
+    Check(done);
+    Check(copied);
+    return;
+  }
   const auto copy = [&](__half* destination) {
     model_->executor_->CopyNativeKeys(
-        native, rows, static_cast<std::uint32_t>(first),
+        holder, rows, static_cast<std::uint32_t>(first),
         static_cast<std::uint32_t>(end - first), Pool(component.part), rope,
         destination, stream);
   };
@@ -834,7 +914,7 @@ cache::Completion ContinuationAdapter::CopyRowsIn(
           if (component.part == ContinuationPart::kTokens && !bytes.empty())
             std::memcpy(destination, bytes.data(), bytes.size());
           else if (!bytes.empty())
-            Check(hip::CopySnapshotToDevice(destination, bytes.data(),
+            Check(CopyToDevice(destination, bytes.data(),
                                             bytes.size(), transfer.Native()));
         });
   } catch (...) {
@@ -903,13 +983,23 @@ bool ContinuationAdapter::Validate(
   }
   native.position_ = metadata.target;
   native.blocks_ = metadata.blocks;
-  native.mtp_.position = metadata.draft;
-  native.mtp_.blocks = metadata.draft_blocks;
-  native.mtp_.residual_valid = metadata.residual_valid;
+  native.Draft().mtp_.position = metadata.draft;
+  native.Draft().mtp_.blocks = metadata.draft_blocks;
+  native.Draft().mtp_.residual_valid = metadata.residual_valid;
   native.ngram_ = metadata.ngram;
   native.spec_base_ = metadata.target;
   native.spec_tokens_ = 0;
   native.snapshot_lineage_.reset();
+  if (native.back_) {
+    // Layer split: the back half keeps its own frontier (the draft block's
+    // was set above through Draft()).
+    auto& back = *native.back_;
+    back.position_ = metadata.target;
+    back.blocks_ = metadata.blocks;
+    back.spec_base_ = metadata.target;
+    back.spec_tokens_ = 0;
+    back.snapshot_lineage_.reset();
+  }
   // Cached keys hold the native rotation whatever factor wrote them, so one
   // history can serve sessions at any factor. The next Feed or decode moves
   // this session to the factor its positions need.

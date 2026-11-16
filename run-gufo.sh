@@ -323,9 +323,7 @@ case "$PROFILE" in
   preempt-partial) PAGED=1; PREEMPT=1; PARTIAL=1; : "${CACHE_RAM:=off}" ;;
   *) echo "bad PROFILE: $PROFILE" >&2; exit 2 ;;
 esac
-# Split layers: the RAM prefix cache cannot capture state that lives on two devices (the live slot still keeps its
-# conversation between requests), so it is off.
-[ -n "$SPLIT_GPU" ] && CACHE_RAM=${SPLIT_CACHE_RAM:-off}
+[ -n "${SPLIT_CACHE_RAM:-}" ] && CACHE_RAM=$SPLIT_CACHE_RAM
 if [ -n "${PREEMPT_PARTIAL:-}" ]; then
   if [ "$PREEMPT_PARTIAL" = on ]; then PARTIAL=1; PREEMPT=1; PAGED=1; else PARTIAL=0; fi
 fi
