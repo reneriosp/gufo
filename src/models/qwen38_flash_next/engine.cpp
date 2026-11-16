@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -82,6 +83,7 @@ struct SplitPlan {
 /// and draft block, are placed there. GUFO_SPLIT_BACK_MIB caps the layers'
 /// weight bytes.
 SplitPlan PlanSplit(const ModelWeights& w, const MtpWeights* mtp,
+                    const ModelOptions& options, std::uint32_t max_batch,
                     std::string* error_msg) {
   SplitPlan plan;
   const char* device = std::getenv("GUFO_SPLIT_DEVICE");
@@ -130,16 +132,42 @@ SplitPlan PlanSplit(const ModelWeights& w, const MtpWeights* mtp,
              w.hc_head.up.SizeBytes();
     if (mtp != nullptr)
       fixed += LayerBytes(mtp->block);
-    const std::uint64_t reserve = env_mib("GUFO_SPLIT_RESERVE_MIB", 8192) << 20;
+    // Per session, on the back device: K/V and indexer rows of each attention
+    // layer (and of the draft block, an attention layer), recurrent state of
+    // each linear layer, rollback rows and the kept hidden rows.
+    const std::uint64_t ctx = options.max_context;
+    const std::uint64_t sessions = std::max<std::uint32_t>(1, options.decode_concurrency);
+    const std::uint64_t raw_rows = std::bit_ceil(std::min<std::uint64_t>(
+        ctx, std::uint64_t{c.indexer_top_k} + max_batch));
+    const std::uint64_t attention_bytes =
+        2 * ctx * c.AttentionKvDim() * sizeof(std::uint16_t) +
+        raw_rows * c.indexer_head_dim * sizeof(float) +
+        (ctx / std::max<std::uint32_t>(c.compress_ratio, 1) + 1) *
+            c.indexer_head_dim * sizeof(std::uint16_t);
+    const std::uint64_t state_bytes =
+        (std::uint64_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels() +
+         std::uint64_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim) *
+        sizeof(float) * (mtp != nullptr ? 8 : 1);
+    std::uint64_t per_session_fixed = mtp != nullptr
+        ? attention_bytes + std::uint64_t{16} * c.HcDim() * sizeof(float)
+        : 0;
+    // The device heap keeps 4 GiB free for command submission, and the
+    // executor's own scratch takes about 2 GiB at a 4096-row chunk.
+    const std::uint64_t reserve = env_mib("GUFO_SPLIT_RESERVE_MIB", 6400) << 20;
     std::uint64_t budget =
         free_bytes > reserve + fixed ? free_bytes - reserve - fixed : 0;
+    budget = budget > per_session_fixed * sessions
+                 ? budget - per_session_fixed * sessions
+                 : 0;
     if (const std::uint64_t cap = env_mib("GUFO_SPLIT_BACK_MIB", 0); cap != 0)
       budget = std::min(budget, cap << 20);
     std::uint64_t used = 0;
     while (first > lowest) {
       // Conversions at upload (stacked F16 copies, expanded injects) add
       // a few percent to the encoded bytes.
-      const std::uint64_t bytes = LayerBytes(w.layers[first - 1]) / 100 * 104;
+      std::uint64_t bytes = LayerBytes(w.layers[first - 1]) / 100 * 104;
+      bytes += (c.IsLinearLayer(first - 1) ? state_bytes : attention_bytes) *
+               sessions;
       if (used + bytes > budget)
         break;
       used += bytes;
@@ -265,7 +293,9 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     }
     m->mtp_weights_ = std::make_unique<MtpWeights>(std::move(*mtp));
   }
-  const SplitPlan split = PlanSplit(*m->weights_, m->mtp_weights_.get(), error_msg);
+  const SplitPlan split =
+      PlanSplit(*m->weights_, m->mtp_weights_.get(), options,
+                m->PrefillThroughCapacity(), error_msg);
   if (split.requested && !split.valid)
     return nullptr;
   rocm::DeviceSlice front_slice;
@@ -1967,6 +1997,17 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
         r.max_tokens, *r.sampler, r.result, &r.outcome->error, r.stop_at_eos);
     return r.outcome->completed;
   }
+  if (requests.front().session->model_->executor_->split()) {
+    // Layers split across two devices cannot share projections between
+    // sessions: decode them one after the other.
+    bool all = true;
+    for (const auto& r : requests) {
+      r.outcome->completed = r.session->DecodeStep(
+          r.max_tokens, *r.sampler, r.result, &r.outcome->error, r.stop_at_eos);
+      all = all && r.outcome->completed;
+    }
+    return all;
+  }
   auto& exec = *requests.front().session->model_->executor_;
   std::optional<std::uint32_t> batch_drafts;
   std::uint32_t batch_context = 0;
@@ -2155,6 +2196,14 @@ bool Session::EvaluateBatchImpl(std::span<const AdvanceRequest> requests,
     const auto& r = requests.front();
     r.outcome->completed = r.session->Evaluate(r.token, &r.outcome->error);
     return r.outcome->completed;
+  }
+  if (requests.front().session->model_->executor_->split()) {
+    bool all = true;
+    for (const auto& r : requests) {
+      r.outcome->completed = r.session->Evaluate(r.token, &r.outcome->error);
+      all = all && r.outcome->completed;
+    }
+    return all;
   }
   auto& exec = *requests.front().session->model_->executor_;
   if (!DraftCatchUpBatch(requests, error_msg))

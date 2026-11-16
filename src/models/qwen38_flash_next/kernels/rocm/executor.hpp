@@ -485,12 +485,18 @@ public:
   /// parks these rows of the prefill pass it interrupts.
   static constexpr std::uint32_t kHookParkedRows = kWideRows;
   [[nodiscard]] std::uint32_t max_copy_rows() const noexcept {
-    return has_mtp() ? std::min({kWideRows, options_.max_batch, copy_rows_cap_})
-                     : 0;
+    // Wide verification runs through the batch path, which a split lacks.
+    return has_mtp() && back_ == nullptr
+               ? std::min({kWideRows, options_.max_batch, copy_rows_cap_})
+               : 0;
   }
   /// Caps max_copy_rows() before any session is created, so the wide
   /// rollback rows fit beside the configured sessions.
-  void LimitCopyRows(std::uint32_t rows) noexcept { copy_rows_cap_ = rows; }
+  void LimitCopyRows(std::uint32_t rows) noexcept {
+    copy_rows_cap_ = rows;
+    if (back_ != nullptr)
+      back_->copy_rows_cap_ = rows;
+  }
   /// Whether a sampled verification of `rows` rows can stay compact.
   [[nodiscard]] static bool CanCompactWideVerification(
       const sampling::SamplerState& sampler, std::size_t rows);

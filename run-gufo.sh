@@ -400,7 +400,7 @@ if [ -n "$GPU_DEVICE" ] && [ "$GPU_DEVICE" != all ]; then
     split_idx=$(hip_index_of 120001) || { echo "--gpu split: no R9700 found" >&2; exit 1; }
     set -- "$@" -e "HIP_VISIBLE_DEVICES=$GPU_DEVICE,$split_idx" -e GUFO_SPLIT_DEVICE=1
     [ "${VISION_GPU:-same}" = r9700 ] && set -- "$@" -e GUFO_VISION_DEVICE=1
-    for v in SPLIT_LAYER SPLIT_BACK_MIB SPLIT_RESERVE_MIB DEBUG_LAYER_ERRORS; do
+    for v in SPLIT_LAYER SPLIT_BACK_MIB SPLIT_RESERVE_MIB SPLIT_PROFILE DEBUG_LAYER_ERRORS; do
       eval "val=\${$v:-}"
       [ -n "$val" ] && set -- "$@" -e "GUFO_$v=$val"
     done

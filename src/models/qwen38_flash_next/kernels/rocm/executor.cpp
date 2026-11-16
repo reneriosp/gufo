@@ -4551,11 +4551,31 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   }
   // The front layers end by writing the residual rows to the back's pinned
   // input buffer and draining their stream; the back layers read them next.
+  // GUFO_SPLIT_PROFILE=1 prints the mean time of each half of a decode-sized
+  // pass (host wall time, both halves end by draining their stream).
+  static const bool profile = std::getenv("GUFO_SPLIT_PROFILE") != nullptr;
+  const auto t0 = std::chrono::steady_clock::now();
   if (!ForwardStage(session, tokens, n_logits, logits, mode, error_msg,
                     checkpoints, next))
     return false;
-  return back_->Forward(*session.back_, tokens, n_logits, logits, mode,
-                        error_msg, checkpoints, next);
+  const auto t1 = std::chrono::steady_clock::now();
+  const bool ok = back_->Forward(*session.back_, tokens, n_logits, logits,
+                                 mode, error_msg, checkpoints, next);
+  if (profile && tokens.size() <= 8) {
+    static double front_us = 0, back_us = 0;
+    static unsigned count = 0;
+    const auto t2 = std::chrono::steady_clock::now();
+    front_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+    back_us += std::chrono::duration<double, std::micro>(t2 - t1).count();
+    if (++count % 200 == 0) {
+      std::fprintf(stderr,
+                   "[split-profile] %u passes: front %.0f us, back %.0f us "
+                   "(rows %zu)\n",
+                   count, front_us / 200, back_us / 200, tokens.size());
+      front_us = back_us = 0;
+    }
+  }
+  return ok;
 }
 
 bool Executor::ForwardStage(Session& session,
