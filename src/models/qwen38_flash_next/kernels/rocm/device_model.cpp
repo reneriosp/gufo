@@ -62,6 +62,8 @@ struct Uploader {
   std::uint64_t requested{0};
   /// Layer() leaves the routed experts for a later Experts() pass.
   bool defer_experts{false};
+  /// The part of the model this walk uploads (layer split across devices).
+  DeviceSlice slice{};
 
   [[nodiscard]] bool Measuring() const noexcept { return weights == nullptr; }
 
@@ -413,35 +415,48 @@ struct Uploader {
     // total is unchanged.
     const bool hot_first = platform::PlatformTuning().hot_first_upload;
     const bool tied = w.output.data == w.token_embd.data;
+    const auto in_slice = [&](std::size_t i) {
+      return i >= slice.first && i < slice.end;
+    };
     Uploaded u;
-    if (tied || !hot_first) {
+    // A tied head and embedding share one upload only when one device holds
+    // both; otherwise each holder uploads its own copy.
+    const bool share = tied && slice.embedding && slice.head;
+    if ((share || !hot_first) && slice.embedding) {
       u.token_embd = Copy(w.token_embd);
     }
-    u.output = tied ? u.token_embd : Copy(w.output);
-    u.hc_head = Mixer(w.hc_head);
+    if (slice.head) {
+      u.output = share ? u.token_embd : Copy(w.output);
+      u.hc_head = Mixer(w.hc_head);
+    }
     defer_experts = hot_first;
     u.layers.reserve(w.layers.size());
-    for (const auto& l : w.layers) {
-      u.layers.push_back(Layer(l));
+    for (std::size_t i = 0; i < w.layers.size(); ++i) {
+      if (in_slice(i)) {
+        u.layers.push_back(Layer(w.layers[i]));
+      } else {
+        u.layers.emplace_back();
+      }
       if (!ok) {
         return u;
       }
     }
-    if (mtp != nullptr) {
+    if (mtp != nullptr && slice.mtp) {
       shard_base = trunk_shards;
       u.mtp = Layer(mtp->block);
       shard_base = 0;
     }
     if (hot_first) {
       for (std::size_t i = 0; i < w.layers.size() && ok; ++i) {
-        Experts(w.layers[i], u.layers[i]);
+        if (in_slice(i))
+          Experts(w.layers[i], u.layers[i]);
       }
-      if (mtp != nullptr && ok) {
+      if (mtp != nullptr && slice.mtp && ok) {
         shard_base = trunk_shards;
         Experts(mtp->block, u.mtp);
         shard_base = 0;
       }
-      if (!tied && ok) {
+      if (!share && slice.embedding && ok) {
         u.token_embd = Copy(w.token_embd);
       }
       defer_experts = false;
@@ -536,7 +551,12 @@ void WidenBF16(const std::uint16_t* src, float* dst,
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const ModelWeights& w, const core::GgufReader& reader,
     const MtpWeights* mtp, const core::GgufReader* mtp_reader,
-    std::string* error_msg) {
+    std::string* error_msg, const DeviceSlice& slice) {
+  if (slice.device >= 0 && hipSetDevice(slice.device) != hipSuccess) {
+    if (error_msg != nullptr)
+      *error_msg = "cannot select device " + std::to_string(slice.device);
+    return nullptr;
+  }
   // The CPU reference also reads Q6_K, but the production embedding, dense
   // and routed kernels do not. Reject it before allocating device weights.
   const auto supported = [&](const TensorRef& t) {
@@ -629,6 +649,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     std::size_t max_q8_cols = 32;
     Uploader measure{*stager, nullptr,       conversions, allocations,
                      bytes,   max_half_cols, max_q8_cols, error_msg};
+    measure.slice = slice;
     (void)measure.Model(w, mtp, shard_count);
     if (!measure.ok) {
       return nullptr;
@@ -639,6 +660,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   std::vector<Conversion> conversions;
   Uploader up{*stager,   &weights,          conversions,     m->allocations_,
               m->bytes_, m->max_half_cols_, m->max_q8_cols_, error_msg};
+  up.slice = slice;
   Uploaded uploaded = up.Model(w, mtp, shard_count);
   if (!up.ok || !stager->Finish(error_msg)) {
     return nullptr;
@@ -646,11 +668,12 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   assert(up.requested == measured);
   m->token_embd_ = uploaded.token_embd;
   m->output_ = uploaded.output;
-  m->output_bytes_ = w.output.SizeBytes();
+  m->output_bytes_ = slice.head ? w.output.SizeBytes() : 0;
+  m->slice_ = slice;
   m->hc_head_ = uploaded.hc_head;
   m->layers_ = std::move(uploaded.layers);
   m->mtp_ = uploaded.mtp;
-  m->has_mtp_ = mtp != nullptr;
+  m->has_mtp_ = mtp != nullptr && slice.mtp;
   for (const auto& c : conversions) {
     if (c.expand_q8) {
       ExpandQ8_0(c.source, static_cast<float*>(c.destination), c.count,

@@ -89,6 +89,18 @@ enum class HcInjectUpload { kCopy, kExpandQ8_0, kWidenBF16 };
 void WidenBF16(const std::uint16_t* src, float* dst,
                std::size_t count) noexcept;
 
+/// The part of the model one device holds when the layers are split across
+/// two GPUs: layers [first, end), the token embedding, the output head and
+/// the MTP block. A whole model is the default.
+struct DeviceSlice {
+  std::uint32_t first{0};
+  std::uint32_t end{0xFFFFFFFFU};
+  bool embedding{true};
+  bool head{true};
+  bool mtp{true};
+  int device{-1};  ///< HIP device to allocate on; -1: the current one
+};
+
 /// The trunk (and optionally the MTP draft block) uploaded to the GPU. The
 /// n-gram table is never uploaded: it is read from disk per token.
 class DeviceModel {
@@ -101,9 +113,10 @@ public:
   [[nodiscard]] static std::unique_ptr<DeviceModel> Upload(
       const ModelWeights& weights, const core::GgufReader& reader,
       const MtpWeights* mtp, const core::GgufReader* mtp_reader,
-      std::string* error_msg = nullptr);
+      std::string* error_msg = nullptr, const DeviceSlice& slice = {});
 
   const Config& config() const noexcept { return config_; }
+  const DeviceSlice& slice() const noexcept { return slice_; }
   const DeviceTensor& token_embd() const noexcept { return token_embd_; }
   const DeviceTensor& output() const noexcept { return output_; }
   /// The leading output() rows the MTP draft head scores (see
@@ -153,6 +166,7 @@ private:
   DeviceModel() = default;
 
   Config config_;
+  DeviceSlice slice_;
   DeviceTensor token_embd_;
   DeviceTensor output_;
   std::size_t output_bytes_{0};

@@ -208,8 +208,13 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-case "$GPU" in igpu|r9700|both) ;; *) echo "bad --gpu: '$GPU' (igpu, r9700 or both)" >&2; exit 2 ;; esac
-export GPU
+case "$GPU" in igpu|r9700|both|split) ;; *) echo "bad --gpu: '$GPU' (igpu, r9700, both or split)" >&2; exit 2 ;; esac
+# --gpu split: ONE Flash-Next server whose layers are split over both cards (see GPU SELECTION). It is the iGPU's
+# server (name, port, container) with the last layers, the output head and the MTP block on the R9700.
+SPLIT_GPU=${SPLIT_GPU-}
+if [ "$GPU" = split ]; then GPU=igpu; SPLIT_GPU=r9700; fi
+[ -n "$SPLIT_GPU" ] && [ "$SPLIT_GPU" != r9700 ] && { echo "bad SPLIT_GPU: $SPLIT_GPU (r9700)" >&2; exit 2; }
+export GPU SPLIT_GPU
 # The device id never changes, the bus number does.
 find_npu_pci() {
   for d in /sys/bus/pci/devices/*; do
@@ -244,6 +249,7 @@ if [ "$GPU" = r9700 ]; then
   # (preempt profiles, IDLE_SPILL_S) or CACHE_DISK_DIR names one; `plain` has none.
   CACHE_DEFAULT_DIR=/home/user/.cache/gufo-paged-r9700
 fi
+if [ -n "$SPLIT_GPU" ]; then NPU=0; fi
 if [ "$NPU" = auto ]; then if [ -e /dev/accel/accel0 ]; then NPU=1; else NPU=0; echo "note: no /dev/accel/accel0, running without the NPU" >&2; fi; fi
 [ "$NPU" = 1 ] && [ ! -e /dev/accel/accel0 ] && { echo "--npu: /dev/accel/accel0 not found" >&2; exit 1; }
 FC=$NPU_DIR/tools/npu/fabric-clock.sh
@@ -295,7 +301,7 @@ if [ $STOP = 1 ]; then podman rm -f "$NAME"; rc=$?; [ "$NPU" = 1 ] && [ -z "${NP
 
 # Paged KV and preemption exist only in the Flash-Next engine, and were built for the iGPU's unified memory: the R9700
 # server defaults to `plain` (name another profile to try it).
-if [ "$GPU" = r9700 ]; then PROFILE=${PROFILE:-plain}; else PROFILE=${PROFILE:-preempt-partial}; fi
+if [ "$GPU" = r9700 ] || [ -n "$SPLIT_GPU" ]; then PROFILE=${PROFILE:-plain}; else PROFILE=${PROFILE:-preempt-partial}; fi
 case "${IDLE_SPILL_S:-0}" in
   *[!0-9]*) echo "bad IDLE_SPILL_S: $IDLE_SPILL_S (seconds, e.g. 300)" >&2; exit 2 ;;
 esac
@@ -328,7 +334,7 @@ case "$CONTEXT" in
   *) [ "$CONTEXT" -gt 0 ] && [ "$CONTEXT" -lt 1000 ] && CONTEXT=$((CONTEXT * 1000)) ;;
 esac
 # The R9700 has 32 GiB: the 27B's weights take 16.5 and one 131k session about 10.5 (admission refuses more).
-if [ "$GPU" = r9700 ]; then SESSIONS=${SESSIONS:-1}; else SESSIONS=${SESSIONS:-3}; fi
+if [ "$GPU" = r9700 ] || [ -n "$SPLIT_GPU" ]; then SESSIONS=${SESSIONS:-1}; else SESSIONS=${SESSIONS:-3}; fi
 if [ -z "${SERVED_NAME:-}" ]; then
   # name carries the context so clients and logs show what this server was started with: 131072 -> 128k, 400000 -> 400k
   c=$CONTEXT; [ "$c" = 0 ] && c=262144
@@ -386,7 +392,17 @@ if [ -n "$GPU_DEVICE" ] && [ "$GPU_DEVICE" != all ]; then
   # VISION_GPU=r9700 (with --gpu igpu): one server on the iGPU whose vision encoder runs on the R9700. Both cards are
   # made visible with the iGPU first, so the engine keeps using device 0; the encoder takes device 1 (GUFO_VISION_DEVICE)
   # and copies each image embedding over to the iGPU.
-  if [ "${VISION_GPU:-same}" = r9700 ] && [ "$GPU" = igpu ]; then
+  if [ -n "$SPLIT_GPU" ]; then
+    # The iGPU stays HIP device 0 (the engine's default), the R9700 is device 1 and takes the last layers.
+    split_idx=$(hip_index_of 120001) || { echo "--gpu split: no R9700 found" >&2; exit 1; }
+    set -- "$@" -e "HIP_VISIBLE_DEVICES=$GPU_DEVICE,$split_idx" -e GUFO_SPLIT_DEVICE=1
+    [ "${VISION_GPU:-same}" = r9700 ] && set -- "$@" -e GUFO_VISION_DEVICE=1
+    for v in SPLIT_LAYER SPLIT_BACK_MIB SPLIT_RESERVE_MIB DEBUG_LAYER_ERRORS; do
+      eval "val=\${$v:-}"
+      [ -n "$val" ] && set -- "$@" -e "GUFO_$v=$val"
+    done
+    echo "GPU: layers split over the iGPU (HIP device $GPU_DEVICE, first layers) and the R9700 (HIP device $split_idx, last layers, head, MTP)" >&2
+  elif [ "${VISION_GPU:-same}" = r9700 ] && [ "$GPU" = igpu ]; then
     vision_idx=$(hip_index_of 120001) || { echo "VISION_GPU=r9700: no R9700 found" >&2; exit 1; }
     set -- "$@" -e "HIP_VISIBLE_DEVICES=$GPU_DEVICE,$vision_idx" -e GUFO_VISION_DEVICE=1
     echo "GPU: igpu = HIP device $GPU_DEVICE, vision encoder on the R9700 (HIP device $vision_idx)" >&2

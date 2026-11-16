@@ -55,6 +55,29 @@ constexpr std::uint32_t kNpuSlicesMax = 16;  ///< C buffers per NPU group
 
 using core::GgmlType;
 
+/// Makes `device` the calling thread's HIP device for the scope (layer
+/// split); a negative device leaves the thread alone.
+class ScopedDevice {
+public:
+  explicit ScopedDevice(int device) {
+    if (device < 0)
+      return;
+    if (hipGetDevice(&previous_) == hipSuccess && previous_ != device &&
+        hipSetDevice(device) == hipSuccess)
+      restore_ = true;
+  }
+  ~ScopedDevice() {
+    if (restore_)
+      (void)hipSetDevice(previous_);
+  }
+  ScopedDevice(const ScopedDevice&) = delete;
+  ScopedDevice& operator=(const ScopedDevice&) = delete;
+
+private:
+  int previous_{-1};
+  bool restore_{false};
+};
+
 void AssignError(std::string* error_msg, const std::string& message) {
   if (error_msg != nullptr) {
     *error_msg = message;
@@ -743,6 +766,11 @@ Session::~Session() {
 
 void Session::RestoreVisionLayout(const qwen::vision::RopeLayout& layout,
                                   hipStream_t stream) {
+  if (back_) {
+    ScopedDevice device_scope(owner_->back_->device());
+    back_->RestoreVisionLayout(layout, owner_->back_->stream());
+  }
+  ScopedDevice device_scope(owner_->device());
   layout.Validate(max_context_);
   const auto* previous = vision_input_.rope();
   vision_input_.RestoreLayout(layout, stream);
@@ -757,6 +785,11 @@ void Session::RestoreVisionLayout(const qwen::vision::RopeLayout& layout,
 }
 
 void Session::PrepareVision(hipStream_t stream) {
+  if (back_) {
+    ScopedDevice device_scope(owner_->back_->device());
+    back_->PrepareVision(owner_->back_->stream());
+  }
+  ScopedDevice device_scope(owner_->device());
   vision_input_.PrepareRope(stream);
   for (auto& attention : attention_)
     attention.rope = vision_input_.rope();
@@ -765,10 +798,17 @@ void Session::PrepareVision(hipStream_t stream) {
 void Session::ConfigureVision(
     std::shared_ptr<const qwen::vision::Prompt> prompt,
     std::shared_ptr<qwen::vision::Encoder> encoder, hipStream_t stream) {
+  ScopedDevice device_scope(owner_->device());
   if (prompt)
     prompt->rope.Validate(max_context_);
   const auto* previous = vision_input_.rope();
   vision_input_.Configure(std::move(prompt), std::move(encoder), stream);
+  if (back_) {
+    // The back's attention layers need the same position layout; the image
+    // embeddings themselves are injected only at the front's embedding.
+    ScopedDevice back_scope(owner_->back_->device());
+    back_->RestoreVisionLayout(vision_input_.layout(), owner_->back_->stream());
+  }
   for (auto& attention : attention_)
     attention.rope = vision_input_.rope();
   if (previous != vision_input_.rope()) {
@@ -780,6 +820,8 @@ void Session::ConfigureVision(
 }
 
 void Session::SetCancellationCheck(std::function<bool()> check) {
+  if (back_)
+    back_->SetCancellationCheck(check);
   cancelled_ = false;
   is_cancelled_ = std::move(check);
   vision_input_.SetCancellationCheck(is_cancelled_);
@@ -822,6 +864,8 @@ std::size_t DeviceFreeMiB() {
 }  // namespace
 
 void Session::ReleaseKv() {
+  if (back_)
+    back_->ReleaseKv();
   if (paged_kv_.empty())
     return;
   const std::size_t before = PagedKvMappedBytes() >> 20;
@@ -1081,6 +1125,10 @@ std::size_t Session::PagedKvMappedBytes() const noexcept {
 
 bool Session::EnsureKv(std::uint32_t rows, std::uint32_t draft_rows,
                        std::string* error) {
+  if (back_ && !back_->EnsureKv(rows, draft_rows, error))
+    return false;
+  if (back_)
+    draft_rows = 0;
   if (paged_kv_.empty())
     return true;
   // Kernels read whole tiles past the last row and gather in blocks, so back
@@ -1174,6 +1222,8 @@ std::size_t Executor::CheckpointSlotBytes(const Session& session) const {
 }
 
 bool Executor::ReservePrefillCheckpoint(const Session& session) const {
+  if (back_ != nullptr)
+    return false;
   if (checkpoint_storage_[0])
     return true;
   try {
@@ -1201,6 +1251,11 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
   // it, attention splits its query groups there (as a pass ending there
   // would), and the K/V rows and raw indexer keys before it stay in place
   // because the ring holds top_k + max_batch rows.
+  if (back_ != nullptr) {
+    AssignError(error_msg, "prefill checkpoints are not available when the "
+                           "layers are split across two devices");
+    return nullptr;
+  }
   if (source.owner_ != this || prefix == 0 || prefix > tokens.size() ||
       slot >= kMaxPassCheckpoints || previous >= prefix ||
       !source.VisionLayout().images.empty()) {
@@ -1324,6 +1379,9 @@ void Session::TrimRollback(std::uint32_t depth) noexcept {
 }
 
 void Session::Reset(bool reuse_mtp) {
+  if (back_)
+    back_->Reset(reuse_mtp);
+  ScopedDevice device_scope(owner_->device());
   // Reset leaves append-only rows intact. Preserve them at the first write
   // that would overwrite them, allowing cancellation to resume by rewind.
   // Scratch is overwritten by the next verification. Retaining its stable
@@ -1529,7 +1587,7 @@ bool Executor::AllocateScratch(std::size_t T, Scratch* out,
     // consume the coherent reader buffer directly, without another device
     // allocation or upload. Its address stays fixed for graph replay; the
     // next-chunk prefetch uses separate storage until this forward finishes.
-    if (out == &s_) {
+    if (out == &s_ && OwnsPle()) {
       void* pinned = nullptr;
       if (!Check(host_allocations_.Allocate(
                      &pinned, T * c.PleEmbeddingDim() * sizeof(float),
@@ -1577,6 +1635,7 @@ bool Executor::AllocateScratch(std::size_t T, Scratch* out,
 std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                                            NgramTable* ngram, Options options,
                                            std::string* error_msg) {
+  ScopedDevice device_scope(model.slice().device);
   std::unique_ptr<Executor> e(new Executor());
   e->model_ = &model;
   e->ngram_ = ngram;
@@ -1588,7 +1647,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       options.max_speculative, 1, e->options_.max_logit_rows);
   qfn_mmq_set_hc_down_deep_prefetch(
       platform::PlatformTuning().hc_down_prefetch ? 1 : 0);
-  if (qfn_mmq_init(0) != 0) {
+  if (qfn_mmq_init(std::max(model.slice().device, 0)) != 0) {
     AssignError(error_msg, "quantized GEMM tier initialization failed");
     return nullptr;
   }
@@ -1699,9 +1758,12 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // The wide mixer route (F16 norm for the epilogue, tiled Q8 norm for the
   // W8A8 down projection) needs the four-stream geometry, 32-wide blocks and
   // a Q8_0 down projection.
+  const std::size_t first_owned =
+      std::min<std::size_t>(model.slice().first, model.layers().size() - 1);
   e->wide_mixer_ = c.hc_count == 4 && c.hidden_size % 32 == 0 &&
                    !model.layers().empty() &&
-                   model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
+                   model.layers()[first_owned].hc_ffn.down.type ==
+                       GgmlType::kQ8_0;
   if (NpuGemm* npu = model.npu(); npu != nullptr) {
     std::string npu_error;
     constexpr std::uint32_t kMaxGroups = 4;
@@ -1860,7 +1922,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
 
 bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
   decode_overlap_ = false;
-  const auto& layers = model_->layers();
+  const auto& all_layers = model_->layers();
+  const std::span<const DeviceLayer> layers(
+      all_layers.data() + layer_begin(), layer_end() - layer_begin());
   // Only Q8_0 shared experts overlap (see Moe).
   if (std::none_of(layers.begin(), layers.end(), [](const DeviceLayer& l) {
         return l.shexp_gate.type == GgmlType::kQ8_0 &&
@@ -1917,13 +1981,50 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
   return true;
 }
 
+bool Executor::SetBack(std::unique_ptr<Executor> back, std::string* error_msg) {
+  if (back == nullptr || back_ != nullptr) {
+    AssignError(error_msg, "layer split needs exactly one back executor");
+    return false;
+  }
+  const auto& c = config();
+  if (layer_begin() != 0 || layer_end() >= c.num_layers ||
+      back->layer_begin() != layer_end() ||
+      back->layer_end() != c.num_layers ||
+      back->options_.max_batch != options_.max_batch) {
+    AssignError(error_msg, "the two executors do not cover the layers once");
+    return false;
+  }
+  if (model_->npu() != nullptr || back->model_->npu() != nullptr) {
+    AssignError(error_msg, "the NPU cannot be used when the layers are split");
+    return false;
+  }
+  // The residual rows travel through pinned host memory both devices map.
+  ScopedDevice device_scope(back->device());
+  void* pinned = nullptr;
+  if (!Check(back->host_allocations_.Allocate(
+                 &pinned,
+                 std::size_t{options_.max_batch} * c.HcDim() * sizeof(float),
+                 hipHostMallocPortable | hipHostMallocMapped |
+                     hipHostMallocCoherent),
+             "pinned split residual buffer", error_msg))
+    return false;
+  back->res_in_host_ = static_cast<float*>(pinned);
+  res_out_host_ = static_cast<float*>(pinned);
+  back_owner_ = std::move(back);
+  back_ = back_owner_.get();
+  return true;
+}
+
 std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
                                                  std::uint32_t max_context,
                                                  std::string* error_msg) const {
+  ScopedDevice device_scope(device());
   std::unique_ptr<Session> s(new Session());
   s->owner_ = this;
-  s->mtp_enabled_ = mode == core::SessionMode::kSpeculative;
-  if (s->mtp_enabled_ && !has_mtp()) {
+  // With a split the draft block, and so MTP state, lives on the back.
+  s->mtp_enabled_ =
+      mode == core::SessionMode::kSpeculative && model_->has_mtp();
+  if (mode == core::SessionMode::kSpeculative && !has_mtp()) {
     AssignError(error_msg, "MTP session requires a loaded predictor");
     return nullptr;
   }
@@ -1968,7 +2069,7 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   const std::size_t kv_row_bytes = kv_row * sizeof(__half);
   const std::size_t pooled_row_bytes = c.indexer_head_dim * sizeof(__half);
   const std::size_t pooled_rows = max_context / c.compress_ratio + 1;
-  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+  for (std::uint32_t il = layer_begin(); il < layer_end(); ++il) {
     if (c.IsLinearLayer(il)) {
       auto& l = s->linear_[il];
       l.conv_state =
@@ -2002,7 +2103,7 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
       }
     }
   }
-  if (c.ple_layer >= 0) {
+  if (HasPle()) {
     const std::size_t hist =
         static_cast<std::size_t>(c.PleConvHistory()) * c.HcDim();
     s->ple_history_ = Alloc<float>(a, hist, error_msg, &s->allocated_bytes_);
@@ -2069,12 +2170,21 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
        !Check(hipStreamSynchronize(stream_), "draft table init", error_msg))) {
     return nullptr;
   }
+  if (back_ != nullptr) {
+    s->back_ = back_->CreateSession(mode, max_context, error_msg);
+    if (!s->back_)
+      return nullptr;
+  }
   return s;
 }
 
 bool Executor::AppendDraftRows(Session& session, std::uint32_t first,
                                std::span<const std::int32_t> ids,
                                std::string* error_msg) const {
+  if (back_ != nullptr)
+    return session.back_ != nullptr &&
+           back_->AppendDraftRows(*session.back_, first, ids, error_msg);
+  ScopedDevice device_scope(device());
   if (ids.empty())
     return true;
   if (session.owner_ != this || session.mtp_.draft_rows == nullptr ||
@@ -2107,6 +2217,10 @@ bool Executor::AppendDraftRows(Session& session, std::uint32_t first,
 
 bool Executor::ClearDraftRows(Session& session, std::uint32_t first,
                               std::string* error_msg) const {
+  if (back_ != nullptr)
+    return session.back_ != nullptr &&
+           back_->ClearDraftRows(*session.back_, first, error_msg);
+  ScopedDevice device_scope(device());
   if (session.owner_ != this || session.mtp_.draft_ids == nullptr ||
       first > speculative::kDraftVocabExtraRows) {
     AssignError(error_msg, "invalid draft table clear");
@@ -2141,6 +2255,13 @@ bool Executor::DraftLogits(const Session& session, const float* x,
 
 bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
                               std::string* error_msg) const {
+  if (back_ != nullptr) {
+    ScopedDevice device_scope(back_->device());
+    if (session.back_ == nullptr ||
+        !back_->EnsureRollback(*session.back_, depth, error_msg))
+      return false;
+  }
+  ScopedDevice device_scope(device());
   if (depth <= session.rollback_depth_)
     return true;
   if (depth >= options_.max_speculative ||
@@ -2152,10 +2273,9 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
   const auto& c = config();
   const std::size_t conv =
       std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
-  const std::size_t linear =
-      c.num_layers - c.num_layers / c.full_attention_interval;
+  const std::size_t linear = OwnedLinearLayers();
   const std::size_t ple =
-      c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
+      HasPle() ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
   session.rollback_allocations_.reserve(depth);
   session.ngram_snapshots_.resize(depth);
   for (auto row = session.rollback_depth_; row < depth; ++row) {
@@ -2169,7 +2289,7 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
     session.rollback_allocations_.push_back(allocation);
     session.rollback_bytes_ += bytes;
     auto* next = allocation;
-    for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    for (std::uint32_t il = layer_begin(); il < layer_end(); ++il) {
       if (!c.IsLinearLayer(il))
         continue;
       session.linear_[il].conv_snapshots.rows[row] = next;
@@ -2192,7 +2312,7 @@ std::size_t Executor::WideSegmentFloats() const {
   const std::size_t full = GdnRollbackRowFloats(
       0, c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim);
   const std::size_t ple =
-      c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
+      HasPle() ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
   constexpr std::uint32_t kRows =
       static_cast<std::uint32_t>(sizeof(RollbackRows::rows) / sizeof(float*));
   std::size_t floats = ple * (kRows + 1);
@@ -2220,7 +2340,7 @@ bool Executor::EnsureWideSegments(std::uint32_t segments,
   const std::size_t full = GdnRollbackRowFloats(
       0, c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim);
   const std::size_t ple =
-      c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
+      HasPle() ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
   constexpr std::uint32_t kRows =
       static_cast<std::uint32_t>(sizeof(RollbackRows::rows) / sizeof(float*));
   while (wide_segments_.size() < segments) {
@@ -2268,14 +2388,14 @@ std::size_t Executor::SessionBytes(
     core::SessionMode mode, std::uint32_t max_context,
     std::uint32_t rollback_depth) const noexcept {
   const auto& c = config();
-  const std::size_t attention = c.num_layers / c.full_attention_interval;
-  const std::size_t linear = c.num_layers - attention;
+  const std::size_t linear = OwnedLinearLayers();
+  const std::size_t attention = (layer_end() - layer_begin()) - linear;
   const std::size_t conv =
       std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
   const std::size_t state =
       std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
   const std::size_t ple =
-      c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
+      HasPle() ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
   // With paged KV the claim covers the reserve, not the whole context: the
   // pages are mapped as sessions grow (see LazyBufferSettings).
   const auto& paged = hip::LazyBufferSettings::Active();
@@ -2302,7 +2422,7 @@ std::size_t Executor::SessionBytes(
           linear * (state + rollback_state)) *
              sizeof(float) +
          attention * (kv + index) + sizeof(Session::Control) +
-         (mode == core::SessionMode::kSpeculative
+         (mode == core::SessionMode::kSpeculative && model_->has_mtp()
               ? kv + index + hidden_rows * c.HcDim() * sizeof(float) +
                     (model_->draft_output().empty()
                          ? 0
@@ -2320,18 +2440,18 @@ std::size_t Executor::DeferredScratchBytes() const {
                                 std::min(8U, options_.max_logit_rows) *
                                 c.vocab_size * sizeof(float)
                           : 0;
-  const auto linear = c.num_layers - c.num_layers / c.full_attention_interval;
+  const auto linear = OwnedLinearLayers();
   const auto conv = std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
   const auto state =
       std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
   const auto ple =
-      c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
+      HasPle() ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
   const auto mutable_bytes = (linear * (conv + state) + ple) * sizeof(float);
   // Slot 0 holds a pass's first in-pass checkpoint. A pass with more takes
   // the others only while it runs (ReleasePassCheckpointStorage).
   if (!checkpoint_storage_[0]) {
     bytes +=
-        mutable_bytes + (has_mtp() ? std::size_t{options_.max_speculative} *
+        mutable_bytes + (model_->has_mtp() ? std::size_t{options_.max_speculative} *
                                          c.HcDim() * sizeof(float)
                                    : 0);
   }
@@ -4225,6 +4345,10 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
 
 bool Executor::KeepHiddenRow(Session& session, std::uint32_t row,
                              std::string* error_msg) const {
+  if (back_ != nullptr)
+    return session.back_ != nullptr &&
+           back_->KeepHiddenRow(*session.back_, row, error_msg);
+  ScopedDevice device_scope(device());
   if (!session.mtp_enabled_ || session.owner_ != this ||
       row >= std::max(options_.max_speculative, max_copy_rows())) {
     AssignError(error_msg, "invalid kept trunk hidden row");
@@ -4242,6 +4366,10 @@ bool Executor::KeepHiddenRow(Session& session, std::uint32_t row,
 
 bool Executor::CopyTrunkHidden(const Session& session, std::span<float> hidden,
                                std::string* error_msg) const {
+  if (back_ != nullptr)
+    return session.back_ != nullptr &&
+           back_->CopyTrunkHidden(*session.back_, hidden, error_msg);
+  ScopedDevice device_scope(device());
   if (!session.mtp_enabled_ || session.owner_ != this ||
       session.position_ == 0 || hidden.empty() ||
       hidden.size() % config().HcDim() != 0 ||
@@ -4396,6 +4524,30 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                        std::string* error_msg,
                        std::span<PrefillCheckpoint* const> checkpoints,
                        std::span<const std::int32_t> next) const {
+  ScopedDevice device_scope(device());
+  if (back_ == nullptr)
+    return ForwardStage(session, tokens, n_logits, logits, mode, error_msg,
+                        checkpoints, next);
+  if (!checkpoints.empty() || session.back_ == nullptr) {
+    AssignError(error_msg, "prefill checkpoints are not available when the "
+                           "layers are split across two devices");
+    return false;
+  }
+  // The front layers end by writing the residual rows to the back's pinned
+  // input buffer and draining their stream; the back layers read them next.
+  if (!ForwardStage(session, tokens, n_logits, logits, mode, error_msg,
+                    checkpoints, next))
+    return false;
+  return back_->Forward(*session.back_, tokens, n_logits, logits, mode,
+                        error_msg, checkpoints, next);
+}
+
+bool Executor::ForwardStage(Session& session,
+                            std::span<const std::int32_t> tokens,
+                            std::uint32_t n_logits, float* logits,
+                            ForwardMode mode, std::string* error_msg,
+                            std::span<PrefillCheckpoint* const> checkpoints,
+                            std::span<const std::int32_t> next) const {
   // Only this call's PLE layer, or its first layer hook, may start the
   // prefetch of `next`.
   struct NextHint {
@@ -4492,7 +4644,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
         end > c.indexer_top_k ? end / c.compress_ratio : session.blocks_);
   }
   const auto ngram = session.ngram_;
-  if (c.ple_layer >= 0) {
+  if (c.ple_layer >= 0 && OwnsPle()) {
     if (ngram_ == nullptr) {
       AssignError(error_msg, "n-gram table is not open");
       return false;
@@ -4543,11 +4695,14 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   // preceding layers before waiting, including on captured graph replay.
   // Both pieces use the same stream and arithmetic as the unsplit graph.
   const std::uint32_t first_layer =
-      graph && c.ple_layer > 0 ? static_cast<std::uint32_t>(c.ple_layer) : 0;
-  if (first_layer > 0) {
+      graph && c.ple_layer > 0 && OwnsPle()
+          ? static_cast<std::uint32_t>(c.ple_layer)
+          : layer_begin();
+  if (first_layer > layer_begin()) {
     const auto prefix = [&] {
       return ForwardBody(session, n, 0, false, speculative, sparse, start_pos,
-                         graph_pool_grid, 0, first_layer, error_msg);
+                         graph_pool_grid, layer_begin(), first_layer,
+                         error_msg);
     };
     constexpr std::uint64_t kPrefixKey = std::uint64_t{1} << 35;
     if (!Run(session, key | kPrefixKey, graph, prefix, error_msg, false)) {
@@ -4555,10 +4710,16 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     }
   }
   const auto body = [&] {
-    return ForwardBody(session, n, n_logits, logits != nullptr, speculative,
-                       sparse, start_pos, graph ? graph_pool_grid : pool_grid,
-                       first_layer, c.num_layers, error_msg, checkpoints,
-                       graph);
+    if (!ForwardBody(session, n, n_logits, logits != nullptr, speculative,
+                     sparse, start_pos, graph ? graph_pool_grid : pool_grid,
+                     first_layer, layer_end(), error_msg, checkpoints, graph))
+      return false;
+    // Front of a split: hand the finished residual rows to the back.
+    return res_out_host_ == nullptr ||
+           CopyPinned(s_.res, res_out_host_,
+                      static_cast<std::size_t>(n) * c.HcDim() * sizeof(float),
+                      hipMemcpyDeviceToHost, stream_,
+                      "split residual download", error_msg);
   };
   // The prefix is already queued. Wait once before the suffix so recording
   // its graph can reuse these pinned rows while the eager pass executes.
@@ -4750,7 +4911,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            bool embeddings_ready) const {
   UseYarn(session);
   const Config& c = config();
-  if (first_layer == 0) {
+  if (first_layer == layer_begin()) {
     if (!CopyPinned(control_host_, session.control_, sizeof(Session::Control),
                     hipMemcpyHostToDevice, stream_, "control upload",
                     error_msg) ||
@@ -4759,16 +4920,42 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                     error_msg)) {
       return false;
     }
-    EmbedTokens(model_->token_embd().data, SmallType(model_->token_embd().type),
-                s_.tokens, s_.res, n, c.hidden_size, c.hc_count, stream_);
-    session.vision_input_.Inject(s_.res, start_pos, n, c.hidden_size,
-                                 c.hc_count, stream_);
+    if (layer_begin() == 0) {
+      EmbedTokens(model_->token_embd().data,
+                  SmallType(model_->token_embd().type), s_.tokens, s_.res, n,
+                  c.hidden_size, c.hc_count, stream_);
+      session.vision_input_.Inject(s_.res, start_pos, n, c.hidden_size,
+                                   c.hc_count, stream_);
+    } else if (!CopyPinned(res_in_host_, s_.res,
+                           static_cast<std::size_t>(n) * c.HcDim() *
+                               sizeof(float),
+                           hipMemcpyHostToDevice, stream_,
+                           "split residual upload", error_msg)) {
+      return false;
+    }
   }
   const auto& layers = model_->layers();
   PassCheckpoints pass_rows;
   for (const auto* checkpoint : checkpoints)
     pass_rows.tokens[pass_rows.count++] = checkpoint->tokens;
   bool normed = false;  ///< xn holds the next mixer's grouped norm of res
+  // GUFO_DEBUG_LAYER_ERRORS=1 drains the device after each step of each layer
+  // of an eager pass and reports the first step that left an error behind.
+  static const bool debug_layers = std::getenv("GUFO_DEBUG_LAYER_ERRORS") != nullptr;
+  const auto check_step = [&](const char* what, std::uint32_t layer) {
+    if (!debug_layers || capturing_)
+      return;
+    const auto drained = hipDeviceSynchronize();
+    const auto last = hipGetLastError();
+    if (drained != hipSuccess || last != hipSuccess) {
+      int dev = -1;
+      (void)hipGetDevice(&dev);
+      std::fprintf(stderr, "[layer-debug] layer %u after %s on device %d: %s / %s\n",
+                   layer, what, dev, hipGetErrorString(drained),
+                   hipGetErrorString(last));
+    }
+  };
+  check_step("embedding", first_layer);
   for (std::uint32_t il = first_layer; il < end_layer; ++il) {
     if (!session.CheckCancellation(error_msg))
       return false;
@@ -4793,6 +4980,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     if (prepared_layer && !FinishPreparedNpu(l, n, error_msg)) {
       return false;
     }
+    check_step("mixer input", il);
     // The last target layer's query outputs have no later cache consumer.
     // Preserve all K/V/indexer rows and the final query's original tile.
     const bool last_attention = WidePrefill(n) && !session.mtp_enabled_ &&
@@ -4818,6 +5006,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       return false;
     }
 
+    check_step(l.linear ? "linear attention" : "attention", il);
     const float* next_norm =
         il + 1 < c.num_layers
             ? (c.IsPleLayer(il + 1) ? nullptr
@@ -4850,8 +5039,10 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         return false;
       // The next layer's mixer follows in this pass (without a PLE step:
       // next_norm is null before a PLE layer).
+      check_step("moe", il);
       Combine(s_.res, next_norm, rows, next_inject,
               il + 1 < end_layer ? &layers[il + 1].hc_attn : nullptr);
+      check_step("combine", il);
       return true;
     };
     if (skipped != 0) {
@@ -4946,11 +5137,16 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     // Only the requested tail needs the head's normalization.
     const std::size_t skip = static_cast<std::size_t>(n - n_logits);
     const DeviceMixer& head = model_->hc_head();
+    check_step("layers", end_layer);
     if (!HcMix(head, s_.res + skip * c.HcDim(), false, s_.mixed, nullptr,
-               n_logits, error_msg) ||
-        !Dense(model_->output(), s_.mixed, s_.logits, n_logits, error_msg)) {
+               n_logits, error_msg)) {
       return false;
     }
+    check_step("head mixer", end_layer);
+    if (!Dense(model_->output(), s_.mixed, s_.logits, n_logits, error_msg)) {
+      return false;
+    }
+    check_step("head projection", end_layer);
     if (download_logits &&
         !CopyPinned(s_.logits, logits_host_,
                     static_cast<std::size_t>(n_logits) * c.vocab_size *
@@ -5141,6 +5337,10 @@ bool Executor::NpuMayRun() const {
 
 bool Executor::SaveRetryBackup(Session& session, std::string* error_msg) const {
   retry_.owner = nullptr;
+  if (back_ != nullptr) {
+    AssignError(error_msg, "no retry backup while the layers are split");
+    return false;
+  }
   if (session.owner_ != this) {
     AssignError(error_msg, "retry backup: session belongs to another executor");
     return false;
@@ -5577,6 +5777,19 @@ bool Executor::ForwardPair(Session& session,
 
 bool Executor::Rollback(Session& session, std::uint32_t keep,
                         std::string* error_msg, float* logits) const {
+  if (back_ != nullptr) {
+    // Each half restores its own layers; the back also holds the logits.
+    if (session.back_ == nullptr ||
+        !RollbackStage(session, keep, error_msg, nullptr))
+      return false;
+    return back_->Rollback(*session.back_, keep, error_msg, logits);
+  }
+  return RollbackStage(session, keep, error_msg, logits);
+}
+
+bool Executor::RollbackStage(Session& session, std::uint32_t keep,
+                             std::string* error_msg, float* logits) const {
+  ScopedDevice device_scope(device());
   const Config& c = config();
   const std::uint32_t n = session.spec_tokens_;
   if (n == 0 || keep == 0 || keep > n) {
@@ -5921,6 +6134,11 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
                             std::string* error_msg,
                             std::shared_ptr<SnapshotState>* deferred,
                             std::shared_ptr<void> storage) const {
+  if (back_ != nullptr) {
+    AssignError(error_msg, "snapshots are not available when the layers are "
+                           "split across two devices");
+    return false;
+  }
   if (session.owner_ != this) {
     AssignError(error_msg, "session belongs to another executor");
     return false;
@@ -6093,6 +6311,11 @@ bool Executor::RestoreSnapshot(Session& session,
                                SnapshotInfo* info, std::string* error_msg,
                                std::uint32_t next_drafts,
                                const SnapshotState* deferred) const {
+  if (back_ != nullptr) {
+    AssignError(error_msg, "snapshots are not available when the layers are "
+                           "split across two devices");
+    return false;
+  }
   if (session.owner_ != this) {
     AssignError(error_msg, "session belongs to another executor");
     return false;
@@ -6399,6 +6622,9 @@ bool Executor::RestoreSnapshot(Session& session,
 
 bool Executor::ReadVerificationRows(std::uint32_t row, std::span<float> logits,
                                     std::string* error_msg) const {
+  if (back_ != nullptr)
+    return back_->ReadVerificationRows(row, logits, error_msg);
+  ScopedDevice device_scope(device());
   const auto vocab = config().vocab_size;
   const auto rows = std::max(options_.max_speculative, wide_rows_);
   if (row >= rows || logits.empty() || logits.size() % vocab != 0 ||
@@ -6418,6 +6644,9 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
                                     const sampling::SamplerState& sampler,
                                     std::span<const std::int32_t> drafts,
                                     std::string* error_msg) const {
+  if (back_ != nullptr)
+    return back_->GreedyMtpPredictions(predictions, sampler, drafts, error_msg);
+  ScopedDevice device_scope(device());
   const auto rows = predictions.size();
   if (rows > 7 && rows < wide_rows_ && drafts.size() == rows &&
       selected_logits_ != nullptr) {
@@ -6524,6 +6753,9 @@ bool Executor::SampledMtpCandidates(
     std::span<std::span<const sampling::LogitCandidate>> output,
     const sampling::SamplerState& sampler, std::span<const std::int32_t> drafts,
     std::string* error_msg) const {
+  if (back_ != nullptr)
+    return back_->SampledMtpCandidates(output, sampler, drafts, error_msg);
+  ScopedDevice device_scope(device());
   const auto rows = output.size();
   if (rows > 7 && rows < wide_rows_ && drafts.size() == rows &&
       selected_logits_ != nullptr &&
@@ -6601,6 +6833,11 @@ bool Executor::MtpForward(Session& session,
                           std::int32_t hidden_row, MtpOutput output,
                           std::string* error_msg,
                           const float* hidden_source) const {
+  if (back_ != nullptr && hidden_source == nullptr)
+    return session.back_ != nullptr &&
+           back_->MtpForward(*session.back_, tokens, hidden_row, output,
+                             error_msg, hidden_source);
+  ScopedDevice device_scope(device());
   DropReadyQ8();
   const auto n = static_cast<std::uint32_t>(tokens.size());
   if (session.owner_ != this ||

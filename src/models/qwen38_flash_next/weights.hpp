@@ -151,6 +151,10 @@ struct MtpWeights {
       std::string* error_msg = nullptr);
 };
 
+/// Encoded bytes of every tensor of `layer` (the device upload is about this
+/// size; the MTP block's fields are included when present).
+[[nodiscard]] std::size_t LayerBytes(const LayerWeights& layer) noexcept;
+
 /// Hyper-connection inject and GDN alpha/beta tensors of `layer` stored as
 /// Q8_0. The official trunk GGUF keeps them in F32; the device expands Q8_0
 /// copies to F32 at load, because their W8A8 route breaks copied identifiers.

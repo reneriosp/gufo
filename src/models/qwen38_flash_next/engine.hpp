@@ -130,6 +130,8 @@ private:
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
   std::unique_ptr<NgramTable> ngram_;
   std::unique_ptr<rocm::DeviceModel> device_;
+  /// Layer split: the layers, head and draft block on the second device.
+  std::unique_ptr<rocm::DeviceModel> back_device_;
   std::unique_ptr<rocm::Executor> executor_;
   std::shared_ptr<qwen::vision::Encoder> vision_;
   MtpBatchController batch_policy_;

@@ -329,3 +329,37 @@ std::size_t ExpandedQ8_0Tensors(const LayerWeights& layer) noexcept {
 }
 
 }  // namespace gufo::models::qwen38_flash_next
+
+namespace gufo::models::qwen38_flash_next {
+
+std::size_t LayerBytes(const LayerWeights& l) noexcept {
+  std::size_t bytes = 0;
+  const auto add = [&](const TensorRef& t) {
+    if (!t.empty())
+      bytes += t.SizeBytes();
+  };
+  const auto mixer = [&](const HcMixer& m) {
+    add(m.norm);
+    add(m.down);
+    add(m.up);
+    add(m.inject);
+  };
+  mixer(l.hc_attn);
+  mixer(l.hc_ffn);
+  for (const TensorRef* t :
+       {&l.ssm_qkv,     &l.ssm_gate,       &l.ssm_conv1d,  &l.ssm_alpha,
+        &l.ssm_beta,    &l.ssm_dt,         &l.ssm_a,       &l.ssm_norm,
+        &l.ssm_out,     &l.attn_q,         &l.attn_k,      &l.attn_v,
+        &l.attn_out,    &l.attn_q_norm,    &l.attn_k_norm, &l.indexer_q,
+        &l.indexer_k,   &l.indexer_q_norm, &l.indexer_k_norm,
+        &l.ple_key,     &l.ple_value,      &l.ple_norm_key,
+        &l.ple_norm_query, &l.ple_norm_conv, &l.ple_conv1d, &l.router,
+        &l.ffn_gate_exps, &l.ffn_up_exps,  &l.ffn_down_exps,
+        &l.shexp_gate_inp, &l.shexp_gate,  &l.shexp_up,    &l.shexp_down,
+        &l.nextn_enorm, &l.nextn_hnorm,    &l.nextn_eh_proj})
+    add(*t);
+  mixer(l.nextn_head);
+  return bytes;
+}
+
+}  // namespace gufo::models::qwen38_flash_next

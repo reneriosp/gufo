@@ -187,6 +187,8 @@ void Executor::CombineBatch(float* res, const float* gamma,
 
 bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
                                std::string* error) const {
+  if (back_ != nullptr)
+    return Fail(error, "concurrent MTP decoding is not available when the layers are split across two devices");
   const Config& c = config();
   DropReadyQ8();
   if (!has_mtp() || items.empty() || items.size() > kBatchSessions) {
@@ -480,6 +482,8 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
 
 bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
                         std::string* error) const {
+  if (back_ != nullptr)
+    return Fail(error, "concurrent MTP decoding is not available when the layers are split across two devices");
   selected_logits_ = nullptr;
   if (!has_mtp() || items.empty() || items.size() > kBatchSessions ||
       items.size() > options_.max_batch) {
@@ -854,6 +858,8 @@ bool Executor::ForwardWide(Session& session,
 
 bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                                 std::string* error) const {
+  if (back_ != nullptr)
+    return Fail(error, "concurrent decoding is not available when the layers are split across two devices");
   selected_logits_ = nullptr;
   wide_rows_ = 0;
   DropReadyQ8();

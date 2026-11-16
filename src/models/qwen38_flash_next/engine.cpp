@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <gufo/ext/gguf_reader.hpp>
+#include <hip/hip_runtime.h>
 #include <limits>
 #include <optional>
 #include <type_traits>
@@ -60,6 +61,100 @@ void AssignError(std::string* error_msg, std::string_view message) {
   if (error_msg != nullptr) {
     *error_msg = message;
   }
+
+
+}
+
+/// Where the layers go when GUFO_SPLIT_DEVICE names a second device.
+struct SplitPlan {
+  bool requested{false};
+  bool valid{false};
+  std::uint32_t first_back{0};  ///< first layer on the back device
+  int front_device{0};
+  int back_device{-1};
+};
+
+/// GUFO_SPLIT_DEVICE=<hip device> holds the last layers, the head and the MTP
+/// block on that device, the first layers and the embedding on the current
+/// one. GUFO_SPLIT_LAYER picks the first back layer; otherwise as many layers
+/// as fit the back device's free memory, less GUFO_SPLIT_RESERVE_MIB
+/// (default 8192: scratch, session state, kernels) and the head, embedding
+/// and draft block, are placed there. GUFO_SPLIT_BACK_MIB caps the layers'
+/// weight bytes.
+SplitPlan PlanSplit(const ModelWeights& w, const MtpWeights* mtp,
+                    std::string* error_msg) {
+  SplitPlan plan;
+  const char* device = std::getenv("GUFO_SPLIT_DEVICE");
+  if (device == nullptr || device[0] == '\0')
+    return plan;
+  plan.requested = true;
+  plan.back_device = std::atoi(device);
+  int count = 0;
+  if (hipGetDevice(&plan.front_device) != hipSuccess ||
+      hipGetDeviceCount(&count) != hipSuccess || plan.back_device < 0 ||
+      plan.back_device >= count || plan.back_device == plan.front_device) {
+    AssignError(error_msg, "GUFO_SPLIT_DEVICE must name a second HIP device");
+    return plan;
+  }
+  const Config& c = w.config;
+  const std::uint32_t lowest = std::max<std::uint32_t>(
+      1, c.ple_layer >= 0 ? static_cast<std::uint32_t>(c.ple_layer) + 1 : 1);
+  if (c.num_layers < lowest + 1) {
+    AssignError(error_msg, "the model has too few layers to split");
+    return plan;
+  }
+  const auto env_mib = [](const char* name, std::uint64_t fallback) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0'
+               ? static_cast<std::uint64_t>(std::atoll(v))
+               : fallback;
+  };
+  std::uint32_t first = c.num_layers;
+  if (const char* v = std::getenv("GUFO_SPLIT_LAYER");
+      v != nullptr && v[0] != '\0') {
+    first = static_cast<std::uint32_t>(std::atoi(v));
+  } else {
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    if (hipSetDevice(plan.back_device) != hipSuccess ||
+        hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
+      (void)hipSetDevice(plan.front_device);
+      AssignError(error_msg, "cannot query the second device's memory");
+      return plan;
+    }
+    (void)hipSetDevice(plan.front_device);
+    const bool tied = w.output.data == w.token_embd.data;
+    std::uint64_t fixed =
+        w.token_embd.SizeBytes() + (tied ? 0 : w.output.SizeBytes());
+    fixed += w.hc_head.norm.SizeBytes() + w.hc_head.down.SizeBytes() +
+             w.hc_head.up.SizeBytes();
+    if (mtp != nullptr)
+      fixed += LayerBytes(mtp->block);
+    const std::uint64_t reserve = env_mib("GUFO_SPLIT_RESERVE_MIB", 8192) << 20;
+    std::uint64_t budget =
+        free_bytes > reserve + fixed ? free_bytes - reserve - fixed : 0;
+    if (const std::uint64_t cap = env_mib("GUFO_SPLIT_BACK_MIB", 0); cap != 0)
+      budget = std::min(budget, cap << 20);
+    std::uint64_t used = 0;
+    while (first > lowest) {
+      // Conversions at upload (stacked F16 copies, expanded injects) add
+      // a few percent to the encoded bytes.
+      const std::uint64_t bytes = LayerBytes(w.layers[first - 1]) / 100 * 104;
+      if (used + bytes > budget)
+        break;
+      used += bytes;
+      --first;
+    }
+  }
+  if (first < lowest || first >= c.num_layers) {
+    AssignError(error_msg,
+                "no layer fits the second device (GUFO_SPLIT_LAYER, "
+                "GUFO_SPLIT_RESERVE_MIB)");
+    return plan;
+  }
+  plan.first_back = first;
+  plan.valid = true;
+  return plan;
 }
 
 constexpr std::array<char, 8> kSessionSnapshotMagic{'Q', 'F', 'N', 'S',
@@ -170,25 +265,52 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     }
     m->mtp_weights_ = std::make_unique<MtpWeights>(std::move(*mtp));
   }
+  const SplitPlan split = PlanSplit(*m->weights_, m->mtp_weights_.get(), error_msg);
+  if (split.requested && !split.valid)
+    return nullptr;
+  rocm::DeviceSlice front_slice;
+  rocm::DeviceSlice back_slice;
+  if (split.valid) {
+    front_slice = {0, split.first_back, true, false, false, split.front_device};
+    back_slice = {split.first_back, 0xFFFFFFFFU, true, true, true,
+                  split.back_device};
+  }
   m->device_ = rocm::DeviceModel::Upload(*m->weights_, *m->reader_,
                                          m->mtp_weights_.get(),
-                                         m->mtp_reader_.get(), error_msg);
+                                         m->mtp_reader_.get(), error_msg,
+                                         front_slice);
   if (!m->device_) {
     return nullptr;
   }
+  if (split.valid) {
+    m->back_device_ = rocm::DeviceModel::Upload(
+        *m->weights_, *m->reader_, m->mtp_weights_.get(),
+        m->mtp_reader_.get(), error_msg, back_slice);
+    if (!m->back_device_)
+      return nullptr;
+    (void)hipSetDevice(split.front_device);
+  }
+  // The head, and so the draft vocabulary, lives on the back with a split.
+  rocm::DeviceModel& head_model =
+      m->back_device_ ? *m->back_device_ : *m->device_;
   if (m->mtp_weights_ &&
-      m->device_->output().rows > speculative::kDraftVocabPrefix) {
+      head_model.output().rows > speculative::kDraftVocabPrefix) {
     std::vector<std::int32_t> specials;
     for (std::uint32_t id = speculative::kDraftVocabPrefix;
-         id < m->device_->output().rows; ++id)
+         id < head_model.output().rows; ++id)
       if (m->tokenizer_->IsSpecialToken(id))
         specials.push_back(static_cast<std::int32_t>(id));
     // A vocabulary with more special tokens than table rows drafts over the
     // full head.
     if (specials.size() < speculative::kDraftVocabExtraRows) {
       m->draft_specials_ = static_cast<std::uint32_t>(specials.size());
-      if (!m->device_->SetDraftVocab(speculative::kDraftVocabPrefix,
-                                     std::move(specials), error_msg))
+      if (m->back_device_)
+        (void)hipSetDevice(split.back_device);
+      const bool drafted = head_model.SetDraftVocab(
+          speculative::kDraftVocabPrefix, std::move(specials), error_msg);
+      if (m->back_device_)
+        (void)hipSetDevice(split.front_device);
+      if (!drafted)
         return nullptr;
       m->draft_subset_ = true;
     }
@@ -206,6 +328,20 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
       rocm::Executor::Create(*m->device_, m->ngram_.get(), exec, error_msg);
   if (!m->executor_) {
     return nullptr;
+  }
+  if (m->back_device_) {
+    auto back = rocm::Executor::Create(*m->back_device_, nullptr, exec,
+                                       error_msg);
+    if (!back || !m->executor_->SetBack(std::move(back), error_msg))
+      return nullptr;
+    std::fprintf(stderr,
+                 "layer split: layers 0-%u on device %d (%.1f GiB), layers "
+                 "%u-%u, head and MTP on device %d (%.1f GiB)\n",
+                 split.first_back - 1, split.front_device,
+                 static_cast<double>(m->device_->resident_bytes()) / (1 << 30),
+                 split.first_back, c.num_layers - 1, split.back_device,
+                 static_cast<double>(m->back_device_->resident_bytes()) /
+                     (1 << 30));
   }
   return m;
 }
@@ -275,7 +411,7 @@ std::uint32_t Model::PrefillThroughCapacity() const noexcept {
 }
 
 bool Model::HasMtp() const noexcept {
-  return device_->has_mtp();
+  return back_device_ ? back_device_->has_mtp() : device_->has_mtp();
 }
 
 std::size_t Model::ExpandedQ8_0Tensors() const noexcept {
@@ -303,6 +439,7 @@ const Config& Model::config() const noexcept {
 }
 
 std::size_t Model::ResidentBytes() const noexcept {
+  // Memory of the second device is not part of the unified-memory budget.
   return device_->resident_bytes() + (vision_ ? vision_->ResidentBytes() : 0);
 }
 

@@ -109,7 +109,9 @@ public:
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
 
-  [[nodiscard]] bool mtp_enabled() const noexcept { return mtp_enabled_; }
+  [[nodiscard]] bool mtp_enabled() const noexcept {
+    return back_ ? back_->mtp_enabled_ : mtp_enabled_;
+  }
   [[nodiscard]] std::uint32_t position() const noexcept { return position_; }
   [[nodiscard]] std::uint32_t max_context() const noexcept {
     return max_context_;
@@ -221,6 +223,9 @@ private:
     std::int32_t* draft_ids{nullptr};
   };
 
+  /// Layer split: the session state of the layers on the back executor's
+  /// device (and the draft block, and the head). Null without a split.
+  std::unique_ptr<Session> back_;
   mutable bool cancelled_{false};
   std::uint64_t mutation_epoch_{0};
   const Executor* owner_{nullptr};
@@ -341,6 +346,27 @@ public:
   [[nodiscard]] static std::unique_ptr<Executor> Create(
       const DeviceModel& model, NgramTable* ngram, Options options,
       std::string* error_msg = nullptr);
+
+  /// Layer split across two devices. This executor holds the first layers
+  /// (DeviceSlice::end) and the embedding; `back` holds the rest, the head and
+  /// the draft block on its own device. Every Forward runs the front layers,
+  /// hands the residual rows to `back` through pinned host memory, and
+  /// returns what `back` produces. Concurrent decode batches, wide
+  /// verification, prefill checkpoints, snapshots, the NPU and image prompts
+  /// are not available while split.
+  [[nodiscard]] bool SetBack(std::unique_ptr<Executor> back,
+                             std::string* error_msg);
+  [[nodiscard]] bool split() const noexcept { return back_ != nullptr; }
+  [[nodiscard]] int device_id() const noexcept { return model_->slice().device; }
+  /// This executor's sessions carry the PLE convolution history.
+  [[nodiscard]] bool HasPle() const noexcept {
+    return config().ple_layer >= 0 &&
+           static_cast<std::uint32_t>(config().ple_layer) >=
+               std::min(model_->slice().first, config().num_layers) &&
+           static_cast<std::uint32_t>(config().ple_layer) <
+               std::min(model_->slice().end, config().num_layers);
+  }
+  [[nodiscard]] const DeviceModel& model() const noexcept { return *model_; }
 
   [[nodiscard]] std::unique_ptr<Session> CreateSession(
       core::SessionMode mode, std::uint32_t max_context,
@@ -589,6 +615,10 @@ public:
 
   /// Rewinds the draft block's own context.
   void MtpRewind(Session& session, std::uint32_t position) const {
+    if (back_ != nullptr) {
+      back_->MtpRewind(*session.back_, position);
+      return;
+    }
     if (session.continuation_hooks_ && position < session.mtp_.position)
       session.continuation_hooks_->BeforeWrite(
           true, position, session.mtp_.position,
@@ -602,7 +632,7 @@ public:
   }
   [[nodiscard]] std::uint32_t MtpPosition(
       const Session& session) const noexcept {
-    return session.mtp_.position;
+    return session.back_ ? session.back_->mtp_.position : session.mtp_.position;
   }
 
   [[nodiscard]] const Config& config() const noexcept {
@@ -614,9 +644,47 @@ public:
   [[nodiscard]] std::uint32_t max_speculative() const noexcept {
     return options_.max_speculative;
   }
-  [[nodiscard]] bool has_mtp() const noexcept { return model_->has_mtp(); }
+  [[nodiscard]] bool has_mtp() const noexcept {
+    return back_ != nullptr ? back_->has_mtp() : model_->has_mtp();
+  }
 
 private:
+  friend class Session;
+  /// Layer split (see SetBack). `back_` is set on the front executor; the
+  /// back executor's own role follows from its model's DeviceSlice.
+  std::unique_ptr<Executor> back_owner_;
+  Executor* back_{nullptr};
+  /// Pinned residual rows the front's last layer writes and the back's first
+  /// layer reads ([max_batch][hc_dim] floats). Allocated by the back.
+  float* res_in_host_{nullptr};
+  float* res_out_host_{nullptr};  ///< front: the back's res_in_host_
+  [[nodiscard]] std::uint32_t layer_begin() const noexcept {
+    return std::min(model_->slice().first, config().num_layers);
+  }
+  [[nodiscard]] std::uint32_t layer_end() const noexcept {
+    return std::min(model_->slice().end, config().num_layers);
+  }
+  /// Whether this executor runs the PLE layer (and so reads the n-gram rows).
+  [[nodiscard]] bool OwnsPle() const noexcept {
+    return config().ple_layer < 0 ||
+           (static_cast<std::uint32_t>(config().ple_layer) >= layer_begin() &&
+            static_cast<std::uint32_t>(config().ple_layer) < layer_end());
+  }
+  [[nodiscard]] int device() const noexcept { return model_->slice().device; }
+  /// Layers this executor runs that carry recurrent state.
+  [[nodiscard]] std::uint32_t OwnedLinearLayers() const noexcept {
+    std::uint32_t count = 0;
+    for (std::uint32_t il = layer_begin(); il < layer_end(); ++il)
+      count += config().IsLinearLayer(il) ? 1U : 0U;
+    return count;
+  }
+  bool RollbackStage(Session& session, std::uint32_t keep,
+                     std::string* error_msg, float* logits) const;
+  bool ForwardStage(Session& session, std::span<const std::int32_t> tokens,
+                    std::uint32_t n_logits, float* logits, ForwardMode mode,
+                    std::string* error_msg,
+                    std::span<PrefillCheckpoint* const> checkpoints,
+                    std::span<const std::int32_t> next) const;
   /// NPU offload buffers (ported from the fork): one A buffer per 4096-token
   /// group of a chunk and kNpuSlicesMax C buffers per group.
   std::vector<int> npu_a_;

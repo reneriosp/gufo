@@ -587,11 +587,25 @@ extern "C" int qfn_mmq_quantize_q8_1(
         return -1;
     }
     const int64_t ne10_padded = GGML_PAD((int64_t)K, MATRIX_ROW_PADDING);
+    if (const hipError_t earlier = hipGetLastError(); earlier != hipSuccess)
+        fprintf(stderr, "qfn_mmq_quantize_q8_1: error left by an earlier call: %s\n", hipGetErrorString(earlier));
     quantize_row_q8_1_hip(
         X_f32, nullptr, X_q8, GGML_TYPE_Q8_0, K,
         (int64_t)K, (int64_t)K * N, (int64_t)K * N,
         ne10_padded, N, 1, 1, stream);
-    return hipGetLastError() == hipSuccess ? 0 : -2;
+    const hipError_t status = hipGetLastError();
+    if (status != hipSuccess) {
+        int dev = -1;
+        hipGetDevice(&dev);
+        int sdev = -1;
+        hipStreamGetDevice(stream, &sdev);
+        hipPointerAttribute_t ax{}, ay{};
+        hipPointerGetAttributes(&ax, X_f32);
+        hipPointerGetAttributes(&ay, X_q8);
+        fprintf(stderr, "qfn_mmq_quantize_q8_1: %s on device %d (N=%d K=%d stream %p of device %d; x on device %d, q8 on device %d)\n",
+                hipGetErrorString(status), dev, N, K, (void *) stream, sdev, ax.device, ay.device);
+    }
+    return status == hipSuccess ? 0 : -2;
 }
 
 // The 320-row HC down projection has too few waves to hide its long K
