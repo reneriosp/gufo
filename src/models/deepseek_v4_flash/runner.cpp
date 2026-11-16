@@ -20,6 +20,7 @@
 
 #include "gufo/ext/experimental/admission_query.hpp"
 #include "gufo/ext/component_cache_resources.hpp"
+#include "gufo/ext/experimental/admission_query.hpp"
 #include "gufo/ext/gguf_identity.hpp"
 #include "gufo/ext/host_budget.hpp"
 #include "gufo/ext/text.hpp"
@@ -231,11 +232,9 @@ public:
 
   [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
     std::optional<std::size_t> capacity;
-    const auto memory =
-        hip::QueryAdmissionMemory(hip::kAdmissionHostMarginBytes);
-    if (memory.has_value()) {
+    if (const auto memory = gufo::hip::QueryAdmissionMemory()) {
       capacity = memory->free_bytes;
-      hip::LogStateCapacity(*memory, *capacity, 0, 0);
+      gufo::hip::LogStateCapacity(*memory, *capacity, 0, 0);
     }
     return {
         .resident_weights_bytes = std::nullopt,

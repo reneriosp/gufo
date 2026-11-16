@@ -78,10 +78,57 @@ pkg_check_modules(WEBP REQUIRED IMPORTED_TARGET libwebp)
 # Extension-only libraries come from each selected extension's manifest
 # `packages` (gufo_build_discovered_extensions).
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+# The NPU runtime only needs XRT's coreutil library. Import it directly:
+# XRT's package config validates every exported target, including optional
+# static OpenCL libraries that may not be installed. On Windows, use XRT from
+# C:\xrt; do not set XILINX_XRT there because the NPU driver supplies XRT.
+set(_GUFO_XRT_PREFIXES /opt/xilinx/xrt C:/xrt/xrt_sdk/xrt)
+if(XRT_DIR)
+  get_filename_component(_GUFO_XRT_CONFIG_PREFIX "${XRT_DIR}/../../.." ABSOLUTE)
+  list(PREPEND _GUFO_XRT_PREFIXES "${_GUFO_XRT_CONFIG_PREFIX}")
+endif()
+if(DEFINED ENV{XILINX_XRT} AND NOT "$ENV{XILINX_XRT}" STREQUAL "")
+  list(PREPEND _GUFO_XRT_PREFIXES "$ENV{XILINX_XRT}")
+endif()
+find_path(GUFO_XRT_INCLUDE_DIR NAMES xrt/xrt_bo.h
+  HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES include REQUIRED)
+if(WIN32)
+  find_library(GUFO_XRT_COREUTIL_LIBRARY NAMES xrt_coreutil
+    HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES lib lib64 REQUIRED)
+  add_library(XRT::xrt_coreutil UNKNOWN IMPORTED)
+else()
+  # Production XRT is dynamically linked; do not fall back to a static archive.
+  set(_GUFO_SAVED_FIND_LIBRARY_SUFFIXES "${CMAKE_FIND_LIBRARY_SUFFIXES}")
+  set(CMAKE_FIND_LIBRARY_SUFFIXES .so)
+  find_library(GUFO_XRT_COREUTIL_LIBRARY NAMES xrt_coreutil
+    HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES lib lib64 REQUIRED)
+  set(CMAKE_FIND_LIBRARY_SUFFIXES "${_GUFO_SAVED_FIND_LIBRARY_SUFFIXES}")
+  unset(_GUFO_SAVED_FIND_LIBRARY_SUFFIXES)
+  add_library(XRT::xrt_coreutil SHARED IMPORTED)
+endif()
+set_target_properties(XRT::xrt_coreutil PROPERTIES
+  IMPORTED_LOCATION "${GUFO_XRT_COREUTIL_LIBRARY}"
+  INTERFACE_INCLUDE_DIRECTORIES "${GUFO_XRT_INCLUDE_DIR}")
+if(NOT WIN32)
+  set_property(TARGET XRT::xrt_coreutil PROPERTY INTERFACE_LINK_LIBRARIES uuid)
+endif()
+unset(_GUFO_XRT_PREFIXES)
+unset(_GUFO_XRT_CONFIG_PREFIX)
 set(GUFO_FFMPEG_EXECUTABLE "ffmpeg" CACHE STRING
   "FFmpeg executable used for generated media")
 set(GUFO_FFPROBE_EXECUTABLE "ffprobe" CACHE STRING
   "FFprobe executable used to validate generated media")
+
+# clang-cl (Windows) ignores GCC-style driver options such as -ffast-math,
+# -ffp-contract=off or -fno-slp-vectorize; its only diagnostic is a
+# -Wunknown-argument warning. Prefix such options with ${GUFO_CLANG_OPTION} so
+# they reach clang on both platforms.
+if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
+    AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+  set(GUFO_CLANG_OPTION "/clang:")
+else()
+  set(GUFO_CLANG_OPTION "")
+endif()
 
 # CPU-only builds exist for host checks; production targets gfx1151 only.
 option(ENGINE_ENABLE_HIP "Build the gfx1151 HIP backend" ON)
@@ -302,9 +349,15 @@ if (ENGINE_ENABLE_HIP)
 endif()
 
 add_subdirectory(src/core/platform)
-add_subdirectory(src/core/png_decode)
+add_subdirectory(src/core/rust)
+# The in-tree NPU designs, compiled with IRON when available (or prebuilt) and
+# installed to share/gufo/npu/<name>, where gufo::npu::FindDesign looks for them.
+include(cmake/GufoNpuDesigns.cmake)
+include(cmake/GufoNpuDesignList.cmake)
+add_subdirectory(src/core/npu)
 
 add_library(gufo_core STATIC
+  src/core/base64.cpp
   src/core/image.cpp
   src/core/crypto/sha256.cpp
   src/core/gguf_reader.cpp
@@ -312,15 +365,17 @@ add_library(gufo_core STATIC
   src/core/json_constraint.cpp
   src/core/json_schema_lexeme.cpp
   src/core/json_schema_regex.cpp
+  src/core/lora/adapter.cpp
   src/core/sampling.cpp
   src/core/sampling_logit_row.cpp
   src/core/hip/hipblaslt_plan_database.cpp
   src/core/quant/ggml_dequant.cpp
   src/core/quant/ggml_gemm.cpp
+  src/core/audio.cpp
 )
 target_include_directories(gufo_core PUBLIC ${CMAKE_SOURCE_DIR})
-target_link_libraries(gufo_core PUBLIC gufo_platform ICU::uc ICU::i18n
-  Threads::Threads gufo_png_decode JPEG::JPEG PkgConfig::WEBP CURL::libcurl
+target_link_libraries(gufo_core PUBLIC gufo_platform gufo_npu ICU::uc ICU::i18n
+  Threads::Threads gufo_rust JPEG::JPEG PkgConfig::WEBP CURL::libcurl
   OpenSSL::Crypto)
 
 # Family libraries come before the model that needs them; they may depend on
@@ -420,6 +475,8 @@ endif()
 add_library(gufo_http STATIC
   src/cli/serve/audio_buffer.cpp
   src/cli/serve/image_api.cpp
+  src/cli/serve/image_service.cpp
+  src/cli/serve/sdapi.cpp
   src/cli/serve/audio_asr_api.cpp
   src/cli/serve/asr_service.cpp
   src/cli/serve/embeddings_api.cpp
@@ -429,6 +486,7 @@ add_library(gufo_http STATIC
   src/cli/serve/video_api.cpp
   src/cli/serve/video_jobs.cpp
   src/cli/serve/http_server.cpp
+  src/cli/serve/multipart.cpp
   src/cli/serve/websocket.cpp
   src/cli/serve/asr_websocket.cpp
   src/cli/serve/voice_websocket.cpp
@@ -469,7 +527,8 @@ include(cmake/GufoExtensionSdk.cmake)
 gufo_extension_sdk(gufo)
 target_sources(gufo PRIVATE src/cli/extension/modules.cpp
   src/cli/extension/store.cpp src/cli/extension/extension.cpp
-  src/cli/extension/registry.cpp)
+  src/cli/extension/registry.cpp src/cli/model/catalog.cpp
+  src/cli/model/download.cpp src/cli/model/model.cpp src/cli/model/store.cpp)
 set_property(SOURCE src/cli/extension/modules.cpp
   src/cli/extension/store.cpp APPEND PROPERTY
   COMPILE_DEFINITIONS GUFO_EXTENSION_BUILD_ID="${gufo_extension_build_id}"
@@ -507,22 +566,33 @@ if (BUILD_TESTING OR GUFO_BUILD_TOOLS)
 endif()
 
 if (ENGINE_ENABLE_HIP AND GUFO_BUILD_TOOLS)
-  find_path(ROCTX_INCLUDE_DIR rocprofiler-sdk-roctx/roctx.h REQUIRED)
-  find_library(ROCTX_LIBRARY NAMES rocprofiler-sdk-roctx REQUIRED)
-  add_executable(gufo-kernel-bench
-    src/cli/bench/kernel_bench_main.cpp
-  )
-  target_compile_definitions(gufo-kernel-bench PRIVATE
-    GUFO_REVISION="${GUFO_REVISION}")
-  target_include_directories(gufo-kernel-bench SYSTEM PRIVATE
-    ${ROCTX_INCLUDE_DIR})
-  target_link_libraries(gufo-kernel-bench PRIVATE
-    gufo_kernel_bench_support
-    gufo_diagnostics
-    gufo_core
-    ${GUFO_QWEN_LIBRARIES}
-    gufo_qwen_kernels
-    ${ROCTX_LIBRARY})
+  # TheRock for Windows ships no roctx; skip only gufo-kernel-bench there so
+  # the other tools (e.g. qwen27b_verify_sweep) still build.
+  if (WIN32)
+    find_path(ROCTX_INCLUDE_DIR rocprofiler-sdk-roctx/roctx.h)
+    find_library(ROCTX_LIBRARY NAMES rocprofiler-sdk-roctx)
+  else()
+    find_path(ROCTX_INCLUDE_DIR rocprofiler-sdk-roctx/roctx.h REQUIRED)
+    find_library(ROCTX_LIBRARY NAMES rocprofiler-sdk-roctx REQUIRED)
+  endif()
+  if (ROCTX_INCLUDE_DIR AND ROCTX_LIBRARY)
+    add_executable(gufo-kernel-bench
+      src/cli/bench/kernel_bench_main.cpp
+    )
+    target_compile_definitions(gufo-kernel-bench PRIVATE
+      GUFO_REVISION="${GUFO_REVISION}")
+    target_include_directories(gufo-kernel-bench SYSTEM PRIVATE
+      ${ROCTX_INCLUDE_DIR})
+    target_link_libraries(gufo-kernel-bench PRIVATE
+      gufo_kernel_bench_support
+      gufo_diagnostics
+      gufo_core
+      ${GUFO_QWEN_LIBRARIES}
+      gufo_qwen_kernels
+      ${ROCTX_LIBRARY})
+  else()
+    message(STATUS "gufo: roctx not found, skipping gufo-kernel-bench")
+  endif()
 
   add_executable(tune_hipblaslt tools/bench/tune_hipblaslt.cpp)
   target_link_libraries(tune_hipblaslt PRIVATE gufo_core gufo_qwen_kernels
@@ -538,14 +608,12 @@ install(FILES
   DESTINATION share/gufo/eval)
 install(FILES LICENSE NOTICE THIRD_PARTY_NOTICES.md DESTINATION share/licenses/gufo)
 install(DIRECTORY licenses/ DESTINATION share/licenses/gufo/third-party)
-if (NOT WIN32)
-install(CODE "execute_process(COMMAND \"${CMAKE_COMMAND}\" -E create_symlink gufo \"\$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/bin/gufo-server\")")
-else()
-  install(CODE "execute_process(COMMAND \"${CMAKE_COMMAND}\" -E copy \"\$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/bin/gufo.exe\" \"\$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/bin/gufo-server.exe\")")
-endif()
+include(cmake/GufoInstallExecutableAlias.cmake)
 if (ENGINE_ENABLE_HIP AND GUFO_BUILD_TOOLS)
-  install(TARGETS gufo-kernel-bench tune_hipblaslt
-    DESTINATION bin)
+  install(TARGETS tune_hipblaslt DESTINATION bin)
+  if (TARGET gufo-kernel-bench)
+    install(TARGETS gufo-kernel-bench DESTINATION bin)
+  endif()
 endif()
 
 # CTest integration
@@ -692,6 +760,11 @@ function(gufo_qwen_image_21_register_tests)
   target_link_libraries(qwen_image_21_test PRIVATE gufo_qwen_image_21 gufo_test_support)
   add_test(NAME qwen_image_21_test COMMAND qwen_image_21_test)
   set_tests_properties(qwen_image_21_test PROPERTIES LABELS "cpu;models;qwen-image")
+  add_executable(qwen_image_21_lora_test
+    ${PROJECT_SOURCE_DIR}/tests/models/qwen_image_21/lora_test.cpp)
+  target_link_libraries(qwen_image_21_lora_test PRIVATE gufo_qwen_image_21)
+  add_test(NAME qwen_image_21_lora_test COMMAND qwen_image_21_lora_test)
+  set_tests_properties(qwen_image_21_lora_test PROPERTIES LABELS "cpu;models;qwen-image")
   if(ENGINE_ENABLE_HIP AND TARGET gufo_qwen_image_21_hip)
     add_executable(qwen_image_21_weight_upload_test
       ${PROJECT_SOURCE_DIR}/tests/models/qwen_image_21/weights_test.cpp)
@@ -703,13 +776,18 @@ function(gufo_qwen_image_21_register_tests)
       LABELS "gpu;qwen-image" SKIP_RETURN_CODE 77)
     add_executable(qwen_image_21_kernel_test
       ${PROJECT_SOURCE_DIR}/tests/models/qwen_image_21/kernel_test.hip)
-    target_link_libraries(qwen_image_21_kernel_test PRIVATE gufo_qwen_image_21 gufo_qwen_image_21_hip)
+    target_link_libraries(qwen_image_21_kernel_test PRIVATE gufo_qwen_image_21 gufo_qwen_image_21_hip
+      hip::host roc::hipblas)
     add_test(NAME qwen_image_21_kernel_test COMMAND qwen_image_21_kernel_test)
     set_tests_properties(qwen_image_21_kernel_test PROPERTIES
       LABELS "gpu;qwen-image" SKIP_RETURN_CODE 77)
     add_executable(qwen_image_21_probe
       ${PROJECT_SOURCE_DIR}/tools/models/qwen_image_21/probe.cpp)
     target_link_libraries(qwen_image_21_probe PRIVATE gufo_qwen_image_21 gufo_qwen_image_21_hip)
+    add_executable(qwen_image_21_lora_dump
+      ${PROJECT_SOURCE_DIR}/tools/models/qwen_image_21/lora_dump.cpp)
+    target_link_libraries(qwen_image_21_lora_dump PRIVATE gufo_qwen_image_21 gufo_qwen_image_21_hip
+      hip::host roc::hipblas OpenSSL::Crypto)
   endif()
 endfunction()
 
@@ -776,6 +854,7 @@ endfunction()
   add_executable(transcribe_cli_test
     tests/cli/transcribe_test.cpp
     src/cli/transcribe/transcribe.cpp
+    src/cli/provider_options.cpp
     src/cli/serve/audio_buffer.cpp)
   target_link_libraries(transcribe_cli_test PRIVATE gufo_core gufo_ext_runtime)
   add_test(NAME transcribe_cli_test COMMAND transcribe_cli_test
@@ -797,11 +876,23 @@ endfunction()
   # The test writes its PNG cases with zlib directly.
   find_package(ZLIB REQUIRED)
   add_executable(png_decode_test
-    tests/core/png_decode_test.cpp
-    tests/core/png_reference.cpp)
+    tests/core/png_decode_test.cpp)
   target_link_libraries(png_decode_test PRIVATE gufo_core PNG::PNG ZLIB::ZLIB)
   add_test(NAME png_decode_test COMMAND png_decode_test)
   set_tests_properties(png_decode_test PROPERTIES LABELS "cpu;image;correctness")
+
+  add_executable(audio_decode_test tests/core/audio_decode_test.cpp)
+  target_link_libraries(audio_decode_test PRIVATE gufo_core)
+  target_compile_definitions(audio_decode_test PRIVATE
+    GUFO_AUDIO_DECODE_FIXTURES="${PROJECT_SOURCE_DIR}/tests/fixtures/audio")
+  add_test(NAME audio_decode_test COMMAND audio_decode_test)
+  set_tests_properties(audio_decode_test PROPERTIES LABELS "cpu;audio;correctness")
+
+  add_executable(wav_decode_test
+    tests/core/wav_decode_test.cpp)
+  target_link_libraries(wav_decode_test PRIVATE gufo_core)
+  add_test(NAME wav_decode_test COMMAND wav_decode_test)
+  set_tests_properties(wav_decode_test PROPERTIES LABELS "cpu;audio;correctness")
 
   add_executable(heap_placement_test tests/core/heap_placement_test.cpp)
   target_link_libraries(heap_placement_test PRIVATE gufo_core)
@@ -840,6 +931,19 @@ endfunction()
   add_test(NAME quote_tracker_test COMMAND quote_tracker_test)
   set_tests_properties(quote_tracker_test PROPERTIES LABELS "cpu;server;api")
 
+  # Image provider startup options and request capabilities with fake
+  # providers; no sockets, so it runs on every host.
+  add_executable(image_api_test tests/cli/image_api_test.cpp)
+  target_link_libraries(image_api_test PRIVATE gufo_http gufo_llm_cli)
+  add_test(NAME image_api_test COMMAND image_api_test)
+  set_tests_properties(image_api_test PROPERTIES LABELS "cpu;server;api;image")
+
+  # The A1111 (sdapi) image API with a recording runner; no sockets.
+  add_executable(sdapi_test tests/cli/sdapi_test.cpp)
+  target_link_libraries(sdapi_test PRIVATE gufo_http gufo_llm_cli)
+  add_test(NAME sdapi_test COMMAND sdapi_test)
+  set_tests_properties(sdapi_test PROPERTIES LABELS "cpu;server;api;image")
+
   # the trace suite simulates RLIMIT_FSIZE
   if (NOT WIN32)
   add_executable(trace_test tests/cli/trace_test.cpp)
@@ -847,6 +951,36 @@ endfunction()
   add_test(NAME trace_test COMMAND trace_test)
   set_tests_properties(trace_test PROPERTIES LABELS "cpu;server;trace")
   endif()
+
+  add_executable(base64_test
+    tests/core/base64_test.cpp)
+  target_link_libraries(base64_test PRIVATE gufo_http)
+  add_test(NAME base64_test COMMAND base64_test)
+  set_tests_properties(base64_test PROPERTIES LABELS "cpu;server;correctness")
+
+  add_executable(websocket_frame_test
+    tests/cli/websocket_frame_test.cpp)
+  target_link_libraries(websocket_frame_test PRIVATE gufo_core)
+  add_test(NAME websocket_frame_test COMMAND websocket_frame_test)
+  set_tests_properties(websocket_frame_test PROPERTIES
+    LABELS "cpu;server;correctness")
+
+  add_executable(http_request_test
+    tests/cli/http_request_test.cpp)
+  target_link_libraries(http_request_test PRIVATE gufo_core)
+  add_test(NAME http_request_test COMMAND http_request_test)
+  set_tests_properties(http_request_test PROPERTIES
+    LABELS "cpu;server;http;correctness")
+
+  add_executable(multipart_test
+    tests/cli/multipart_test.cpp
+    tests/cli/multipart_reference.cpp)
+  target_link_libraries(multipart_test PRIVATE gufo_http)
+  target_compile_definitions(multipart_test PRIVATE
+    GUFO_MULTIPART_FIXTURES="${PROJECT_SOURCE_DIR}/tests/fixtures/multipart")
+  add_test(NAME multipart_test COMMAND multipart_test)
+  set_tests_properties(multipart_test PROPERTIES
+    LABELS "cpu;server;http;correctness")
 
   # These HTTP/WebSocket suites drive raw POSIX sockets or fork() directly.
   if (NOT WIN32)
@@ -925,6 +1059,16 @@ endfunction()
     extension_model_core_includes_gate
     extension_serving_boundary_gate extension_target_ownership_gate
     PROPERTIES LABELS "cpu;repository" TIMEOUT 30)
+
+  add_test(NAME npu_decoder_plan_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/npu_decoder_plan_test.py)
+  set_tests_properties(npu_decoder_plan_test PROPERTIES LABELS "cpu;npu" TIMEOUT 30)
+
+  add_test(NAME npu_prefill_plan_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/npu_prefill_plan_test.py)
+  set_tests_properties(npu_prefill_plan_test PROPERTIES LABELS "cpu;npu" TIMEOUT 30)
 
   add_test(NAME check_docs_test
     COMMAND ${Python3_EXECUTABLE}
@@ -1066,6 +1210,13 @@ endfunction()
     set_tests_properties(text_cli_dispatch_${command} PROPERTIES LABELS "cpu;cli;extensions")
   endforeach()
 
+  add_executable(extension_diagnostics_test
+    tests/cli/extension_diagnostics_test.cpp
+    src/cli/extension_diagnostics.cpp)
+  target_link_libraries(extension_diagnostics_test PRIVATE gufo_ext_runtime)
+  add_test(NAME extension_diagnostics_test COMMAND extension_diagnostics_test)
+  set_tests_properties(extension_diagnostics_test PROPERTIES LABELS "cpu;cli;extensions")
+
   # H3 host contracts share an object with generation. In HIP builds that
   # object references the backend implementations, so tests need both tiers.
   set(gufo_minimax_h3_test_libraries gufo_minimax_h3)
@@ -1079,6 +1230,7 @@ endfunction()
       src/cli/video/video.cpp
     )
     target_link_libraries(video_cli_test PRIVATE gufo_core ${gufo_minimax_h3_test_libraries} gufo_ext_runtime)
+    gufo_target_extensions(video_cli_test EXTENSIONS ${gufo_selected_extensions})
     add_test(NAME video_cli_test COMMAND video_cli_test)
     set_tests_properties(video_cli_test PROPERTIES
       LABELS "cpu;server;cli;minimax-h3;quality")
@@ -1095,6 +1247,7 @@ endfunction()
 
     add_executable(video_api_test
       tests/cli/video_api_test.cpp
+      src/cli/serve/multipart.cpp
       src/cli/serve/video_api.cpp
       src/cli/serve/video_jobs.cpp
     )
@@ -1295,6 +1448,14 @@ endfunction()
   set_tests_properties(minimax_h3_sampling_test PROPERTIES
     LABELS "cpu;models;minimax-h3;layout;schedule;rng;quality")
 
+  add_executable(minimax_h3_presentation_test
+    tests/models/minimax_h3_presentation_test.cpp)
+  target_link_libraries(minimax_h3_presentation_test PRIVATE gufo_core ${gufo_minimax_h3_test_libraries})
+  add_test(NAME minimax_h3_presentation_test COMMAND minimax_h3_presentation_test)
+  set_tests_properties(minimax_h3_presentation_test PROPERTIES
+    LABELS "cpu;models;minimax-h3;presentation;tokenizer;external-model"
+    SKIP_RETURN_CODE 77)
+
   add_executable(minimax_h3_generation_test
     tests/models/minimax_h3_generation_test.cpp)
   target_link_libraries(minimax_h3_generation_test PRIVATE gufo_core ${gufo_minimax_h3_test_libraries})
@@ -1385,6 +1546,52 @@ endfunction()
       ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:platform_library_fixture>")
   endif()
 
+  add_library(npu_dispatch_fixture SHARED tests/core/npu_dispatch_fixture.cpp)
+  set_target_properties(npu_dispatch_fixture PROPERTIES
+    WINDOWS_EXPORT_ALL_SYMBOLS ON
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/core"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/core")
+  add_executable(npu_test tests/core/npu_test.cpp)
+  target_include_directories(npu_test PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(npu_test PRIVATE gufo_npu)
+  add_dependencies(npu_test npu_dispatch_fixture)
+  add_test(NAME npu_test COMMAND npu_test
+    "$<TARGET_FILE:npu_dispatch_fixture>" "${CMAKE_CURRENT_BINARY_DIR}/tests/core/npu-sysfs")
+  set_tests_properties(npu_test PROPERTIES LABELS "cpu;npu")
+  add_executable(npu_host_ops_test tests/core/npu_host_ops_test.cpp)
+  target_include_directories(npu_host_ops_test PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(npu_host_ops_test PRIVATE gufo_npu)
+  add_test(NAME npu_host_ops_test COMMAND npu_host_ops_test)
+  set_tests_properties(npu_host_ops_test PROPERTIES LABELS "cpu;npu")
+
+  # On-device NPU checks of the in-tree designs (compiled with IRON when
+  # available, see gufo_npu_design above) against double references; skipped
+  # without an NPU.
+  if(GUFO_NPU_DESIGNS_AVAILABLE)
+    add_executable(npu_device_test tests/core/npu_device_test.cpp)
+    target_include_directories(npu_device_test PRIVATE ${PROJECT_SOURCE_DIR})
+    target_link_libraries(npu_device_test PRIVATE gufo_npu)
+    add_dependencies(npu_device_test npu_design_q8gemm)
+    add_test(NAME npu_device_test COMMAND npu_device_test "${q8gemm_NPU_DIR}")
+    set_tests_properties(npu_device_test PROPERTIES LABELS "npu" SKIP_RETURN_CODE 77)
+  endif()
+  if(GUFO_NPU_DESIGNS_AVAILABLE)
+    add_executable(npu_qwen3dec_device_test tests/core/npu_qwen3dec_device_test.cpp)
+    target_include_directories(npu_qwen3dec_device_test PRIVATE ${PROJECT_SOURCE_DIR})
+    target_link_libraries(npu_qwen3dec_device_test PRIVATE gufo_npu)
+    add_dependencies(npu_qwen3dec_device_test npu_design_qwen3dec)
+    add_test(NAME npu_qwen3dec_device_test COMMAND npu_qwen3dec_device_test "${qwen3dec_NPU_DIR}" 5)
+    set_tests_properties(npu_qwen3dec_device_test PROPERTIES LABELS "npu" SKIP_RETURN_CODE 77)
+  endif()
+  if(GUFO_NPU_DESIGNS_AVAILABLE)
+    add_executable(npu_bfp_device_test tests/core/npu_bfp_device_test.cpp)
+    target_include_directories(npu_bfp_device_test PRIVATE ${PROJECT_SOURCE_DIR})
+    target_link_libraries(npu_bfp_device_test PRIVATE gufo_npu)
+    add_dependencies(npu_bfp_device_test npu_design_bfpgemm)
+    add_test(NAME npu_bfp_device_test COMMAND npu_bfp_device_test "${bfpgemm_NPU_DIR}")
+    set_tests_properties(npu_bfp_device_test PROPERTIES LABELS "npu" SKIP_RETURN_CODE 77)
+  endif()
+
   # the publish suite drives descriptors through dup2
   if (NOT WIN32)
   add_executable(platform_publish_test
@@ -1397,13 +1604,11 @@ endfunction()
   set_tests_properties(platform_publish_test PROPERTIES LABELS "cpu;platform")
   endif()
 
-  # the prefault fixture maps pages with mmap
-  if (NOT WIN32)
+  # POSIX checks with mmap, Windows with a file view and QueryWorkingSetEx
   add_executable(platform_prefault_test tests/core/platform_prefault_test.cpp)
   target_link_libraries(platform_prefault_test PRIVATE Threads::Threads)
   add_test(NAME platform_prefault_test COMMAND platform_prefault_test)
   set_tests_properties(platform_prefault_test PROPERTIES LABELS "cpu;platform")
-  endif()
 
   include(cmake/PlatformTests.cmake)
 
@@ -1458,6 +1663,18 @@ endfunction()
       LABELS "hip;gpu;gfx1151;models;qwen3-tts;talker;voice-design;base;quality;external-model;slow"
       SKIP_RETURN_CODE 77)
 
+    # The NPU Base encoders against the GPU ones (needs both; label npu).
+    add_executable(qwen3_tts_npu_encoders_hip_test
+      tests/models/qwen3_tts/npu_encoders_test.cpp)
+    target_include_directories(qwen3_tts_npu_encoders_hip_test PRIVATE ${PROJECT_SOURCE_DIR})
+    target_link_libraries(qwen3_tts_npu_encoders_hip_test PRIVATE
+      gufo_qwen3_tts gufo_qwen3_tts_hip hip::host)
+    add_test(NAME qwen3_tts_npu_encoders_hip_test
+      COMMAND qwen3_tts_npu_encoders_hip_test
+        ${PROJECT_SOURCE_DIR}/tests/functional/fixtures/audio/clear-english-voice.wav)
+    set_tests_properties(qwen3_tts_npu_encoders_hip_test PROPERTIES
+      LABELS "npu;hip;gpu;models;qwen3-tts;base;external-model"
+      SKIP_RETURN_CODE 77)
     add_executable(qwen3_tts_base_encoders_hip_test
       tests/models/qwen3_tts/base_encoders_hip_test.cpp)
     target_link_libraries(qwen3_tts_base_encoders_hip_test PRIVATE
@@ -1559,6 +1776,32 @@ endfunction()
       COMMAND minimax_h3_video_vae_hip_test)
     set_tests_properties(minimax_h3_video_vae_real PROPERTIES
       LABELS "gpu;hip;gfx1151;minimax-h3;video;vae;quality;external-model;very-slow"
+      SKIP_RETURN_CODE 77)
+
+    add_executable(minimax_h3_video_vae_encoder_hip_test
+      tests/models/minimax_h3_video_vae_encoder_hip_test.hip)
+    target_compile_definitions(minimax_h3_video_vae_encoder_hip_test PRIVATE
+      GUFO_H3_SOURCE_MANIFEST="${CMAKE_CURRENT_SOURCE_DIR}/src/models/minimax_h3/MINIMAX_H3_FL2VA_BF16.source-manifest.json"
+      GUFO_H3_VAE_ENCODER_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/minimax_h3/video-vae-encoder-oracle-v1.json")
+    target_link_libraries(minimax_h3_video_vae_encoder_hip_test PRIVATE
+      gufo_core gufo_minimax_h3 gufo_minimax_h3_hip hip::host)
+    add_test(NAME minimax_h3_video_vae_encoder_real
+      COMMAND minimax_h3_video_vae_encoder_hip_test)
+    set_tests_properties(minimax_h3_video_vae_encoder_real PROPERTIES
+      LABELS "gpu;hip;gfx1151;minimax-h3;video;vae;encoder;quality;external-model;slow"
+      SKIP_RETURN_CODE 77)
+
+    add_executable(minimax_h3_vision_tower_hip_test
+      tests/models/minimax_h3_vision_tower_hip_test.hip)
+    target_compile_definitions(minimax_h3_vision_tower_hip_test PRIVATE
+      GUFO_H3_SOURCE_MANIFEST="${CMAKE_CURRENT_SOURCE_DIR}/src/models/minimax_h3/MINIMAX_H3_FL2VA_BF16.source-manifest.json"
+      GUFO_H3_VISION_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/minimax_h3/vision-tower-oracle-v1.json")
+    target_link_libraries(minimax_h3_vision_tower_hip_test PRIVATE
+      gufo_core gufo_minimax_h3 gufo_minimax_h3_hip hip::host)
+    add_test(NAME minimax_h3_vision_tower_real
+      COMMAND minimax_h3_vision_tower_hip_test)
+    set_tests_properties(minimax_h3_vision_tower_real PROPERTIES
+      LABELS "gpu;hip;gfx1151;minimax-h3;vision;tower;quality;external-model;slow"
       SKIP_RETURN_CODE 77)
 
     add_executable(minimax_h3_audio_vae_hip_test

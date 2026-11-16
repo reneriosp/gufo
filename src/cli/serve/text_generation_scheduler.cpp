@@ -73,6 +73,35 @@ struct OutputBudget {
 
 struct ScheduledRequest;
 
+/// Prompt KV bytes reserved by requests that have not finished. The budget is
+/// sampled from the runner's host claim, so queued work cannot overcommit it
+/// before the prefill that actually commits those pages runs.
+struct PromptBudget {
+  void Release(std::size_t bytes) noexcept {
+    if (bytes > 0)
+      reserved_bytes.fetch_sub(bytes, std::memory_order_acq_rel);
+  }
+
+  [[nodiscard]] bool TryReserve(std::size_t bytes, std::size_t budget,
+                                std::size_t& remaining,
+                                std::size_t minimum_reserved = 0) noexcept {
+    std::size_t current = reserved_bytes.load(std::memory_order_relaxed);
+    while (true) {
+      const auto charged = std::max(current, minimum_reserved);
+      remaining = charged < budget ? budget - charged : 0;
+      if (bytes > remaining)
+        return false;
+      const std::size_t updated = current + bytes;
+      if (reserved_bytes.compare_exchange_weak(current, updated,
+                                               std::memory_order_acq_rel,
+                                               std::memory_order_relaxed))
+        return true;
+    }
+  }
+
+  std::atomic<std::size_t> reserved_bytes{0};
+};
+
 /// Requests holding each execution session, for `/slots`. No other mutex is
 /// acquired while this table's mutex is held.
 struct SessionTable {
@@ -95,8 +124,13 @@ struct ScheduledRequest {
   bool cache_prompt{true};
   bool cache_persist{true};
   std::size_t cache_prefix_tokens{0};
+  // Align the prompt to a live frontier when admitted (#1154); the value
+  // says whether a chat template trimmed reply whitespace.
+  std::optional<bool> align_frontier;
   bool stop_at_eos{true};
   std::size_t token_limit{1};
+  std::size_t prompt_state_bytes{0};
+  std::shared_ptr<PromptBudget> prompt_budget;
   sampling::SamplingConfig sampling;
   TextGenerationScheduler::CancellationCheck external_cancellation;
   bool publish_token_pieces{false};
@@ -180,6 +214,9 @@ struct ScheduledRequest {
   std::optional<TextGenerationScheduler::Clock::time_point>
       publication_wait_start;
   bool publication_waiting{false};
+  /// Set once the prompt-state charge is returned, either when the request
+  /// reaches terminal or by the destructor if it never did.
+  bool prompt_released{false};
   TextPendingPublication publication;
   detail::PublicationWaitEstimate::Milliseconds publication_wait_limit{};
   // The held `/slots` session while counted_processing is set. Only the
@@ -198,6 +235,10 @@ struct ScheduledRequest {
     // Return any remaining charge when the last request owner releases it.
     if (output_budget != nullptr)
       output_budget->Release(buffered_output_bytes);
+    // Terminal normally returns the prompt-state charge; this covers a request
+    // discarded before it ran.
+    if (prompt_budget != nullptr && !prompt_released)
+      prompt_budget->Release(prompt_state_bytes);
   }
 };
 
@@ -260,6 +301,11 @@ void PublishTerminal(const std::shared_ptr<ScheduledRequest>& request,
     }
     request->failure = std::move(failure);
     request->terminal = true;
+    // Return the in-flight promise even if a streaming client keeps its handle.
+    // Retained session pages remain visible to live host-headroom samples.
+    if (request->prompt_budget != nullptr &&
+        !std::exchange(request->prompt_released, true))
+      request->prompt_budget->Release(request->prompt_state_bytes);
     if (std::exchange(request->counted_processing, false)) {
       if (request->session != kNoSession) {
         const std::lock_guard<std::mutex> sessions_lock(
@@ -536,6 +582,21 @@ void PrepareStructuredOutput(const TextModelRunner& runner) {
   Logger::Info("loader", line.str());
 }
 
+// Every text runner declares a scheduling profile; the policy rejects one
+// that does not.
+sched::Policy SchedulingPolicy(const std::shared_ptr<TextRunnerPool>& pool,
+                               const TextSchedulerPolicy& scheduler_policy) {
+  if (pool == nullptr) {
+    throw std::invalid_argument(
+        "text generation scheduler runner pool must not be null");
+  }
+  const auto descriptor = pool->runner().Descriptor();
+  return sched::Policy(
+      {.profile = descriptor.scheduling,
+       .incremental_prefill = descriptor.capabilities.incremental_prefill,
+       .unit_tokens = scheduler_policy.prefill_unit_tokens});
+}
+
 }  // namespace
 
 struct TextGenerationScheduler::Request::Impl {
@@ -550,11 +611,10 @@ struct TextGenerationScheduler::Request::Impl {
 
 struct TextGenerationScheduler::Impl {
   Impl(std::shared_ptr<TextRunnerPool> model_runner_pool,
-       TextPrefillPolicy model_prefill_policy,
        TextSchedulerPolicy model_scheduler_policy)
       : runner_pool(std::move(model_runner_pool)),
-        prefill_policy(model_prefill_policy),
         scheduler_policy(model_scheduler_policy),
+        policy(SchedulingPolicy(runner_pool, model_scheduler_policy)),
         output_budget(std::make_shared<OutputBudget>(
             model_scheduler_policy.max_buffered_output_bytes_total)) {
     if (runner_pool == nullptr) {
@@ -562,9 +622,7 @@ struct TextGenerationScheduler::Impl {
           "text generation scheduler runner pool must not be null");
     }
     sessions = std::make_shared<SessionTable>(runner_pool->capacity());
-    if (scheduler_policy.max_pending_requests == 0 ||
-        scheduler_policy.max_pending_requests_per_client == 0 ||
-        scheduler_policy.max_pending_requests_per_client >
+    if (scheduler_policy.max_pending_requests_per_client >
             scheduler_policy.max_pending_requests ||
         scheduler_policy.max_output_bytes_per_request == 0 ||
         scheduler_policy.max_buffered_output_bytes_per_request == 0 ||
@@ -575,10 +633,6 @@ struct TextGenerationScheduler::Impl {
     }
     incremental_prefill_supported =
         runner_pool->runner().Descriptor().capabilities.incremental_prefill;
-    policy = sched::Policy(
-        {.decode_active_tokens = prefill_policy.decode_active_tokens,
-         .incremental_prefill = incremental_prefill_supported,
-         .profile = runner_pool->runner().Descriptor().scheduling});
     final_token_advance_required =
         runner_pool->runner()
             .Descriptor()
@@ -710,6 +764,14 @@ struct TextGenerationScheduler::Impl {
             static_cast<std::int64_t>(queued_count),
         std::memory_order_relaxed);
     queued_count = count;
+  }
+
+  /// Sessions no admitted request holds. Lock order: queue_mutex, then
+  /// sessions->mutex, as in PopQueued.
+  [[nodiscard]] std::size_t FreeSessions() const {
+    const std::lock_guard<std::mutex> lock(sessions->mutex);
+    return static_cast<std::size_t>(std::count(
+        sessions->requests.begin(), sessions->requests.end(), nullptr));
   }
 
   /// The next queued request. One that continues the state an idle slot still
@@ -1131,6 +1193,23 @@ struct TextGenerationScheduler::Impl {
     return true;
   }
 
+  /// Aligns a replayed answer to the frontier that sampled it. Admission runs
+  /// after earlier requests on this scheduler committed their frontiers, so
+  /// an immediate retry after a cancelled stream sees the cancelled frontier
+  /// regardless of when its HTTP request arrived.
+  void AlignToLiveFrontier(ScheduledRequest& request) const {
+    const auto chat_template = std::exchange(request.align_frontier, {});
+    if (!chat_template ||
+        !runner_pool->AlignToLiveFrontier(
+            request.prompt, request.cache_prefix_tokens, *chat_template))
+      return;
+    // The aligned prompt stays below the context; keep its output room.
+    const auto context = runner_pool->runner().Descriptor().max_context;
+    request.result.prompt_tokens = request.prompt.size();
+    request.token_limit =
+        std::min(request.token_limit, context - request.prompt.size());
+  }
+
   /// A parked request resumes once its leader's checkpoint is retained, or
   /// once the leader can no longer publish it.
   [[nodiscard]] bool SharedPrefixSettled(
@@ -1260,6 +1339,7 @@ struct TextGenerationScheduler::Impl {
         if (CompleteIfStopped(request)) {
           continue;
         }
+        AlignToLiveFrontier(*request);
         if (WaitForSharedPrefix(request, residents, waiting.size())) {
           waiting.push_back(std::move(request));
           continue;
@@ -1537,7 +1617,7 @@ struct TextGenerationScheduler::Impl {
                 std::to_string(limit.count() / 1000) +
                 " s (estimated wait " + std::to_string(seconds) +
                 " s); retry later",
-            seconds));
+            std::nullopt, std::nullopt, seconds));
         return false;
       }
     }
@@ -1555,7 +1635,7 @@ struct TextGenerationScheduler::Impl {
         failure = std::make_exception_ptr(TextGenerationError(
             TextGenerationErrorCode::kMemoryExhausted,
             "the server does not have enough free memory for this request "
-            "right now; retry later",
+            "right now; retry later", std::nullopt, std::nullopt,
             static_cast<std::size_t>(std::ceil(expected / 1000.0))));
       Logger::Info(
           "scheduler",
@@ -2341,7 +2421,14 @@ struct TextGenerationScheduler::Impl {
           request->decode_due = true;
           decoding.push_back(std::move(request));
         } else {
-          prefilling->push_back(std::move(request));
+          // A ready capture has already waited through its peer's turn.
+          // Preserve older waiters, but resume before the last peer repeats.
+          auto next = prefilling->end();
+          if (!prefilling->empty() &&
+              prefilling->back()->id == last_prefill_request_id) {
+            --next;
+          }
+          prefilling->insert(next, std::move(request));
         }
       }
     }
@@ -3061,7 +3148,7 @@ struct TextGenerationScheduler::Impl {
                      TextGenerationErrorCode::kMemoryExhausted,
                      "a suspended request could not be brought back: not "
                      "enough free memory; retry later",
-                     60)));
+                     std::nullopt, std::nullopt, 60)));
         if (detail::PreemptedNow().load(std::memory_order_relaxed) > 0)
           detail::PreemptedNow().fetch_sub(1, std::memory_order_relaxed);
         it = preempted.erase(it);
@@ -3258,7 +3345,6 @@ struct TextGenerationScheduler::Impl {
   }
 
   std::shared_ptr<TextRunnerPool> runner_pool;
-  TextPrefillPolicy prefill_policy;
   TextSchedulerPolicy scheduler_policy;
   sched::Policy policy;
   // Reused by every work-unit decision.
@@ -3270,6 +3356,8 @@ struct TextGenerationScheduler::Impl {
   double yield_ms{0};
   detail::PublicationWaitEstimate publication_prefill;
   std::shared_ptr<OutputBudget> output_budget;
+  std::shared_ptr<PromptBudget> prompt_budget =
+      std::make_shared<PromptBudget>();
   std::shared_ptr<SessionTable> sessions;
   bool incremental_prefill_supported{false};
   bool final_token_advance_required{true};
@@ -3394,6 +3482,13 @@ TextRequestPhase TextGenerationScheduler::Request::phase() const noexcept {
                : TextRequestPhase::kTerminal;
 }
 
+#ifdef GUFO_CACHE_TESTING
+bool SnapshotPendingForTesting(
+    const TextGenerationScheduler::Request& request) {
+  return request && request.impl_->request->runner_request.SnapshotPending();
+}
+#endif
+
 TextGenerationScheduler::Result TextGenerationScheduler::Request::Wait(
     const TokenCallback& on_token, const ProgressCallback& on_progress,
     const StartCallback& on_start) {
@@ -3515,9 +3610,8 @@ void TextGenerationScheduler::Request::Cancel() noexcept {
 
 TextGenerationScheduler::TextGenerationScheduler(
     std::shared_ptr<TextRunnerPool> runner_pool,
-    TextPrefillPolicy prefill_policy, TextSchedulerPolicy scheduler_policy)
-    : impl_(std::make_unique<Impl>(std::move(runner_pool), prefill_policy,
-                                   scheduler_policy)) {}
+    TextSchedulerPolicy scheduler_policy)
+    : impl_(std::make_unique<Impl>(std::move(runner_pool), scheduler_policy)) {}
 
 TextGenerationScheduler::~TextGenerationScheduler() = default;
 
@@ -3548,6 +3642,26 @@ std::size_t TextGenerationScheduler::max_buffered_output_bytes()
       std::memory_order_relaxed);
 }
 
+std::optional<TextGenerationScheduler::PromptAdmissionBudget>
+TextGenerationScheduler::PromptAdmissionBudgetSnapshot() const {
+  const auto& claim = impl_->runner_pool->resource_claim();
+  if (!claim.prompt_admission_budget_bytes.has_value() ||
+      !claim.prompt_state_bytes_per_token.has_value() ||
+      *claim.prompt_state_bytes_per_token == 0)
+    return std::nullopt;
+  const auto budget = claim.prompt_admission_available_bytes
+                          ? std::min(*claim.prompt_admission_budget_bytes,
+                                     claim.prompt_admission_available_bytes())
+                          : *claim.prompt_admission_budget_bytes;
+  const auto used =
+      impl_->prompt_budget->reserved_bytes.load(std::memory_order_relaxed);
+  return PromptAdmissionBudget{
+      .budget_bytes = budget,
+      .used_bytes = used,
+      .available_bytes = used < budget ? budget - used : 0,
+  };
+}
+
 TextGenerationScheduler::Request TextGenerationScheduler::Submit(
     std::vector<TextRunnerToken> prompt, std::size_t max_tokens,
     const sampling::SamplingConfig& sampling,
@@ -3572,6 +3686,20 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
                             "; increase --context or shorten the conversation");
   }
   const std::size_t available = context - prompt.size();
+  const std::size_t prompt_tokens = prompt.size();
+  const auto& admission_claim = impl_->runner_pool->resource_claim();
+  std::optional<std::size_t> prompt_state_bytes;
+  std::optional<std::size_t> prompt_budget_bytes;
+  if (admission_claim.prompt_state_bytes_per_token.has_value() &&
+      admission_claim.prompt_admission_budget_bytes.has_value()) {
+    const auto per_token = *admission_claim.prompt_state_bytes_per_token;
+    if (per_token != 0) {
+      if (prompt_tokens > std::numeric_limits<std::size_t>::max() / per_token)
+        throw std::length_error("prompt state byte claim overflows");
+      prompt_state_bytes = prompt_tokens * per_token;
+      prompt_budget_bytes = *admission_claim.prompt_admission_budget_bytes;
+    }
+  }
   sampling.Validate();
   ValidateStopSequences(metadata.stop_sequences);
   if (!metadata.stop_sequences.empty() && !impl_->incremental_text_is_exact)
@@ -3586,8 +3714,6 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
   request->result.prompt_tokens = prompt.size();
   request->result.token_metrics_recorded = true;
   request->result.client_id = request->client_id;
-  request->result.configured_active_prefill_tokens =
-      impl_->prefill_policy.decode_active_tokens;
   request->result.requested_logical_concurrency =
       impl_->runner_pool->capacity();
   request->result.execution_plan =
@@ -3597,6 +3723,12 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
   request->cache_prompt = metadata.cache_prompt;
   request->cache_persist = metadata.cache_persist;
   request->cache_prefix_tokens = metadata.cache_prefix_tokens;
+  // A client replays the previous answer as text, and the next prompt's
+  // tokenization of it need not match the sampled tokens (#1154). Comparing
+  // that text needs exact per-token decoding.
+  if (metadata.cache_prompt && request->prompt_context == nullptr &&
+      impl_->incremental_text_is_exact)
+    request->align_frontier = metadata.chat_template;
   request->stop_at_eos = metadata.stop_at_eos;
   request->token_limit =
       max_tokens > 0 ? std::min(max_tokens, available) : available;
@@ -3639,12 +3771,38 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
   TextGenerationErrorCode refusal_code = TextGenerationErrorCode::kQueueFull;
   std::string refusal_message;
   std::string_view refusal_reason;  // empty when the request was admitted
+  std::optional<std::size_t> refusal_required_bytes;
+  std::optional<std::size_t> refusal_remaining_bytes;
   std::size_t decision_queued = 0;
   std::size_t decision_client_queued = 0;
   // Snapshot for the admission log: once the block below unlocks, the
   // scheduler thread owns the request and moves `prompt` out of it, so any
   // later read of the vector would race even though the shared_ptr survives.
   std::size_t admitted_prompt_tokens = 0;
+  const auto reserve_prompt = [&] {
+    // Sample outstanding promises before host headroom: a request can commit
+    // its rows and release its charge during the sample without freeing them.
+    const auto outstanding =
+        impl_->prompt_budget->reserved_bytes.load(std::memory_order_acquire);
+    const auto budget =
+        admission_claim.prompt_admission_available_bytes
+            ? std::min(*prompt_budget_bytes,
+                       admission_claim.prompt_admission_available_bytes())
+            : *prompt_budget_bytes;
+    std::size_t remaining = 0;
+    if (!impl_->prompt_budget->TryReserve(
+            *prompt_state_bytes, budget, remaining,
+            admission_claim.prompt_admission_available_bytes ? outstanding
+                                                             : 0)) {
+      refusal_remaining_bytes = remaining;
+      return false;
+    }
+    // Own the reservation before queue creation or any other allocation can
+    // throw. The request destructor rolls back every failed enqueue.
+    request->prompt_state_bytes = *prompt_state_bytes;
+    request->prompt_budget = impl_->prompt_budget;
+    return true;
+  };
   {
     const std::lock_guard<std::mutex> lock(impl_->queue_mutex);
     if (impl_->stopping) {
@@ -3655,7 +3813,12 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
       throw TextGenerationError(TextGenerationErrorCode::kDeviceLost,
                                 kDeviceLostMessage);
     }
-    if (impl_->queued_count >= impl_->scheduler_policy.max_pending_requests) {
+    // Queued requests first claim the free sessions; only the rest wait, so
+    // only they count against the pending limits. `--max-pending 0` thus
+    // admits work for a free session and refuses everything else (#1206).
+    const std::size_t free_sessions = impl_->FreeSessions();
+    if (impl_->queued_count >=
+        impl_->scheduler_policy.max_pending_requests + free_sessions) {
       refused = true;
       refusal_code = TextGenerationErrorCode::kQueueFull;
       refusal_message = "text generation pending queue is full";
@@ -3667,17 +3830,30 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
           [&](const PendingClient& pending) {
             return pending.client_id == request->client_id;
           });
-      if (client != impl_->queued_clients.end() &&
-          client->requests.size() >=
-              impl_->scheduler_policy.max_pending_requests_per_client) {
+      const std::size_t client_queued =
+          client != impl_->queued_clients.end() ? client->requests.size() : 0;
+      if (client_queued >=
+          impl_->scheduler_policy.max_pending_requests_per_client +
+              free_sessions) {
         refused = true;
         refusal_code = TextGenerationErrorCode::kClientQueueFull;
         refusal_message = "text generation client pending queue is full";
         refusal_reason = "client_quota";
         decision_queued = impl_->queued_count;
-        decision_client_queued = client->requests.size();
+        decision_client_queued = client_queued;
+      } else if (prompt_state_bytes.has_value() && !reserve_prompt()) {
+        refused = true;
+        refusal_code = TextGenerationErrorCode::kInsufficientMemory;
+        refusal_message = "prompt state requires " +
+                          std::to_string(*prompt_state_bytes) +
+                          " host bytes but only " +
+                          std::to_string(*refusal_remaining_bytes) + " remain";
+        refusal_reason = "insufficient_memory";
+        refusal_required_bytes = *prompt_state_bytes;
+        decision_queued = impl_->queued_count;
       } else {
-        if (client == impl_->queued_clients.end()) {
+        const bool new_client = client == impl_->queued_clients.end();
+        if (new_client) {
           impl_->queued_clients.push_back({
               .client_id = request->client_id,
               .requests = {},
@@ -3689,7 +3865,13 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
         request->result.queue_depth_at_submit = decision_queued;
         request->result.client_queue_depth_at_submit = decision_client_queued;
         admitted_prompt_tokens = request->prompt.size();
-        client->requests.push_back(request);
+        try {
+          client->requests.push_back(request);
+        } catch (...) {
+          if (new_client)
+            impl_->queued_clients.erase(client);
+          throw;
+        }
         impl_->SetQueuedCountLocked(impl_->queued_count + 1);
       }
     }
@@ -3703,15 +3885,23 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
       if (quota) {
         detail += " client_queued=" + std::to_string(decision_client_queued);
       }
-      detail +=
-          " limit=" +
-          std::to_string(
-              quota ? impl_->scheduler_policy.max_pending_requests_per_client
-                    : impl_->scheduler_policy.max_pending_requests) +
-          " client_id=" + request->client_id;
+      if (refusal_reason == "insufficient_memory") {
+        detail += " required_bytes=" +
+                  std::to_string(refusal_required_bytes.value_or(0)) +
+                  " remaining_bytes=" +
+                  std::to_string(refusal_remaining_bytes.value_or(0));
+      } else {
+        detail +=
+            " limit=" +
+            std::to_string(
+                quota ? impl_->scheduler_policy.max_pending_requests_per_client
+                      : impl_->scheduler_policy.max_pending_requests);
+      }
+      detail += " client_id=" + request->client_id;
       Logger::Debug("scheduler", detail);
     }
-    throw TextGenerationError(refusal_code, refusal_message);
+    throw TextGenerationError(refusal_code, refusal_message,
+                              refusal_required_bytes, refusal_remaining_bytes);
   }
   impl_->queue_condition.notify_one();
   // Emitted after the notification, not between the enqueue and it: these

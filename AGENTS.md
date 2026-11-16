@@ -5,7 +5,7 @@
 Production packages target Linux x86-64 AMD Strix Halo (`gfx1151`); Windows
 is a supported native build target for development. CMake owns
 compiler flags, dependencies and installation; Nix supplies the pinned toolchain.
-Linux source-build prerequisites are in [README.md](README.md#build-from-source).
+Linux source-build prerequisites are in [docs/install.md](docs/install.md#build-from-source).
 
 ```sh
 nix build                              # development package, all discovered extensions
@@ -23,6 +23,12 @@ cmake --build --preset release --parallel 4
 Stage only task-owned paths before Nix builds; flakes include tracked files.
 Measure performance with `result/bin/gufo` or `build/release/gufo`. Preserve
 compiler/dependency versions when comparing results.
+
+For NPU designs, keep repeated runtime work in IRON `range_` loops; Python
+`range` expands the IR and can make verification and generated C++ compilation
+expensive. Time a cold affected-design build as well as cache reuse. Preserve
+verification and compiler optimization; check phase layouts and emitted
+instructions against the original. See [docs/internal/npu.md](docs/internal/npu.md).
 
 ## Focused tests
 
@@ -91,6 +97,7 @@ quality; successful optimizations become the default, without extra switches.
 ## Development
 
 - Keep model code, tests, tools and numerical contracts with their model.
+- Follow [src/core/rust/AGENTS.md](src/core/rust/AGENTS.md) for Rust components.
 - Follow [docs/AGENTS.md](docs/AGENTS.md) when writing or changing documentation.
 - Use the shared Qwen control-token constants for framing; see
   [src/families/qwen/AGENTS.md](src/families/qwen/AGENTS.md). Inspect their definitions

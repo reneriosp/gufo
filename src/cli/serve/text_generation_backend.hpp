@@ -34,6 +34,7 @@ enum class TextGenerationErrorCode : std::uint8_t {
   kOutputBackpressure,
   kSchedulerStopping,
   kToolChoiceUnsatisfied,
+  kInsufficientMemory,
   kDeviceLost,
   /// Demand-paged KV could not be backed: the device is too full right now.
   kMemoryExhausted,
@@ -46,9 +47,13 @@ inline constexpr const char* kDeviceLostMessage =
 class TextGenerationError final : public std::runtime_error {
 public:
   TextGenerationError(TextGenerationErrorCode code, const std::string& message,
+                      std::optional<std::size_t> required_bytes = std::nullopt,
+                      std::optional<std::size_t> remaining_bytes = std::nullopt,
                       std::size_t retry_after_seconds = 0)
       : std::runtime_error(message),
         code_(code),
+        required_bytes_(required_bytes),
+        remaining_bytes_(remaining_bytes),
         retry_after_seconds_(retry_after_seconds) {}
 
   /// Seconds after which a retry may succeed (0 = no estimate); sent as the
@@ -61,6 +66,12 @@ public:
   }
 
   [[nodiscard]] TextGenerationErrorCode code() const noexcept { return code_; }
+  [[nodiscard]] std::optional<std::size_t> required_bytes() const noexcept {
+    return required_bytes_;
+  }
+  [[nodiscard]] std::optional<std::size_t> remaining_bytes() const noexcept {
+    return remaining_bytes_;
+  }
   [[nodiscard]] int http_status() const noexcept {
     switch (code_) {
       case TextGenerationErrorCode::kQueueFull:
@@ -71,6 +82,7 @@ public:
       case TextGenerationErrorCode::kOutputLimit:
       case TextGenerationErrorCode::kOutputBackpressure:
       case TextGenerationErrorCode::kSchedulerStopping:
+      case TextGenerationErrorCode::kInsufficientMemory:
       case TextGenerationErrorCode::kDeviceLost:
       case TextGenerationErrorCode::kMemoryExhausted:
         return 503;
@@ -95,6 +107,8 @@ public:
         return "scheduler_stopping";
       case TextGenerationErrorCode::kToolChoiceUnsatisfied:
         return "tool_choice_unsatisfied";
+      case TextGenerationErrorCode::kInsufficientMemory:
+        return "insufficient_memory";
       case TextGenerationErrorCode::kDeviceLost:
         return "device_lost";
       case TextGenerationErrorCode::kMemoryExhausted:
@@ -110,6 +124,8 @@ public:
 
 private:
   TextGenerationErrorCode code_;
+  std::optional<std::size_t> required_bytes_;
+  std::optional<std::size_t> remaining_bytes_;
   std::size_t retry_after_seconds_{0};
 };
 
@@ -161,6 +177,13 @@ public:
   using InitialOutputState = gufo::ext::InitialOutputState;
   using ReasoningMarkup = gufo::ext::ReasoningMarkup;
 
+  /// Output that starts as content, after a reasoning block the prompt closed
+  /// or with no reasoning at all.
+  [[nodiscard]] static constexpr bool IsContent(InitialOutputState initial) {
+    return initial == InitialOutputState::kContent ||
+           initial == InitialOutputState::kContentAfterReasoning;
+  }
+
   struct SamplingDefaults {
     /// Zero means generate until EOS or the remaining context is exhausted.
     std::size_t max_tokens{0};
@@ -187,8 +210,6 @@ public:
     std::size_t cache_snapshot_bytes{0};
     /// Bytes admitted to background persistence; completion is logged by cache.
     std::size_t cache_disk_queued_bytes{0};
-    std::size_t cache_shared_bytes{0};
-    /// Shared-prefix snapshots queued while prefilling this request.
     std::size_t completion_tokens{0};
     /// Generated reasoning tokens, excluding the closing template delimiter.
     std::size_t reasoning_tokens{0};
@@ -214,7 +235,6 @@ public:
     std::size_t max_prefill_layer_groups{1};
     /// Decode rounds other sessions ran between those groups.
     std::size_t prefill_yield_rounds{0};
-    std::size_t configured_active_prefill_tokens{0};
     std::size_t queue_depth_at_submit{0};
     std::size_t client_queue_depth_at_submit{0};
     std::size_t resident_requests_at_admission{0};
@@ -326,6 +346,17 @@ public:
   /// Live execution sessions; empty when the backend has no session pool.
   [[nodiscard]] virtual std::vector<SessionState> session_states() const {
     return {};
+  }
+
+  /// Host prompt-state admission budget, when the backend accounts for it.
+  struct PromptAdmissionBudget {
+    std::size_t budget_bytes{0};
+    std::size_t used_bytes{0};
+    std::size_t available_bytes{0};
+  };
+  [[nodiscard]] virtual std::optional<PromptAdmissionBudget>
+  prompt_admission_budget() const {
+    return std::nullopt;
   }
   /// Whether the loaded backend accepts image inputs in chat requests.
   [[nodiscard]] virtual bool supports_images() const { return false; }

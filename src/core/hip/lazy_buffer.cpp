@@ -310,7 +310,7 @@ bool LazyBuffer::EnsureMapped(std::size_t bytes, hipStream_t stream,
     // heap reads 0 free once the weights are loaded, so HIP's figure alone
     // would refuse every page; the OS video-memory budget left (capped by the
     // host RAM available) is used there. Elsewhere it is HIP's figure.
-    const auto memory = QueryAdmissionMemory(kSnapshotHostMarginBytes);
+    const auto memory = QueryAdmissionMemory();
     std::size_t free_bytes =
         memory.has_value() ? static_cast<std::size_t>(memory->free_bytes) : 0;
     // Without an OS video-memory budget (Linux) the figure above is HIP's

@@ -261,94 +261,128 @@ __global__ void QkvRope(const float* input, const float* bias, Bf16* q, Bf16* k,
                    bias[2 * kHidden + head * kHeadDim + d]);
 }
 
-// Keep bounded rows in registers through normalization. Larger rows retain
-// the streaming path; caching them would spill and reread private memory.
-template<unsigned kValues>
-__global__ void Softmax(const float* scores, Bf16* probabilities,
-                        unsigned length) {
-  const unsigned row = blockIdx.x;
-  __shared__ float reduce[kThreads];
-  float values[kValues != 0 ? kValues : 1];
-  float maximum = -INFINITY;
-  if constexpr (kValues != 0) {
-#pragma unroll
-    for (unsigned j = 0; j < kValues; ++j) {
-      const unsigned i = threadIdx.x + j * kThreads;
-      values[j] =
-          i < length
-              ? Round(Round(scores[row * length + i]) * 0.1178511301977579F)
-              : -INFINITY;
-      maximum = fmaxf(maximum, values[j]);
-    }
-  } else {
-    for (unsigned i = threadIdx.x; i < length; i += kThreads) {
-      maximum = fmaxf(maximum, Round(Round(scores[row * length + i]) *
-                                     0.1178511301977579F));
-    }
-  }
-  reduce[threadIdx.x] = maximum;
-  __syncthreads();
-  for (unsigned stride = kThreads / 2; stride; stride /= 2) {
-    if (threadIdx.x < stride)
-      reduce[threadIdx.x] =
-          fmaxf(reduce[threadIdx.x], reduce[threadIdx.x + stride]);
-    __syncthreads();
-  }
-  maximum = reduce[0];
-  __syncthreads();
-  float sum = 0;
-  if constexpr (kValues != 0) {
-#pragma unroll
-    for (unsigned j = 0; j < kValues; ++j) {
-      if (threadIdx.x + j * kThreads < length) {
-        values[j] = expf(values[j] - maximum);
-        sum += values[j];
-        // Limit overlapping exponential temporaries without changing their
-        // order. Wider shapes otherwise spill registers on gfx1151.
-        if constexpr (kValues > 16)
-          __builtin_amdgcn_sched_barrier(0);
-      }
-    }
-  } else {
-    for (unsigned i = threadIdx.x; i < length; i += kThreads)
-      sum += expf(Round(Round(scores[row * length + i]) * 0.1178511301977579F) -
-                  maximum);
-  }
-  reduce[threadIdx.x] = sum;
-  __syncthreads();
-  for (unsigned stride = kThreads / 2; stride; stride /= 2) {
-    if (threadIdx.x < stride)
-      reduce[threadIdx.x] += reduce[threadIdx.x + stride];
-    __syncthreads();
-  }
-  const float inverse = 1.0F / reduce[0];
-  if constexpr (kValues != 0) {
-#pragma unroll
-    for (unsigned j = 0; j < kValues; ++j) {
-      const unsigned i = threadIdx.x + j * kThreads;
-      if (i < length)
-        probabilities[row * length + i] = Bf16(values[j] * inverse);
-    }
-  } else {
-    for (unsigned i = threadIdx.x; i < length; i += kThreads) {
-      probabilities[row * length + i] = Bf16(
-          expf(Round(Round(scores[row * length + i]) * 0.1178511301977579F) -
-               maximum) *
-          inverse);
-    }
-  }
+// Fused attention for one head and 128 queries: BF16 QK matrix
+// instructions, an online softmax and an FP32 value product, so neither the
+// scores nor the probabilities go through global memory. The head dimension
+// (72) is zero-padded to 80 for the K-steps of the QK product.
+using Fragment = __attribute__((ext_vector_type(16))) short;
+using Accumulator = __attribute__((ext_vector_type(8))) float;
+
+__device__ __forceinline__ Fragment LoadRow(const Bf16* row, unsigned d) {
+  union {
+    Fragment f;
+    uint4 u[2];
+  } value;
+  const auto* x = reinterpret_cast<const uint4*>(row + d);
+  value.u[0] = x[0];
+  value.u[1] = d + 16 <= kHeadDim ? x[1] : uint4{0, 0, 0, 0};
+  return value.f;
 }
 
-__global__ void AttentionRows(const float* input, Bf16* output, unsigned begin,
-                              unsigned rows) {
-  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= rows * kHidden)
-    return;
-  const unsigned token = i / kHidden;
-  const unsigned head = (i % kHidden) / kHeadDim;
-  const unsigned d = i % kHeadDim;
-  output[(begin + token) * kHidden + head * kHeadDim + d] =
-      Bf16(input[(head * rows + token) * kHeadDim + d]);
+__global__ __launch_bounds__(256) void FusedAttention(
+    const Bf16* q, const Bf16* k, const Bf16* v, Bf16* output, unsigned count) {
+  constexpr unsigned kQueries = 128, kKeys = 32;
+  __shared__ float p[kKeys][kQueries + 1], values[kKeys][kHeadDim + 1],
+      stats[kQueries][3];
+  const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+  const unsigned first = blockIdx.x * kQueries, head = blockIdx.y;
+  const std::size_t offset = std::size_t{head} * count * kHeadDim;
+  q += offset;
+  k += offset;
+  v += offset;
+  if (tid < kQueries) {
+    stats[tid][0] = -INFINITY;
+    stats[tid][1] = 0;
+  }
+  float accum[4][9]{};
+  const float scale = rsqrtf(static_cast<float>(kHeadDim));
+  for (unsigned base = 0; base < count; base += kKeys) {
+    for (unsigned qoff = 0; qoff < kQueries; qoff += 64) {
+      Accumulator dot{};
+      const unsigned qr = first + qoff + (wave / 2) * 16 + lane % 16;
+      const unsigned kr = base + (wave % 2) * 16 + lane % 16;
+#pragma unroll
+      for (unsigned d = 0; d < kHeadDim; d += 16) {
+        const Fragment a = qr < count
+                               ? LoadRow(q + std::size_t{qr} * kHeadDim, d)
+                               : Fragment{};
+        const Fragment b = kr < count
+                               ? LoadRow(k + std::size_t{kr} * kHeadDim, d)
+                               : Fragment{};
+        dot = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, dot);
+      }
+#pragma unroll
+      for (unsigned i = 0; i < 8; ++i) {
+        const unsigned row = qoff + (wave / 2) * 16 + 2 * i + lane / 16;
+        const unsigned key = (wave % 2) * 16 + lane % 16;
+        p[key][row] = base + key < count ? dot[i] * scale : -INFINITY;
+      }
+    }
+    for (unsigned i = tid; i < kKeys * kHeadDim; i += blockDim.x) {
+      const unsigned key = i / kHeadDim, d = i % kHeadDim;
+      values[key][d] =
+          base + key < count
+              ? static_cast<float>(v[std::size_t{base + key} * kHeadDim + d])
+              : 0.0F;
+    }
+    __syncthreads();
+    for (unsigned qoff = 0; qoff < kQueries; qoff += 64) {
+      const unsigned row = qoff + tid / 4, l = tid % 4;
+      float maximum = -INFINITY;
+#pragma unroll
+      for (unsigned key = l; key < kKeys; key += 4)
+        maximum = fmaxf(maximum, p[key][row]);
+      maximum = fmaxf(maximum, __shfl_xor(maximum, 2, 4));
+      maximum = fmaxf(maximum, __shfl_xor(maximum, 1, 4));
+      const float previous = stats[row][0];
+      maximum = fmaxf(maximum, previous);
+      const float correction = expf(previous - maximum);
+      float sum = 0;
+#pragma unroll
+      for (unsigned key = l; key < kKeys; key += 4) {
+        const float e = expf(p[key][row] - maximum);
+        p[key][row] = e;
+        sum += e;
+      }
+      sum += __shfl_xor(sum, 2, 4);
+      sum += __shfl_xor(sum, 1, 4);
+      if (l == 0) {
+        stats[row][0] = maximum;
+        stats[row][1] = stats[row][1] * correction + sum;
+        stats[row][2] = correction;
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (unsigned y = 0; y < 4; ++y) {
+      const float correction = stats[tid / 8 + y * 32][2];
+#pragma unroll
+      for (unsigned x = 0; x < 9; ++x)
+        accum[y][x] *= correction;
+    }
+#pragma unroll 4
+    for (unsigned key = 0; key < kKeys; ++key)
+#pragma unroll
+      for (unsigned y = 0; y < 4; ++y) {
+        const float probability = p[key][tid / 8 + y * 32];
+#pragma unroll
+        for (unsigned x = 0; x < 9; ++x)
+          accum[y][x] =
+              fmaf(values[key][tid % 8 + x * 8], probability, accum[y][x]);
+      }
+    __syncthreads();
+  }
+#pragma unroll
+  for (unsigned y = 0; y < 4; ++y) {
+    const unsigned row = tid / 8 + y * 32, query = first + row;
+    if (query >= count)
+      continue;
+    const float denominator = stats[row][1];
+#pragma unroll
+    for (unsigned x = 0; x < 9; ++x)
+      output[std::size_t{query} * kHidden + head * kHeadDim + tid % 8 + x * 8] =
+          Bf16(accum[y][x] / denominator);
+  }
 }
 
 __global__ void Finish(float* output, const float* bias, unsigned size,
@@ -356,199 +390,6 @@ __global__ void Finish(float* output, const float* bias, unsigned size,
   const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < size)
     output[i] = Round(output[i] + bias[i % width]);
-}
-
-// Fused (flash-style) attention for the vision tower; tools/bench/vision_fused_attention_test.hip checks it against a CPU reference.
-using bf16x16 = __attribute__((ext_vector_type(16))) __bf16;
-using f32x8 = __attribute__((ext_vector_type(8))) float;
-using u32x4 = __attribute__((ext_vector_type(4))) unsigned;
-
-constexpr unsigned kAttnWaves = 4;                   // waves per block, 16 query rows each
-constexpr unsigned kAttnQueries = 16 * kAttnWaves;   // query rows per block
-constexpr unsigned kAttnKeys = 64;                   // keys per tile held in LDS (four 16-key WMMA groups)
-constexpr unsigned kAttnDim = 80;                    // head dim padded to five 16-wide WMMA steps
-constexpr unsigned kKStride = kAttnDim + 8;          // LDS row stride (elements): 16-byte aligned, off bank period
-constexpr unsigned kVStride = kAttnKeys + 8;
-constexpr unsigned kPStride = kAttnKeys + 8;
-constexpr float kLog2e = 1.4426950408889634F;
-
-__device__ __forceinline__ bf16x16 LoadFragment(const unsigned short* p) {
-  bf16x16 r;
-  __builtin_memcpy(&r, p, sizeof(r));
-  return r;
-}
-
-// q, k, v: [head][token][72] bf16. out: [token][1152] bf16 (head-major columns), as AttentionRows wrote it.
-// One block = 4 waves = 64 query rows of one head. Keys stream through LDS in tiles of 64; scores,
-// softmax statistics and the output accumulator never leave registers.
-__global__ __launch_bounds__(32 * kAttnWaves) void FusedAttention(
-    const unsigned short* __restrict__ q, const unsigned short* __restrict__ k,
-    const unsigned short* __restrict__ v, unsigned short* __restrict__ out,
-    unsigned count) {
-  __shared__ __attribute__((aligned(16))) unsigned short k_tile[kAttnKeys * kKStride];
-  __shared__ __attribute__((aligned(16))) unsigned short v_tile[kAttnDim * kVStride];  // [dim][key]
-  __shared__ __attribute__((aligned(16))) unsigned short p_tile[kAttnWaves * 16 * kPStride];
-
-  const unsigned head = blockIdx.y;
-  const unsigned tid = threadIdx.x;
-  const unsigned wave = tid / 32;
-  const unsigned lane = tid % 32;
-  const unsigned row = lane % 16;   // A row / B column inside a 16x16 tile
-  const unsigned half = lane / 16;  // C rows are 2*j + half
-  const unsigned query = blockIdx.x * kAttnQueries + wave * 16 + row;
-  const std::size_t head_base = static_cast<std::size_t>(head) * count * kHeadDim;
-
-  // Padding columns (dims 72..79) stay zero for the whole kernel.
-  for (unsigned idx = tid; idx < kAttnKeys * (kAttnDim - kHeadDim); idx += 32 * kAttnWaves)
-    k_tile[(idx / (kAttnDim - kHeadDim)) * kKStride + kHeadDim + idx % (kAttnDim - kHeadDim)] = 0;
-  for (unsigned idx = tid; idx < (kAttnDim - kHeadDim) * kAttnKeys; idx += 32 * kAttnWaves)
-    v_tile[(kHeadDim + idx / kAttnKeys) * kVStride + idx % kAttnKeys] = 0;
-
-  // This wave's 16 query rows as five A fragments (dims 72..79 are zero).
-  bf16x16 qa[5];
-#pragma unroll
-  for (unsigned s = 0; s < 5; ++s) {
-    unsigned short tmp[16];
-#pragma unroll
-    for (unsigned i = 0; i < 16; ++i) {
-      const unsigned d = s * 16 + i;
-      tmp[i] = (query < count && d < kHeadDim)
-                   ? q[head_base + static_cast<std::size_t>(query) * kHeadDim + d]
-                   : 0;
-    }
-    __builtin_memcpy(&qa[s], tmp, sizeof(tmp));
-  }
-
-  f32x8 acc[5];
-  float row_max[8], lane_sum[8];  // lane_sum: this lane's share of the row sum, reduced once at the end
-#pragma unroll
-  for (unsigned t = 0; t < 5; ++t)
-    acc[t] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll
-  for (unsigned j = 0; j < 8; ++j) {
-    row_max[j] = -INFINITY;
-    lane_sum[j] = 0;
-  }
-
-  unsigned short* my_p = p_tile + wave * 16 * kPStride;
-
-  for (unsigned base = 0; base < count; base += kAttnKeys) {
-    __syncthreads();  // previous tile fully consumed (and the padding writes above are visible)
-    // 16-byte loads: a row is 144 bytes = nine chunks of eight bf16, 16-byte aligned in global memory.
-    for (unsigned c = tid; c < kAttnKeys * (kHeadDim / 8); c += 32 * kAttnWaves) {
-      const unsigned key = c / (kHeadDim / 8);
-      const unsigned part = c % (kHeadDim / 8);
-      u32x4 kv = {0, 0, 0, 0}, vv = {0, 0, 0, 0};
-      if (base + key < count) {
-        const std::size_t src = head_base + static_cast<std::size_t>(base + key) * kHeadDim + part * 8;
-        kv = *reinterpret_cast<const u32x4*>(k + src);
-        vv = *reinterpret_cast<const u32x4*>(v + src);
-      }
-      *reinterpret_cast<u32x4*>(&k_tile[key * kKStride + part * 8]) = kv;
-      unsigned short ve[8];
-      __builtin_memcpy(ve, &vv, sizeof(ve));
-#pragma unroll
-      for (unsigned e = 0; e < 8; ++e)
-        v_tile[(part * 8 + e) * kVStride + key] = ve[e];
-    }
-    __syncthreads();
-
-    // Scores for 16 queries x 64 keys.
-    f32x8 s_acc[4];
-#pragma unroll
-    for (unsigned sub = 0; sub < 4; ++sub) {
-      s_acc[sub] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
-      if (base + sub * 16 < count) {  // uniform: skip groups wholly past the end
-#pragma unroll
-        for (unsigned s = 0; s < 5; ++s) {
-          const bf16x16 kb = LoadFragment(&k_tile[(sub * 16 + row) * kKStride + s * 16]);
-          s_acc[sub] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qa[s], kb, s_acc[sub]);
-        }
-      }
-    }
-
-    float p[4][8];
-#pragma unroll
-    for (unsigned j = 0; j < 8; ++j) {
-      float score[4];
-      float local_max = -INFINITY;
-#pragma unroll
-      for (unsigned sub = 0; sub < 4; ++sub) {
-        // Same rounding steps as the unfused path's Softmax kernel.
-        score[sub] = Round(Round(s_acc[sub][j]) * 0.1178511301977579F);
-        if (base + sub * 16 + row >= count)
-          score[sub] = -INFINITY;
-        local_max = fmaxf(local_max, score[sub]);
-      }
-      local_max = fmaxf(local_max, __shfl_xor(local_max, 1));
-      local_max = fmaxf(local_max, __shfl_xor(local_max, 2));
-      local_max = fmaxf(local_max, __shfl_xor(local_max, 4));
-      local_max = fmaxf(local_max, __shfl_xor(local_max, 8));
-      const float new_max = fmaxf(row_max[j], local_max);
-      const float alpha = row_max[j] == -INFINITY ? 0.0F : exp2f((row_max[j] - new_max) * kLog2e);
-      float tile_sum = 0;
-#pragma unroll
-      for (unsigned sub = 0; sub < 4; ++sub) {
-        p[sub][j] = score[sub] == -INFINITY ? 0.0F : exp2f((score[sub] - new_max) * kLog2e);
-        tile_sum += p[sub][j];
-      }
-      lane_sum[j] = lane_sum[j] * alpha + tile_sum;
-      row_max[j] = new_max;
-#pragma unroll
-      for (unsigned t = 0; t < 5; ++t)
-        acc[t][j] *= alpha;
-    }
-
-    // P (C layout) -> this wave's LDS strip -> A layout. Only this wave touches the strip.
-#pragma unroll
-    for (unsigned sub = 0; sub < 4; ++sub)
-#pragma unroll
-      for (unsigned j = 0; j < 8; ++j)
-        my_p[(2 * j + half) * kPStride + sub * 16 + row] = Bf16(p[sub][j]).data;
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-    __builtin_amdgcn_wave_barrier();
-
-#pragma unroll
-    for (unsigned sub = 0; sub < 4; ++sub) {
-      if (base + sub * 16 < count) {
-        const bf16x16 pa = LoadFragment(&my_p[row * kPStride + sub * 16]);
-#pragma unroll
-        for (unsigned t = 0; t < 5; ++t) {
-          const bf16x16 vb = LoadFragment(&v_tile[(t * 16 + row) * kVStride + sub * 16]);
-          acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(pa, vb, acc[t]);
-        }
-      }
-    }
-  }
-
-#pragma unroll
-  for (unsigned j = 0; j < 8; ++j) {
-    float total = lane_sum[j];
-    total += __shfl_xor(total, 1);
-    total += __shfl_xor(total, 2);
-    total += __shfl_xor(total, 4);
-    total += __shfl_xor(total, 8);
-    const unsigned out_query = blockIdx.x * kAttnQueries + wave * 16 + 2 * j + half;
-    if (out_query >= count)
-      continue;
-    const float inverse = 1.0F / total;
-#pragma unroll
-    for (unsigned t = 0; t < 5; ++t) {
-      const unsigned d = t * 16 + row;
-      if (d < kHeadDim)
-        out[static_cast<std::size_t>(out_query) * kHidden + head * kHeadDim + d] =
-            Bf16(acc[t][j] * inverse).data;
-    }
-  }
-}
-
-/// GUFO_VISION_FUSED_ATTENTION=0 selects the original GEMM + softmax path.
-bool FusedAttentionEnabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("GUFO_VISION_FUSED_ATTENTION");
-    return env == nullptr || std::strcmp(env, "0") != 0;
-  }();
-  return enabled;
 }
 
 std::uint16_t ToBf16(float value) {
@@ -993,20 +834,6 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
                         sizeof(Bf16));
   Allocation qkv(std::size_t{3} * count * kHidden * sizeof(Bf16));
   Allocation attention(std::size_t{count} * kHidden * sizeof(Bf16));
-  // Smaller attention tiles reduce scratch traffic for the 4096-patch
-  // shape while preserving its BLAS reductions. Ragged tails require
-  // their existing GEMM shapes to preserve rounding.
-  const unsigned tile = std::min(count, count == 4096 ? 64U : 128U);
-  // The fused kernel keeps scores in registers, so none of this scratch (about
-  // 180 MB at 14k patches) exists on that path.
-  const bool fused = FusedAttentionEnabled();
-  Allocation scores, probabilities, output_tile;
-  if (!fused) {
-    scores = Allocation(std::size_t{kHeads} * tile * count * sizeof(float));
-    probabilities =
-        Allocation(std::size_t{kHeads} * tile * count * sizeof(Bf16));
-    output_tile = Allocation(std::size_t{tile} * kHidden * sizeof(float));
-  }
   {
     // The input image can outlive encoding as part of a cached prompt.
     // Do not leave its pageable vector in ROCr's implicit SVM copy cache.
@@ -1050,50 +877,8 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
               stream>>>(work.As<float>(),
                         impl_->FloatWeight(prefix + "attn_qkv.bias"), q, k, v,
                         count, width / 16);
-    if (fused) {
-      FusedAttention<<<dim3((count + kAttnQueries - 1) / kAttnQueries, kHeads),
-                       32 * kAttnWaves, 0, stream>>>(
-          reinterpret_cast<const unsigned short*>(q),
-          reinterpret_cast<const unsigned short*>(k),
-          reinterpret_cast<const unsigned short*>(v),
-          reinterpret_cast<unsigned short*>(attention.As<Bf16>()), count);
-      Check(hipGetLastError());
-    }
-    for (unsigned begin = 0; !fused && begin < count; begin += tile) {
-      check_cancelled();
-      const unsigned rows = std::min(tile, count - begin);
-      constexpr float zero = 0, one = 1;
-      CheckBlas(hipblasGemmStridedBatchedEx(
-          impl_->blas, HIPBLAS_OP_T, HIPBLAS_OP_N, count, rows, kHeadDim, &one,
-          k, HIP_R_16BF, kHeadDim, count * kHeadDim, q + begin * kHeadDim,
-          HIP_R_16BF, kHeadDim, count * kHeadDim, &zero, scores.data, HIP_R_32F,
-          count, rows * count, kHeads, HIPBLAS_COMPUTE_32F,
-          HIPBLAS_GEMM_DEFAULT));
-      if (count <= 1024)
-        Softmax<4><<<kHeads * rows, kThreads, 0, stream>>>(
-            scores.As<float>(), probabilities.As<Bf16>(), count);
-      else if (count <= 2048)
-        Softmax<8><<<kHeads * rows, kThreads, 0, stream>>>(
-            scores.As<float>(), probabilities.As<Bf16>(), count);
-      else if (count <= 4096)
-        Softmax<16><<<kHeads * rows, kThreads, 0, stream>>>(
-            scores.As<float>(), probabilities.As<Bf16>(), count);
-      else if (count <= 8192)
-        Softmax<32><<<kHeads * rows, kThreads, 0, stream>>>(
-            scores.As<float>(), probabilities.As<Bf16>(), count);
-      else
-        Softmax<0><<<kHeads * rows, kThreads, 0, stream>>>(
-            scores.As<float>(), probabilities.As<Bf16>(), count);
-      CheckBlas(hipblasGemmStridedBatchedEx(
-          impl_->blas, HIPBLAS_OP_N, HIPBLAS_OP_N, kHeadDim, rows, count, &one,
-          v, HIP_R_16BF, kHeadDim, count * kHeadDim, probabilities.data,
-          HIP_R_16BF, count, rows * count, &zero, output_tile.data, HIP_R_32F,
-          kHeadDim, rows * kHeadDim, kHeads, HIPBLAS_COMPUTE_32F,
-          HIPBLAS_GEMM_DEFAULT));
-      AttentionRows<<<(rows * kHidden + kThreads - 1) / kThreads, kThreads, 0,
-                      stream>>>(output_tile.As<float>(), attention.As<Bf16>(),
-                                begin, rows);
-    }
+    FusedAttention<<<dim3((count + 127) / 128, kHeads), 256, 0, stream>>>(
+        q, k, v, attention.As<Bf16>(), count);
     impl_->Gemm(prefix + "attn_out.weight", attention.As<Bf16>(),
                 work.As<float>(), count, kHidden, kHidden);
     BiasResidual<<<(count * kHidden + kThreads - 1) / kThreads, kThreads, 0,

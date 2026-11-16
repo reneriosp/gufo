@@ -757,8 +757,6 @@ public:
                                                  hip::kSsmReplayCapacity);
     }
     std::optional<std::size_t> capacity;
-    const auto memory =
-        hip::QueryAdmissionMemory(hip::kAdmissionHostMarginBytes);
     // Snapshot buffers are device allocations, but on a unified-memory APU
     // they are carved from the same RAM as every host allocation, and HIP's
     // free figure does not see host pressure. Cap them by the host budget too.
@@ -766,13 +764,13 @@ public:
     // OS video-memory budget.
     std::size_t snapshot_capacity = HostSnapshotBudgetBytes();
     std::size_t snapshot_ceiling = HostSnapshotCeilingBytes();
-    if (memory.has_value()) {
+    if (const auto memory = gufo::hip::QueryAdmissionMemory()) {
       capacity = memory->free_bytes;
       snapshot_capacity =
           std::min<std::size_t>(snapshot_capacity, memory->hip_free_bytes);
       snapshot_ceiling =
           std::min<std::size_t>(snapshot_ceiling, memory->hip_free_bytes);
-      hip::LogStateCapacity(
+      gufo::hip::LogStateCapacity(
           *memory, *capacity,
           usage.request_state_bytes + usage.temporary_scratch_bytes, 0);
     }
