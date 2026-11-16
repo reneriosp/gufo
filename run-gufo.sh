@@ -314,6 +314,9 @@ case "$PROFILE" in
   preempt-partial) PAGED=1; PREEMPT=1; PARTIAL=1; : "${CACHE_RAM:=off}" ;;
   *) echo "bad PROFILE: $PROFILE" >&2; exit 2 ;;
 esac
+# Split layers: the RAM prefix cache cannot capture state that lives on two devices (the live slot still keeps its
+# conversation between requests), so it is off.
+[ -n "$SPLIT_GPU" ] && CACHE_RAM=${SPLIT_CACHE_RAM:-off}
 if [ -n "${PREEMPT_PARTIAL:-}" ]; then
   if [ "$PREEMPT_PARTIAL" = on ]; then PARTIAL=1; PREEMPT=1; PAGED=1; else PARTIAL=0; fi
 fi
@@ -419,6 +422,8 @@ fi
 if [ $DETACH = 1 ]; then set -- "$@" -d; else set -- "$@" --rm; fi
 [ -n "${CACHE_DISK_BACKING_MIB:-}" ] && set -- "$@" -e "GUFO_CACHE_DISK_BACKING_MIB=$CACHE_DISK_BACKING_MIB"
 [ -n "${PREFILL_LAYER_GROUPS:-}" ] && set -- "$@" -e "GUFO_PREFILL_LAYER_GROUPS=$PREFILL_LAYER_GROUPS"
+# CONTAINER_ENV="A=1 B=2": extra environment variables for the server (debugging, e.g. AMD_LOG_LEVEL=1)
+for kv in ${CONTAINER_ENV:-}; do set -- "$@" -e "$kv"; done
 [ -n "${YIELD_DECODE_ROUNDS:-}" ] && set -- "$@" -e "GUFO_YIELD_DECODE_ROUNDS=$YIELD_DECODE_ROUNDS"
 [ -n "${PRESSURE_RELEASE_MIB:-}" ] && set -- "$@" -e "GUFO_PAGED_KV_PRESSURE_RELEASE_MIB=$PRESSURE_RELEASE_MIB"
 [ "${PREFILL_SERIAL:-0}" = 1 ] && set -- "$@" -e GUFO_PREFILL_SERIAL=1

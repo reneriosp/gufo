@@ -587,8 +587,8 @@ extern "C" int qfn_mmq_quantize_q8_1(
         return -1;
     }
     const int64_t ne10_padded = GGML_PAD((int64_t)K, MATRIX_ROW_PADDING);
-    if (const hipError_t earlier = hipGetLastError(); earlier != hipSuccess)
-        fprintf(stderr, "qfn_mmq_quantize_q8_1: error left by an earlier call: %s\n", hipGetErrorString(earlier));
+    // An earlier unchecked call can leave a sticky error that is not this launch's.
+    (void) hipGetLastError();
     quantize_row_q8_1_hip(
         X_f32, nullptr, X_q8, GGML_TYPE_Q8_0, K,
         (int64_t)K, (int64_t)K * N, (int64_t)K * N,

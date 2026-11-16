@@ -78,6 +78,19 @@ private:
   bool restore_{false};
 };
 
+/// GUFO_DEBUG_LAYER_ERRORS=1: drain the device and report an error left behind.
+void DebugStep(const char* what, bool capturing, const void* where = nullptr) {
+  static const bool on = std::getenv("GUFO_DEBUG_LAYER_ERRORS") != nullptr;
+  if (!on || capturing)
+    return;
+  const auto drained = hipDeviceSynchronize();
+  const auto last = hipGetLastError();
+  int dev = -1;
+  (void)hipGetDevice(&dev);
+  std::fprintf(stderr, "[step-debug] %s (%p) on device %d: %s / %s\n", what,
+               where, dev, hipGetErrorString(drained), hipGetErrorString(last));
+}
+
 void AssignError(std::string* error_msg, const std::string& message) {
   if (error_msg != nullptr) {
     *error_msg = message;
@@ -3143,7 +3156,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
     xn_half_ = false;
     xn_q8_ready_ = {};
     RmsNormRows(res, m.norm.f32(), s_.xn, n_tokens, c.HcDim(), c.hc_count,
-                c.rms_eps, stream_);
+                c.rms_eps, stream_);    DebugStep("HcMix RmsNormRows", capturing_, m.norm.data);
   }
   const bool extras = n_tokens <= options_.max_batch &&
                       c.hidden_size <= model_->max_half_cols();
@@ -3168,7 +3181,10 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
         return false;
       }
     } else if (!Dense(m.down, s_.xn, s_.lo, n_tokens, error_msg)) {
+      DebugStep("HcMix Dense down FAILED", capturing_, m.down.data);
       return false;
+    } else {
+      DebugStep("HcMix Dense down", capturing_, m.down.data);
     }
     const float scale = 1.0F / static_cast<float>(c.hc_count);
     const std::uint32_t lo_q8_cols = static_cast<std::uint32_t>(
