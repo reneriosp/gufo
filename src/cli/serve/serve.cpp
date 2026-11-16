@@ -38,6 +38,7 @@
 #include "src/cli/serve/sampling_request.hpp"
 #include "src/cli/speculative_settings.hpp"
 #include "src/core/diagnostics/gpu_queues.h"
+#include "src/core/diagnostics/system_inventory.h"
 #include "src/core/embedding_cache_settings.hpp"
 #include "src/core/platform/env.hpp"
 #include "src/core/platform/shutdown_signal.hpp"
@@ -1236,6 +1237,24 @@ int RunServe(std::span<const char* const> args) {
                          diagnostics::DescribeQueuePlan(subcommand, plan));
     if (plan.may_exceed_budget) {
       server::Logger::Warn("gpu", diagnostics::DescribeQueuePressure(plan));
+    }
+    // Only the text engines (Flash-Next, Qwen 27B, with their vision encoder)
+    // have been ported to and checked on gfx12 (RDNA4, the Radeon AI PRO
+    // R9700). The other modalities share WMMA kernels whose accumulator-row
+    // and operand-lane handling was only made to compile there, so they could
+    // return wrong results silently: refuse unless explicitly overridden.
+    if (subcommand != "llm") {
+      const char* override_env = std::getenv("GUFO_GFX12_UNVERIFIED");
+      const bool allowed = override_env != nullptr && override_env[0] == '1';
+      if (!allowed &&
+          diagnostics::CollectSystemInventory().gpu.architecture == "gfx1201") {
+        std::cerr << "Error: 'serve " << subcommand
+                  << "' has not been ported to the gfx1201 (RDNA4) GPU; use "
+                     "the iGPU (HIP_VISIBLE_DEVICES) or set "
+                     "GUFO_GFX12_UNVERIFIED=1 to run it anyway (results "
+                     "unchecked)\n";
+        return false;
+      }
     }
     // Deliberately emitted before the model opens: a load that fails or hangs
     // never reaches the INFO `event=listening` banner in HttpServer::run, so
