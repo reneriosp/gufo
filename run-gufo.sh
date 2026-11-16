@@ -238,8 +238,9 @@ if [ "$GPU" = r9700 ]; then
   if [ "$NPU" = 1 ]; then echo "--gpu r9700: the NPU belongs to the iGPU's server; ignoring --npu" >&2; fi
   NPU=0
   : "${NAME:=gufo-r9700}" "${PORT:=8081}"
-  # Never the iGPU server's cache: an empty value (inherited by --gpu both) must not fall back to it either.
-  [ -n "${CACHE_DISK_DIR:-}" ] || CACHE_DISK_DIR=/home/user/.cache/gufo-paged-r9700
+  # Never the iGPU server's cache. The R9700's own directory is used only when the profile wants a disk cache
+  # (preempt profiles, IDLE_SPILL_S) or CACHE_DISK_DIR names one; `plain` has none.
+  CACHE_DEFAULT_DIR=/home/user/.cache/gufo-paged-r9700
 fi
 if [ "$NPU" = auto ]; then if [ -e /dev/accel/accel0 ]; then NPU=1; else NPU=0; echo "note: no /dev/accel/accel0, running without the NPU" >&2; fi; fi
 [ "$NPU" = 1 ] && [ ! -e /dev/accel/accel0 ] && { echo "--npu: /dev/accel/accel0 not found" >&2; exit 1; }
@@ -335,7 +336,7 @@ fi
 PORT=${PORT:-8080}
 IMAGE=${IMAGE:-localhost/gufo-fork-build}
 GUFO_BUILD=${GUFO_BUILD:-/home/user/gufo-paged-merge/build/base}
-if [ $PREEMPT = 1 ] || [ "$IDLE_SPILL_S" -gt 0 ]; then CACHE_DISK_DIR=${CACHE_DISK_DIR:-/home/user/.cache/gufo-paged}; else CACHE_DISK_DIR=${CACHE_DISK_DIR:-}; fi
+if [ $PREEMPT = 1 ] || [ "$IDLE_SPILL_S" -gt 0 ]; then CACHE_DISK_DIR=${CACHE_DISK_DIR:-${CACHE_DEFAULT_DIR:-/home/user/.cache/gufo-paged}}; else CACHE_DISK_DIR=${CACHE_DISK_DIR:-}; fi
 if [ -n "$CACHE_DISK_DIR" ] && [ -z "${CACHE_DISK_BYTES:-}" ]; then
   # One 300k-400k conversation checkpoint is 8-10 GiB and each conversation keeps several, so the
   # server default (8 GiB) cannot hold even one and 32 GiB holds about three.
