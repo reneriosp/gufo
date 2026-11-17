@@ -4184,10 +4184,11 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
       !last_only) {
     const auto layer = static_cast<std::size_t>(&l - model_->layers().data());
     if (layer < c.num_layers && layer >= helper_pass_.lo &&
-        layer < helper_pass_.hi && helper_->Serves(layer)) {
+        layer < helper_pass_.hi && helper_->Serves(layer, n_tokens)) {
       helper_->Post(static_cast<std::uint32_t>(layer), x, s_.ids, s_.weights,
                     s_.ids_cold, n_tokens, stream_);
       helper_layer_ = static_cast<int>(layer);
+      ++helper_posts_;
     }
   }
   // Restore the launch stream and publish any queued side work even when a

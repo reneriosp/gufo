@@ -84,13 +84,14 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
   h->hidden_ = c.hidden_size;
   h->ff_ = c.expert_ff;
   if (layers.size() < c.num_layers || h->experts_ == 0 ||
-      h->used_ * kMaxRows > 256) {
+      h->used_ > 32) {
     Fail(error_msg, "unsupported model shape");
     return nullptr;
   }
   // Which layers have routed experts the kernels can read, and what one
   // expert costs across all of them.
   h->served_.assign(h->layers_, false);
+  h->wide_ok_.assign(h->layers_, false);
   std::size_t per_expert_all = 0;
   for (std::uint32_t l = 0; l < h->layers_; ++l) {
     const DeviceLayer& L = layers[l];
@@ -104,6 +105,7 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
         L.ffn_gate_exps.experts == h->experts_ &&
         L.ffn_gate_exps.rows == h->ff_ && L.ffn_down_exps.rows == h->hidden_) {
       h->served_[l] = true;
+      h->wide_ok_[l] = L.ffn_gate_exps.type == core::GgmlType::kQ4_K;
       per_expert_all +=
           2 * SlabBytes(L.ffn_gate_exps) + SlabBytes(L.ffn_down_exps);
     }
@@ -237,6 +239,12 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
                                    hipMemcpyHostToDevice);
         err != hipSuccess) {
       Fail(error_msg, "main expert map upload", err);
+      return nullptr;
+    }
+    if (hipMalloc(reinterpret_cast<void**>(&h->arrived_main_), 64) !=
+            hipSuccess ||
+        hipMemset(h->arrived_main_, 0, 64) != hipSuccess) {
+      Fail(error_msg, "main arrival counter");
       return nullptr;
     }
   }
@@ -402,13 +410,19 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
     std::uint32_t first = 0;
     while (first < h->layers_ && !h->served_[first])
       ++first;
-    const Layer& w = h->layer_[first];
+    std::uint32_t first_wide = 0;
+    while (first_wide < h->layers_ && !h->wide_ok_[first_wide])
+      ++first_wide;
     for (std::uint32_t n = 1; n <= kMaxRows; ++n) {
-      if (qfn_mmq_moe_gated_vec(
-              w.gate_type, w.gate, w.up, h->x_, ids, h->gate_e_,
-              static_cast<int>(h->ff_), static_cast<int>(h->hidden_),
-              static_cast<int>(n), static_cast<int>(std::max(hot, h->used_)),
-              static_cast<int>(h->used_), h->stream_) != 0 ||
+      if (n > kNarrowRows && first_wide == h->layers_)
+        break;
+      const Layer& w = h->layer_[n > kNarrowRows ? first_wide : first];
+      if (qfn_mmq_moe_gated_vec(w.gate_type, w.gate, w.up, h->x_, ids,
+                                h->gate_e_, static_cast<int>(h->ff_),
+                                static_cast<int>(h->hidden_),
+                                static_cast<int>(n),
+                                static_cast<int>(std::max(hot, h->used_)),
+                                static_cast<int>(h->used_), h->stream_) != 0 ||
           qfn_mmq_moe_vec(w.down_type, w.down, h->gate_e_, ids, h->down_e_,
                           static_cast<int>(h->hidden_),
                           static_cast<int>(h->ff_),
@@ -444,6 +458,8 @@ ExpertHelper::~ExpertHelper() {
   if (map_main_ != nullptr) {
     DeviceScope scope(main_device_);
     (void)hipFree(map_main_);
+    if (arrived_main_ != nullptr)
+      (void)hipFree(arrived_main_);
   }
   if (pinned_ != nullptr)
     (void)hipHostFree(pinned_);
@@ -464,7 +480,7 @@ void ExpertHelper::Post(std::uint32_t layer, const float* x,
       mailbox, counters,
       reinterpret_cast<std::uint32_t*>(pinned_main_ + picks_offset_) +
           std::size_t{layer} * experts_,
-      n, hidden_, used_, stream);
+      arrived_main_, n, hidden_, used_, stream);
 }
 
 void ExpertHelper::WaitAdd(std::uint32_t layer, float* out, std::uint32_t n,
@@ -492,7 +508,7 @@ bool ExpertHelper::Body(std::uint32_t n, std::uint32_t lo, std::uint32_t hi,
   auto* fault =
       reinterpret_cast<std::uint32_t*>(pinned_helper_ + fault_offset_);
   for (std::uint32_t l = lo; l < hi; ++l) {
-    if (!served_[l])
+    if (!Serves(l, n))
       continue;
     auto* counters = reinterpret_cast<std::uint32_t*>(
         pinned_helper_ + flags_offset_ + std::size_t{l} * 2 * kLine);
@@ -746,6 +762,14 @@ int ExpertHelper::Rebalance(std::span<const double> scores,
   return swapped;
 }
 
+void ExpertHelper::Abandon() {
+  auto* fault = reinterpret_cast<volatile std::uint32_t*>(pinned_ + fault_offset_);
+  *fault = kAbandoned;
+  std::string ignored;
+  (void)Synchronize(&ignored);
+  (void)CheckFault(&ignored);
+}
+
 bool ExpertHelper::CheckFault(std::string* error_msg) {
   // Both sides are drained: make every answer count equal its request count,
   // so a pass that ended early leaves nothing pending.
@@ -764,7 +788,7 @@ bool ExpertHelper::CheckFault(std::string* error_msg) {
   }
   const std::uint32_t stuck = *fault;
   *fault = 0;
-  if (stuck != 0)
+  if (stuck != 0 && stuck != kAbandoned)
     return Fail(error_msg, "layer " + std::to_string(stuck - 1) +
                                " timed out waiting for the other device");
   (void)clean;

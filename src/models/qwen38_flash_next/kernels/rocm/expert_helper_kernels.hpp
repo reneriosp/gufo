@@ -14,7 +14,8 @@ void PostKernelLaunch(const float* x, const std::int32_t* ids,
                       const float* weights, const std::int32_t* map,
                       std::int32_t* ids_cold, float* mailbox,
                       std::uint32_t* requests, std::uint32_t* picks,
-                      std::uint32_t n, std::uint32_t hidden, std::uint32_t used,
+                      std::uint32_t* arrived, std::uint32_t n,
+                      std::uint32_t hidden, std::uint32_t used,
                       hipStream_t stream);
 
 /// Main device: waits until `*answers` reaches the request count, then adds

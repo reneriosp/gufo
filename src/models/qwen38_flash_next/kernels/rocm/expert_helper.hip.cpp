@@ -49,14 +49,16 @@ __global__ void PostKernel(const float* x, const std::int32_t* ids,
                            const float* weights, const std::int32_t* map,
                            std::int32_t* ids_cold, float* mailbox,
                            std::uint32_t* requests, std::uint32_t* picks,
-                           std::uint32_t n, std::uint32_t hidden,
-                           std::uint32_t used) {
+                           std::uint32_t* arrived, std::uint32_t n,
+                           std::uint32_t hidden, std::uint32_t used) {
   float* mx = mailbox;
   auto* mids = reinterpret_cast<std::int32_t*>(mx + std::size_t{n} * hidden);
   auto* mw = reinterpret_cast<float*>(mids + std::size_t{n} * used);
-  for (std::uint32_t i = threadIdx.x; i < n * hidden; i += blockDim.x)
+  const std::uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x;
+  const std::uint32_t stride = gridDim.x * blockDim.x;
+  for (std::uint32_t i = t0; i < n * hidden; i += stride)
     mx[i] = x[i];
-  for (std::uint32_t i = threadIdx.x; i < n * used; i += blockDim.x) {
+  for (std::uint32_t i = t0; i < n * used; i += stride) {
     const std::int32_t e = ids[i];
     mids[i] = e;
     mw[i] = weights[i];
@@ -66,8 +68,15 @@ __global__ void PostKernel(const float* x, const std::int32_t* ids,
   }
   __threadfence_system();
   __syncthreads();
-  if (threadIdx.x == 0)
-    AddRelease(requests);
+  if (threadIdx.x == 0) {
+    // The last block to finish publishes the request.
+    const std::uint32_t before = atomicAdd(arrived, 1U);
+    if (before == gridDim.x - 1) {
+      *arrived = 0;
+      __threadfence();
+      AddRelease(requests);
+    }
+  }
 }
 
 __global__ void WaitAddKernel(float* out, const float* partial,
@@ -176,11 +185,12 @@ void PostKernelLaunch(const float* x, const std::int32_t* ids,
                       const float* weights, const std::int32_t* map,
                       std::int32_t* ids_cold, float* mailbox,
                       std::uint32_t* requests, std::uint32_t* picks,
-                      std::uint32_t n, std::uint32_t hidden, std::uint32_t used,
+                      std::uint32_t* arrived, std::uint32_t n,
+                      std::uint32_t hidden, std::uint32_t used,
                       hipStream_t stream) {
-  hipLaunchKernelGGL(PostKernel, dim3(1), dim3(1024), 0, stream, x, ids,
-                     weights, map, ids_cold, mailbox, requests, picks, n,
-                     hidden, used);
+  hipLaunchKernelGGL(PostKernel, dim3(kExchangeBlocks), dim3(kThreads), 0,
+                     stream, x, ids, weights, map, ids_cold, mailbox, requests,
+                     picks, arrived, n, hidden, used);
 }
 
 void WaitAddKernelLaunch(float* out, const float* partial,

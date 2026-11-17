@@ -32,7 +32,12 @@ namespace gufo::models::qwen38_flash_next::rocm {
 /// timeout that sets `fault` instead of hanging the GPU.
 class ExpertHelper {
 public:
-  static constexpr std::uint32_t kMaxRows = 8;
+  static constexpr std::uint32_t kMaxRows = 64;
+  /// Rows the vector expert kernels take for every expert format; wider
+  /// passes are served only for Q4_K gate/up experts.
+  static constexpr std::uint32_t kNarrowRows = 8;
+  /// Value of the fault word after Abandon: not an error.
+  static constexpr std::uint32_t kAbandoned = 0xFFFFFFFFU;
 
   struct Options {
     int device{-1};
@@ -61,8 +66,10 @@ public:
   /// Share of the histogram's picks the hot sets cover (0 without one).
   [[nodiscard]] double expected_share() const noexcept { return share_; }
   /// True when `layer` has routed experts on the helper.
-  [[nodiscard]] bool Serves(std::uint32_t layer) const noexcept {
-    return layer < served_.size() && served_[layer];
+  [[nodiscard]] bool Serves(std::uint32_t layer,
+                            std::uint32_t rows) const noexcept {
+    return layer < served_.size() && served_[layer] &&
+           (rows <= kNarrowRows || wide_ok_[layer]);
   }
 
   // ---- Main device (call with it current, on the executor's stream) ----
@@ -87,6 +94,9 @@ public:
   /// Fails when a spin timed out since the last call, and resynchronizes the
   /// counters. Call after the main stream has drained.
   bool CheckFault(std::string* error_msg);
+  /// The main device will not post the rest of the pass it launched (a
+  /// cancelled batch): ends the helper's waits at once and resynchronizes.
+  void Abandon();
   /// Drains the helper's stream.
   bool Synchronize(std::string* error_msg);
   /// Counts a finished pass; every 256th logs the share of decode picks the
@@ -132,6 +142,8 @@ private:
   double share_{0};
   std::uint64_t timeout_ticks_{0};
   std::vector<bool> served_;
+  std::vector<bool> wide_ok_;  // Q4_K gate/up: more than 8 rows allowed
+  std::uint32_t* arrived_main_{nullptr};
   std::vector<Layer> layer_;
   hipStream_t stream_{nullptr};
   // Pinned memory and its two device views.

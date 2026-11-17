@@ -1226,6 +1226,8 @@ private:
   mutable HelperPass helper_pass_;
   /// Layer whose request Moe has posted and MoeExperts has yet to collect.
   mutable int helper_layer_{-1};
+  /// Requests posted to the helper in the pass in flight.
+  mutable std::uint32_t helper_posts_{0};
   /// Set before an attention-side combine whose FFN combine fuses the MoE
   /// epilogue: that combine may then leave its residual update to the next
   /// one (res_deferred_), which reads s_.block_out and s_.hc_defer_w.

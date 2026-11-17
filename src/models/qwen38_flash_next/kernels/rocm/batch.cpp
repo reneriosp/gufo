@@ -828,6 +828,23 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     return false;
   RouterTopK(base.router, c.num_experts + 1, base.ids, base.weights, rows,
              c.num_experts, c.num_experts_used, stream_);
+  // Expert split: publish the rows and routing now so the helper works while
+  // this device runs the shared expert and its own experts.
+  int helped = -1;
+  const std::int32_t* ids = base.ids;
+  if (helper_ && helper_pass_.rows == rows &&
+      l.ffn_gate_exps.type == core::GgmlType::kQ4_K &&
+      l.ffn_up_exps.type == core::GgmlType::kQ4_K) {
+    const auto layer = static_cast<std::size_t>(&l - model_->layers().data());
+    if (layer < c.num_layers && layer >= helper_pass_.lo &&
+        layer < helper_pass_.hi && helper_->Serves(layer, rows)) {
+      helper_->Post(static_cast<std::uint32_t>(layer), x, base.ids,
+                    base.weights, base.ids_cold, rows, stream_);
+      ++helper_posts_;
+      helped = static_cast<int>(layer);
+      ids = base.ids_cold;
+    }
+  }
   if (!GatedDenseBatch(l.shexp_up, l.shexp_gate, x, base.shexp_up, rows,
                        error) ||
       !DenseBatch(l.shexp_down, base.shexp_up, base.shexp_out, rows, error))
@@ -838,17 +855,19 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     // scalar Q8 activation quantization and dot-product reduction.
     if (qfn_mmq_moe_gated_vec(static_cast<int>(l.ffn_gate_exps.type),
                               l.ffn_gate_exps.data, l.ffn_up_exps.data, x,
-                              base.ids, base.gate_e, c.expert_ff, c.hidden_size,
+                              ids, base.gate_e, c.expert_ff, c.hidden_size,
                               rows, c.num_experts, c.num_experts_used,
                               stream_) != 0 ||
         qfn_mmq_moe_vec(
             static_cast<int>(l.ffn_down_exps.type), l.ffn_down_exps.data,
-            base.gate_e, base.ids, base.down_e, c.hidden_size, c.expert_ff,
+            base.gate_e, ids, base.down_e, c.hidden_size, c.expert_ff,
             rows * c.num_experts_used, c.num_experts, 1, stream_) != 0)
       return Fail(error, "batched routed vector projection failed");
     MoeEpilogue(base.down_e, base.weights, base.shexp_out,
                 base.router + c.num_experts, c.num_experts + 1, out, rows,
                 c.num_experts_used, c.hidden_size, stream_);
+    if (helped >= 0)
+      helper_->WaitAdd(static_cast<std::uint32_t>(helped), out, rows, stream_);
     return true;
   }
   for (std::uint32_t r = 0; r < rows; r += kDecodeRows) {
@@ -1385,16 +1404,53 @@ bool Executor::ForwardBatchStage(std::span<const BatchItem> items, bool wide,
                       rows, error) &&
            DenseBatch(model_->output(), base.mixed, batch_logits_, rows, error);
   };
+  // Expert split: the helper serves this pass when its rows fit; it starts
+  // its side of every layer right before this device's pass.
+  const bool helped_pass = helper_ && !wide && rows <= ExpertHelper::kMaxRows;
+  std::uint32_t expected_posts = 0;
+  helper_posts_ = 0;
+  if (helped_pass) {
+    for (std::uint32_t il = layer_begin(); il < layer_end(); ++il)
+      expected_posts += helper_->Serves(il, rows);
+    helper_pass_ = {rows, layer_begin(), layer_end()};
+    if (expected_posts == 0 ||
+        !helper_->Launch(rows, layer_begin(), layer_end(), error)) {
+      helper_pass_ = {};
+      if (expected_posts != 0)
+        return false;
+    }
+  }
+  struct HelperGuard {
+    const Executor* executor;
+    bool active;
+    ~HelperGuard() {
+      if (!active)
+        return;
+      executor->helper_pass_ = {};
+    }
+  } helper_guard{this, helped_pass};
   bool ok = false;
   try {
     ok = body();
   } catch (...) {
     (void)hipStreamSynchronize(stream_);
+    if (helped_pass && helper_pass_.rows != 0)
+      helper_->Abandon();
     UseScratch(base);
     throw;
   }
   const auto status = hipStreamSynchronize(stream_);
   UseScratch(base);
+  if (helped_pass && helper_pass_.rows != 0) {
+    // A pass that ended early (every request cancelled, or a failure) never
+    // posted some layers: end the helper's waits without an error.
+    if (!ok || status != hipSuccess || helper_posts_ != expected_posts)
+      helper_->Abandon();
+    else if (!(helper_->Synchronize(error) && helper_->CheckFault(error)))
+      return false;
+    else
+      helper_->NotePass();
+  }
   if (!ok || !Check(status, error)) {
     return false;
   }
