@@ -4271,6 +4271,29 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   if (!RouteHints(n_tokens, error_msg)) {
     return false;
   }
+  // GUFO_EXPERT_STATS=<file>: how often each layer's routed experts are chosen
+  // (wide passes only), rewritten every 64 MoE calls.
+  if (static const char* stats_path = std::getenv("GUFO_EXPERT_STATS");
+      stats_path != nullptr) {
+    static std::mutex stats_mutex;
+    static std::vector<std::uint64_t> histogram;
+    static unsigned calls = 0;
+    const std::lock_guard lock(stats_mutex);
+    histogram.resize(std::size_t{c.num_layers} * c.num_experts);
+    const auto layer = static_cast<std::size_t>(&l - model_->layers().data());
+    if (layer < c.num_layers)  // not the draft block
+      for (std::uint32_t e = 0; e < c.num_experts; ++e)
+        histogram[layer * c.num_experts + e] += counts_host_[e];
+    if (++calls % 64 == 0) {
+      if (std::FILE* f = std::fopen(stats_path, "w")) {
+        std::fprintf(f, "%u %u\n", c.num_layers, c.num_experts);
+        for (std::size_t i = 0; i < histogram.size(); ++i)
+          std::fprintf(f, "%llu%c", static_cast<unsigned long long>(histogram[i]),
+                       (i + 1) % c.num_experts == 0 ? '\n' : ' ');
+        std::fclose(f);
+      }
+    }
+  }
   // Tiled batches take the WMMA route: assignments compacted by expert
   // into 16-row padded buckets, token rows narrowed to F16 once, then the
   // F16 matrix-core GEMM per (expert, row tile).
