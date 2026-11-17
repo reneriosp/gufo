@@ -152,7 +152,7 @@ private:
   std::vector<std::uint32_t> logged_;
   /// Decayed decode picks per expert: what the hot sets are re-ranked by.
   std::vector<double> scores_;
-  bool adapt_{true};
+  bool adapt_{false};
   void* swap_staging_{nullptr};
   std::vector<std::int32_t> hot_flags_;  // expert -> local index, per layer
   std::string decode_stats_path_;
