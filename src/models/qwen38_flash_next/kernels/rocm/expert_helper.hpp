@@ -1,6 +1,7 @@
 #ifndef GUFO_MODELS_QWEN38_FLASH_NEXT_KERNELS_ROCM_EXPERT_HELPER_HPP_
 #define GUFO_MODELS_QWEN38_FLASH_NEXT_KERNELS_ROCM_EXPERT_HELPER_HPP_
 
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
@@ -83,6 +84,26 @@ public:
   /// sums into `out` ([n][hidden]).
   void WaitAdd(std::uint32_t layer, float* out, std::uint32_t n,
                hipStream_t stream) const;
+
+  // ---- Wide passes (prefill chunks), F16 rows ----
+
+  /// Sizes the wide route for passes of up to `rows` rows.
+  bool EnableWide(std::uint32_t rows, std::string* error_msg);
+  [[nodiscard]] std::uint32_t wide_rows() const noexcept { return wide_cap_; }
+  [[nodiscard]] bool ServesWide(std::uint32_t layer) const noexcept {
+    return wide_cap_ != 0 && layer < served_.size() && served_[layer];
+  }
+  /// Main device: like Post, for `n` F16 rows; masks the helper's experts in
+  /// `ids` and zeroes their `weights` in place.
+  void PostWide(std::uint32_t layer, const __half* x_half, std::int32_t* ids,
+                float* weights, std::uint32_t n, hipStream_t stream);
+  /// Host, once the post has completed (the main device's counts arrived):
+  /// queues the helper's side of the layer (tile map from the counts the
+  /// post gathered, experts, partial sums, answer).
+  bool LaunchWide(std::uint32_t layer, std::uint32_t n, std::string* error_msg);
+  /// Main device: waits for the helper's answer and adds its partial sums.
+  void WaitAddWide(std::uint32_t layer, float* out, std::uint32_t n,
+                   hipStream_t stream) const;
 
   // ---- Host ----
 
@@ -178,6 +199,32 @@ private:
   float* down_e_{nullptr};
   std::int32_t* ids_hot_{nullptr};
   std::uint32_t* arrived_{nullptr};
+  // Wide route: pinned mailboxes and the helper's scratch.
+  std::uint32_t wide_cap_{0};
+  char* wide_in_{nullptr};       // pinned host
+  char* wide_in_main_{nullptr};  // device views
+  char* wide_in_helper_{nullptr};
+  float* wide_out_{nullptr};  // pinned host
+  float* wide_out_main_{nullptr};
+  std::uint32_t* wide_counts_{nullptr};  // pinned, one per local expert
+  std::uint32_t* wide_counts_main_{nullptr};
+  std::int32_t* wide_tiles_host_{nullptr};  // pinned ring of tile maps
+  std::size_t wide_tile_cap_{0};
+  unsigned wide_ring_{0};
+  __half* wx_{nullptr};
+  float* ww_{nullptr};
+  std::int32_t* wids_{nullptr};
+  std::uint32_t* wcounts_{nullptr};
+  std::int32_t* wbounds_{nullptr};
+  std::int32_t* wcursors_{nullptr};
+  std::int32_t* wrows_token_{nullptr};
+  std::int32_t* wrows_slot_{nullptr};
+  std::int32_t* wtiles_{nullptr};
+  __half* wup_{nullptr};
+  __half* wdown_{nullptr};
+  float* wpartial_{nullptr};
+  float* wzeros_{nullptr};
+  float* wzero_gate_{nullptr};
   std::vector<void*> allocations_;
   std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>,
            hipGraphExec_t>

@@ -853,15 +853,14 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
       l.ffn_up_exps.type == core::GgmlType::kQ4_K) {
     // Share expert weights across request boundaries while retaining the
     // scalar Q8 activation quantization and dot-product reduction.
-    if (qfn_mmq_moe_gated_vec(static_cast<int>(l.ffn_gate_exps.type),
-                              l.ffn_gate_exps.data, l.ffn_up_exps.data, x,
-                              ids, base.gate_e, c.expert_ff, c.hidden_size,
-                              rows, c.num_experts, c.num_experts_used,
-                              stream_) != 0 ||
-        qfn_mmq_moe_vec(
-            static_cast<int>(l.ffn_down_exps.type), l.ffn_down_exps.data,
-            base.gate_e, ids, base.down_e, c.hidden_size, c.expert_ff,
-            rows * c.num_experts_used, c.num_experts, 1, stream_) != 0)
+    if (qfn_mmq_moe_gated_vec(
+            static_cast<int>(l.ffn_gate_exps.type), l.ffn_gate_exps.data,
+            l.ffn_up_exps.data, x, ids, base.gate_e, c.expert_ff, c.hidden_size,
+            rows, c.num_experts, c.num_experts_used, stream_) != 0 ||
+        qfn_mmq_moe_vec(static_cast<int>(l.ffn_down_exps.type),
+                        l.ffn_down_exps.data, base.gate_e, ids, base.down_e,
+                        c.hidden_size, c.expert_ff, rows * c.num_experts_used,
+                        c.num_experts, 1, stream_) != 0)
       return Fail(error, "batched routed vector projection failed");
     MoeEpilogue(base.down_e, base.weights, base.shexp_out,
                 base.router + c.num_experts, c.num_experts + 1, out, rows,

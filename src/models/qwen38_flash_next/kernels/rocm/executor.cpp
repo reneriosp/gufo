@@ -2028,6 +2028,10 @@ bool Executor::SetExpertHelper(std::unique_ptr<ExpertHelper> helper,
                 "the expert split and the layer split cannot be combined");
     return false;
   }
+  const char* wide = std::getenv("GUFO_EXPERT_WIDE");
+  if ((wide == nullptr || std::atoi(wide) != 0) &&
+      !helper->EnableWide(options_.max_batch, error_msg))
+    return false;
   helper_ = std::move(helper);
   return true;
 }
@@ -2874,6 +2878,13 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
     return true;
   }
   if (!Check(hipEventSynchronize(counts_ready_), "expert counts", error_msg)) {
+    return false;
+  }
+  // The helper's hot-expert counts arrived with the same event: queue its
+  // side of this layer now.
+  if (helper_layer_ >= 0 && helper_pass_.wide &&
+      !helper_->LaunchWide(static_cast<std::uint32_t>(helper_layer_), n_tokens,
+                           error_msg)) {
     return false;
   }
   // The F16 expert GEMM launches one block per (expert, row tile of its
@@ -4065,6 +4076,19 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   return !project_output || Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
 }
 
+int Executor::HelperWideLayer(const DeviceLayer& l, std::uint32_t rows,
+                              bool last_only) const {
+  if (!helper_ || !helper_pass_.wide || helper_pass_.rows != rows ||
+      !prefill_phase || last_only || !WidePrefill(rows) ||
+      !WmmaExperts(l, rows))
+    return -1;
+  const auto layer = static_cast<std::size_t>(&l - model_->layers().data());
+  if (layer >= config().num_layers || layer < helper_pass_.lo ||
+      layer >= helper_pass_.hi || !helper_->ServesWide(layer))
+    return -1;
+  return static_cast<int>(layer);
+}
+
 bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                    std::uint32_t n_tokens, std::string* error_msg,
                    bool last_only) const {
@@ -4076,6 +4100,30 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   }
   RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
              c.num_experts, used, stream_);
+  // Expert split, prefill chunks: the helper takes the hot experts of every
+  // row (F16 rows and routing through pinned memory); here they are masked
+  // out of the routing before the expert counts are taken, so the tile map
+  // and every launch below cover only the experts this device keeps.
+  helper_layer_ = -1;
+  if (const int layer = HelperWideLayer(l, n_tokens, last_only); layer >= 0) {
+    {
+      if (!(half_src_ == x && half_rows_ == n_tokens &&
+            half_cols_ == c.hidden_size && !half_bf16_)) {
+        NarrowActivations(x, s_.x_half, false,
+                          static_cast<std::size_t>(n_tokens) * c.hidden_size,
+                          stream_);
+        half_src_ = x;
+        half_rows_ = n_tokens;
+        half_cols_ = c.hidden_size;
+        half_bf16_ = false;
+      }
+      helper_->PostWide(static_cast<std::uint32_t>(layer),
+                        static_cast<const __half*>(s_.x_half), s_.ids,
+                        s_.weights, n_tokens, stream_);
+      helper_layer_ = layer;
+      ++helper_posts_;
+    }
+  }
   if (ExpertMatrixRows(n_tokens)) {
     ExpertCounts(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
                  stream_);
@@ -4179,9 +4227,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   // Expert split: publish this layer's rows and routing to the helper device
   // (which computes its hot experts meanwhile) and mask them out of this
   // device's own expert launches. Decode-sized passes only.
-  helper_layer_ = -1;
-  if (helper_ && helper_pass_.rows == n_tokens && !prefill_phase &&
-      !last_only) {
+  if (helper_ && !helper_pass_.wide && helper_pass_.rows == n_tokens &&
+      !prefill_phase && !last_only) {
     const auto layer = static_cast<std::size_t>(&l - model_->layers().data());
     if (layer < c.num_layers && layer >= helper_pass_.lo &&
         layer < helper_pass_.hi && helper_->Serves(layer, n_tokens)) {
@@ -4438,7 +4485,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   if (wmma_experts) {
     // The combine that follows folds this epilogue into its own pass when
     // it takes the F16 route (Combine); otherwise it runs here.
-    moe_pending_ = out == s_.block_out && !Projecting();
+    moe_pending_ = out == s_.block_out && !Projecting() && helper_layer_ < 0;
     if (!moe_pending_) {
       MoeEpilogueVec4F16(reinterpret_cast<const __half*>(s_.down_e), s_.weights,
                          s_.shexp_out, s_.router + c.num_experts,
@@ -4455,8 +4502,12 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   }
   if (helper_layer_ >= 0) {
     // The helper's weighted sums for the experts masked above.
-    helper_->WaitAdd(static_cast<std::uint32_t>(helper_layer_), out, n_tokens,
-                     stream_);
+    if (helper_pass_.wide)
+      helper_->WaitAddWide(static_cast<std::uint32_t>(helper_layer_), out,
+                           n_tokens, stream_);
+    else
+      helper_->WaitAdd(static_cast<std::uint32_t>(helper_layer_), out, n_tokens,
+                       stream_);
     helper_layer_ = -1;
   }
   return true;
@@ -4578,7 +4629,7 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
     return true;
   const bool healthy =
       helper_->Synchronize(error_msg) && helper_->CheckFault(error_msg);
-  if (healthy)
+  if (healthy && !helper_pass_.wide)
     helper_->NotePass();
   return healthy;
 }
@@ -4588,7 +4639,7 @@ bool Executor::RunImpl(Session& session, std::uint64_t key, bool graph,
                        std::string* error_msg, bool synchronize) const {
   // The helper's side of this execution of the pass starts before it.
   const auto helper_go = [&]() -> bool {
-    return helper_pass_.rows == 0 || !helper_ ||
+    return helper_pass_.rows == 0 || !helper_ || helper_pass_.wide ||
            helper_->Launch(helper_pass_.rows, helper_pass_.lo, helper_pass_.hi,
                            error_msg);
   };
@@ -5059,8 +5110,12 @@ bool Executor::ForwardStage(Session& session,
                             (static_cast<std::uint64_t>(sparse) << 33) |
                             (std::uint64_t{logits != nullptr} << 34);
   // Expert split: decode-sized passes only; the guard clears it on any exit.
+  const bool helper_wide =
+      helper_ && prefill_phase && n > kVecBatch && n <= helper_->wide_rows();
   const std::uint32_t helper_rows =
-      helper_ && !prefill_phase && n <= ExpertHelper::kMaxRows ? n : 0;
+      helper_wide
+          ? n
+          : (helper_ && !prefill_phase && n <= ExpertHelper::kMaxRows ? n : 0);
   struct HelperPassGuard {
     HelperPass& pass;
     ~HelperPassGuard() { pass = {}; }
@@ -5079,7 +5134,7 @@ bool Executor::ForwardStage(Session& session,
                          error_msg);
     };
     constexpr std::uint64_t kPrefixKey = std::uint64_t{1} << 35;
-    helper_pass_ = {helper_rows, layer_begin(), first_layer};
+    helper_pass_ = {helper_rows, layer_begin(), first_layer, helper_wide};
     if (!Run(session, key | kPrefixKey, graph, prefix, error_msg, false)) {
       return false;
     }
@@ -5102,7 +5157,7 @@ bool Executor::ForwardStage(Session& session,
   if (graph && ple_pending_ && !WaitPle(error_msg)) {
     return false;
   }
-  helper_pass_ = {helper_rows, first_layer, layer_end()};
+  helper_pass_ = {helper_rows, first_layer, layer_end(), helper_wide};
   if (!Run(session, key, graph, body, error_msg)) {
     return false;
   }
@@ -5404,7 +5459,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                              ? (n - needed) / 128 * 128
                              : 0U;
     const auto finish = [&](std::uint32_t rows) {
-      defer_residual_ = !Projecting() && WmmaExperts(l, rows);
+      defer_residual_ = !Projecting() && WmmaExperts(l, rows) &&
+                        HelperWideLayer(l, rows, false) < 0;
       // The wide FFN reads the mix only through its F16 rows (router, routed
       // experts) and tiled Q8 rows (shared expert).
       const bool no_f32 = prefill_phase && defer_residual_ &&

@@ -12,6 +12,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -934,7 +935,10 @@ int main(int argc, char** argv) {
         Throw("executor", error);
       rocm::ExpertHelper::Options helper_options;
       helper_options.device = 1;
-      helper_options.hot_per_layer = 10;
+      helper_options.hot_per_layer = std::getenv("GUFO_TEST_HOT") != nullptr
+                                         ? static_cast<std::uint32_t>(std::atoi(
+                                               std::getenv("GUFO_TEST_HOT")))
+                                         : 10;
       auto helper =
           rocm::ExpertHelper::Create(*helped_model, helper_options, &error);
       if (!helper || !helped->SetExpertHelper(std::move(helper), &error))

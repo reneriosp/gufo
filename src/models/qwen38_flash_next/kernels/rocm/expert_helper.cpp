@@ -12,6 +12,7 @@
 
 #include "qfn_mmq.h"
 #include "src/models/qwen38_flash_next/kernels/rocm/expert_helper_kernels.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
 namespace {
@@ -83,8 +84,7 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
   h->used_ = c.num_experts_used;
   h->hidden_ = c.hidden_size;
   h->ff_ = c.expert_ff;
-  if (layers.size() < c.num_layers || h->experts_ == 0 ||
-      h->used_ > 32) {
+  if (layers.size() < c.num_layers || h->experts_ == 0 || h->used_ > 32) {
     Fail(error_msg, "unsupported model shape");
     return nullptr;
   }
@@ -417,12 +417,11 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
       if (n > kNarrowRows && first_wide == h->layers_)
         break;
       const Layer& w = h->layer_[n > kNarrowRows ? first_wide : first];
-      if (qfn_mmq_moe_gated_vec(w.gate_type, w.gate, w.up, h->x_, ids,
-                                h->gate_e_, static_cast<int>(h->ff_),
-                                static_cast<int>(h->hidden_),
-                                static_cast<int>(n),
-                                static_cast<int>(std::max(hot, h->used_)),
-                                static_cast<int>(h->used_), h->stream_) != 0 ||
+      if (qfn_mmq_moe_gated_vec(
+              w.gate_type, w.gate, w.up, h->x_, ids, h->gate_e_,
+              static_cast<int>(h->ff_), static_cast<int>(h->hidden_),
+              static_cast<int>(n), static_cast<int>(std::max(hot, h->used_)),
+              static_cast<int>(h->used_), h->stream_) != 0 ||
           qfn_mmq_moe_vec(w.down_type, w.down, h->gate_e_, ids, h->down_e_,
                           static_cast<int>(h->hidden_),
                           static_cast<int>(h->ff_),
@@ -762,8 +761,192 @@ int ExpertHelper::Rebalance(std::span<const double> scores,
   return swapped;
 }
 
+bool ExpertHelper::EnableWide(std::uint32_t rows, std::string* error_msg) {
+  if (rows == 0 || wide_cap_ != 0)
+    return true;
+  DeviceScope scope(device_);
+  const std::size_t slots = std::size_t{rows} * used_;
+  const std::size_t in_bytes =
+      RoundUp(std::size_t{rows} * hidden_ * sizeof(__half) + slots * 8, kLine);
+  const std::size_t out_bytes = std::size_t{rows} * hidden_ * sizeof(float);
+  wide_tile_cap_ = slots / 128 + hot_ + 8;
+  void* pinned = nullptr;
+  if (const auto err = hipHostMalloc(
+          &pinned,
+          in_bytes + out_bytes + RoundUp(hot_ * sizeof(std::uint32_t), kLine) +
+              4 * wide_tile_cap_ * sizeof(std::int32_t),
+          hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent);
+      err != hipSuccess)
+    return Fail(error_msg, "wide exchange memory", err);
+  wide_in_ = static_cast<char*>(pinned);
+  wide_out_ = reinterpret_cast<float*>(wide_in_ + in_bytes);
+  wide_counts_ =
+      reinterpret_cast<std::uint32_t*>(wide_in_ + in_bytes + out_bytes);
+  wide_tiles_host_ = reinterpret_cast<std::int32_t*>(
+      wide_in_ + in_bytes + out_bytes +
+      RoundUp(hot_ * sizeof(std::uint32_t), kLine));
+  std::memset(wide_in_, 0, in_bytes);
+  if (hipHostGetDevicePointer(reinterpret_cast<void**>(&wide_in_helper_),
+                              wide_in_, 0) != hipSuccess)
+    return Fail(error_msg, "wide mapped memory (helper)");
+  {
+    DeviceScope main_scope(main_device_);
+    if (hipHostGetDevicePointer(reinterpret_cast<void**>(&wide_in_main_),
+                                wide_in_, 0) != hipSuccess ||
+        hipHostGetDevicePointer(reinterpret_cast<void**>(&wide_out_main_),
+                                wide_out_, 0) != hipSuccess ||
+        hipHostGetDevicePointer(reinterpret_cast<void**>(&wide_counts_main_),
+                                wide_counts_, 0) != hipSuccess)
+      return Fail(error_msg, "wide mapped memory (main)");
+  }
+  const auto alloc = [&](void** p, std::size_t bytes, const char* what) {
+    if (const auto err = hipMalloc(p, bytes); err != hipSuccess)
+      return Fail(error_msg, what, err);
+    allocations_.push_back(*p);
+    return true;
+  };
+  const std::size_t compact = RoutedCompactRows(slots, hot_);
+  if (!alloc(reinterpret_cast<void**>(&wx_),
+             std::size_t{rows} * hidden_ * sizeof(__half), "wide rows") ||
+      !alloc(reinterpret_cast<void**>(&ww_), slots * 4, "wide weights") ||
+      !alloc(reinterpret_cast<void**>(&wids_), slots * 4, "wide ids") ||
+      !alloc(reinterpret_cast<void**>(&wcounts_), hot_ * 4, "wide counts") ||
+      !alloc(reinterpret_cast<void**>(&wbounds_), (hot_ + 1) * 4,
+             "wide bounds") ||
+      !alloc(reinterpret_cast<void**>(&wcursors_), hot_ * 4, "wide cursors") ||
+      !alloc(reinterpret_cast<void**>(&wrows_token_), compact * 4,
+             "wide row map") ||
+      !alloc(reinterpret_cast<void**>(&wrows_slot_), compact * 4,
+             "wide slot map") ||
+      !alloc(reinterpret_cast<void**>(&wtiles_),
+             4 * wide_tile_cap_ * sizeof(std::int32_t), "wide tiles") ||
+      !alloc(reinterpret_cast<void**>(&wup_), slots * ff_ * sizeof(__half),
+             "wide up rows") ||
+      !alloc(reinterpret_cast<void**>(&wdown_),
+             slots * hidden_ * sizeof(__half), "wide down rows") ||
+      !alloc(reinterpret_cast<void**>(&wpartial_), out_bytes,
+             "wide partial sums") ||
+      !alloc(reinterpret_cast<void**>(&wzeros_), out_bytes, "wide zeros") ||
+      !alloc(reinterpret_cast<void**>(&wzero_gate_), 64, "wide zero gate"))
+    return false;
+  if (hipMemset(wzeros_, 0, out_bytes) != hipSuccess ||
+      hipMemset(wzero_gate_, 0, 64) != hipSuccess ||
+      hipMemset(wdown_, 0, slots * hidden_ * sizeof(__half)) != hipSuccess ||
+      hipMemset(wup_, 0, slots * ff_ * sizeof(__half)) != hipSuccess)
+    return Fail(error_msg, "wide scratch clear");
+  wide_cap_ = rows;
+  return true;
+}
+
+void ExpertHelper::PostWide(std::uint32_t layer, const __half* x_half,
+                            std::int32_t* ids, float* weights, std::uint32_t n,
+                            hipStream_t stream) {
+  // The previous layer's tile map was built from these counts long ago.
+  std::memset(wide_counts_, 0, hot_ * sizeof(std::uint32_t));
+  auto* counters = reinterpret_cast<std::uint32_t*>(
+      pinned_main_ + flags_offset_ + std::size_t{layer} * 2 * kLine);
+  expert_helper::PostWideLaunch(
+      x_half, ids, weights, map_main_ + std::size_t{layer} * experts_,
+      wide_counts_main_, wide_in_main_, counters,
+      reinterpret_cast<std::uint32_t*>(pinned_main_ + picks_offset_) +
+          std::size_t{layer} * experts_,
+      arrived_main_, n, hidden_, used_, stream);
+}
+
+bool ExpertHelper::LaunchWide(std::uint32_t layer, std::uint32_t n,
+                              std::string* error_msg) {
+  DeviceScope scope(device_);
+  const std::size_t slots = std::size_t{n} * used_;
+  // Tile map: 128-row tiles over each local expert's rows.
+  std::int32_t* tiles_host =
+      wide_tiles_host_ + std::size_t{wide_ring_++ % 4} * wide_tile_cap_;
+  std::int32_t* tiles_dev =
+      wtiles_ + std::size_t{(wide_ring_ - 1) % 4} * wide_tile_cap_;
+  std::uint32_t n_tiles = 0;
+  for (std::uint32_t j = 0; j < hot_; ++j) {
+    const std::uint32_t count =
+        reinterpret_cast<const volatile std::uint32_t*>(wide_counts_)[j];
+    for (std::uint32_t t = 0; t < (count + 127) / 128; ++t)
+      tiles_host[n_tiles++] = static_cast<std::int32_t>(j | (t << 16));
+  }
+  if (n_tiles > wide_tile_cap_)
+    return Fail(error_msg, "wide tile map overflow");
+  if (std::getenv("GUFO_EXPERT_TRACE") != nullptr) {
+    std::uint64_t total = 0;
+    for (std::uint32_t j = 0; j < hot_; ++j)
+      total += reinterpret_cast<const volatile std::uint32_t*>(wide_counts_)[j];
+    std::fprintf(
+        stderr,
+        "[expert-trace] wide layer %u n=%u hot picks %llu of %u tiles %u\n",
+        layer, n, static_cast<unsigned long long>(total), n * used_, n_tiles);
+  }
+  const Layer& w = layer_[layer];
+  auto* counters = reinterpret_cast<std::uint32_t*>(
+      pinned_helper_ + flags_offset_ + std::size_t{layer} * 2 * kLine);
+  auto* answers = reinterpret_cast<std::uint32_t*>(
+      reinterpret_cast<char*>(counters) + kLine);
+  auto* fault =
+      reinterpret_cast<std::uint32_t*>(pinned_helper_ + fault_offset_);
+  if (n_tiles != 0 &&
+      hipMemcpyAsync(tiles_dev, tiles_host, n_tiles * sizeof(std::int32_t),
+                     hipMemcpyHostToDevice, stream_) != hipSuccess)
+    return Fail(error_msg, "wide tile upload");
+  expert_helper::WaitOnlyLaunch(counters, answers, fault, layer, true,
+                                timeout_ticks_, stream_);
+  expert_helper::LoadWideLaunch(
+      wide_in_helper_, map_helper_ + std::size_t{layer} * experts_, fault, wx_,
+      wids_, ww_, n, hidden_, used_, experts_, stream_);
+  if (n_tiles != 0) {
+    if (hipMemsetAsync(wcounts_, 0, hot_ * 4, stream_) != hipSuccess)
+      return Fail(error_msg, "wide counts clear");
+    ExpertCounts(wids_, wcounts_, n, hot_, used_, stream_);
+    RoutedCompact(wids_, wcounts_, wbounds_, wcursors_, wrows_token_,
+                  wrows_slot_, n, used_, hot_, stream_);
+    const WeightType gate_type =
+        w.gate_type == static_cast<int>(core::GgmlType::kQ5_K)
+            ? WeightType::kQ5_K
+            : WeightType::kQ4_K;
+    const WeightType down_type =
+        w.down_type == static_cast<int>(core::GgmlType::kQ8_0)
+            ? WeightType::kQ8_0
+            : WeightType::kQ5_1;
+    if (!RoutedGatedF16Gemm(w.gate, w.up, gate_type, wx_, tiles_dev, n_tiles,
+                            wbounds_, wrows_token_, wrows_slot_, wup_, ff_,
+                            hidden_, stream_) ||
+        !RoutedF16Gemm(w.down, down_type, wup_, tiles_dev, n_tiles, 128,
+                       wbounds_, wrows_slot_, wrows_slot_, nullptr, nullptr,
+                       wdown_, hidden_, ff_, stream_))
+      return Fail(error_msg, "wide expert GEMM failed");
+  }
+  (void)slots;
+  MoeEpilogueVec4F16(wdown_, ww_, wzeros_, wzero_gate_, 0, wpartial_, n, used_,
+                     hidden_, stream_);
+  if (hipMemcpyAsync(wide_out_, wpartial_,
+                     std::size_t{n} * hidden_ * sizeof(float),
+                     hipMemcpyDeviceToHost, stream_) != hipSuccess)
+    return Fail(error_msg, "wide partial download");
+  expert_helper::AnswerLaunch(answers, stream_);
+  ++launched_;
+  return true;
+}
+
+void ExpertHelper::WaitAddWide(std::uint32_t layer, float* out, std::uint32_t n,
+                               hipStream_t stream) const {
+  auto* counters = reinterpret_cast<std::uint32_t*>(
+      pinned_main_ + flags_offset_ + std::size_t{layer} * 2 * kLine);
+  auto* fault = reinterpret_cast<std::uint32_t*>(pinned_main_ + fault_offset_);
+  expert_helper::WaitOnlyLaunch(
+      counters,
+      reinterpret_cast<const std::uint32_t*>(
+          reinterpret_cast<const char*>(counters) + kLine),
+      fault, layer, false, timeout_ticks_, stream);
+  expert_helper::AddPartialLaunch(out, wide_out_main_, fault,
+                                  std::size_t{n} * hidden_, stream);
+}
+
 void ExpertHelper::Abandon() {
-  auto* fault = reinterpret_cast<volatile std::uint32_t*>(pinned_ + fault_offset_);
+  auto* fault =
+      reinterpret_cast<volatile std::uint32_t*>(pinned_ + fault_offset_);
   *fault = kAbandoned;
   std::string ignored;
   (void)Synchronize(&ignored);

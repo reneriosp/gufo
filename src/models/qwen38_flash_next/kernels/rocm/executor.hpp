@@ -926,6 +926,10 @@ private:
   /// Runs `body` eagerly, or as the session's captured graph for `key`
   /// when `graph` is set. A prefix may leave its work queued so the host
   /// can wait for disk reads while the GPU computes it.
+  /// The layer index when the expert helper takes part of this prefill
+  /// layer's experts (wide route), else -1.
+  [[nodiscard]] int HelperWideLayer(const DeviceLayer& l, std::uint32_t rows,
+                                    bool last_only) const;
   bool Run(Session& session, std::uint64_t key, bool graph,
            const std::function<bool()>& body, std::string* error_msg,
            bool synchronize = true) const;
@@ -1211,7 +1215,8 @@ private:
   }
   void ProjectMixerOutput(std::uint32_t layer, float* y,
                           std::uint32_t rows) const;
-  void ProjectFfnOutput(std::uint32_t layer, float* y, std::uint32_t rows) const;
+  void ProjectFfnOutput(std::uint32_t layer, float* y,
+                        std::uint32_t rows) const;
   void ProjectEmbeddings(float* res, std::uint32_t tokens) const;
   void ProjectPleValue(float* y, std::uint32_t rows) const;
   mutable bool moe_pending_{false};
@@ -1222,6 +1227,7 @@ private:
     std::uint32_t rows{0};
     std::uint32_t lo{0};
     std::uint32_t hi{0};
+    bool wide{false};  ///< a prefill pass: the helper's wide route
   };
   mutable HelperPass helper_pass_;
   /// Layer whose request Moe has posted and MoeExperts has yet to collect.

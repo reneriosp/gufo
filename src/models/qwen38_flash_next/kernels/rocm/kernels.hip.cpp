@@ -3747,6 +3747,10 @@ __global__ void MoeEpilogueVec4Kernel(const ExpertT* expert_out,
   const ExpertT* rows = expert_out + static_cast<std::size_t>(t) * k * dim + i;
   for (std::uint32_t s = 0; s < k; ++s) {
     const float w = weights[t * k + s];
+    // A zero weight marks a slot another device computed (expert split): its
+    // row here was never written and may hold anything.
+    if (w == 0.0F)
+      continue;
     const float4 v = Load4(rows + static_cast<std::size_t>(s) * dim);
     acc.x += w * v.x;
     acc.y += w * v.y;

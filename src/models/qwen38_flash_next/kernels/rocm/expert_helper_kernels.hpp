@@ -1,6 +1,7 @@
 #ifndef GUFO_MODELS_QWEN38_FLASH_NEXT_KERNELS_ROCM_EXPERT_HELPER_KERNELS_HPP_
 #define GUFO_MODELS_QWEN38_FLASH_NEXT_KERNELS_ROCM_EXPERT_HELPER_KERNELS_HPP_
 
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
@@ -44,6 +45,42 @@ void FinishKernelLaunch(const float* expert_out, const float* weights,
                         std::uint32_t* answers, std::uint32_t* arrived,
                         std::uint32_t n, std::uint32_t hidden,
                         std::uint32_t used, hipStream_t stream);
+
+// ---- Wide (prefill) passes: whole prompt chunks, F16 rows ----
+
+/// Main device: copies the F16 rows and routing to the wide mailbox, counts
+/// the helper's picks per local expert into `hot_counts` (pinned, zeroed by
+/// the host), masks the helper's experts in `ids` and zeroes their `weights`
+/// (in place), and raises `*requests` from the last block.
+void PostWideLaunch(const __half* x_half, std::int32_t* ids, float* weights,
+                    const std::int32_t* map, std::uint32_t* hot_counts,
+                    void* mailbox, std::uint32_t* requests,
+                    std::uint32_t* picks, std::uint32_t* arrived,
+                    std::uint32_t n, std::uint32_t hidden, std::uint32_t used,
+                    hipStream_t stream);
+
+/// One thread waits for a request (`helper` = true: a request beyond the
+/// answers) or for the answer to the latest one (false); a timeout raises
+/// `*fault`.
+void WaitOnlyLaunch(const std::uint32_t* requests, const std::uint32_t* answers,
+                    std::uint32_t* fault, std::uint32_t layer, bool helper,
+                    std::uint64_t timeout_ticks, hipStream_t stream);
+
+/// Helper, after WaitOnly: loads the wide mailbox (ids mapped to local
+/// experts, weights zeroed for slots it does not hold).
+void LoadWideLaunch(const void* mailbox, const std::int32_t* map,
+                    const std::uint32_t* fault, __half* x_half,
+                    std::int32_t* ids_hot, float* weights, std::uint32_t n,
+                    std::uint32_t hidden, std::uint32_t used,
+                    std::uint32_t experts, hipStream_t stream);
+
+/// Helper: raises `*answers` (after the partial sums reached the host).
+void AnswerLaunch(std::uint32_t* answers, hipStream_t stream);
+
+/// Main device, after WaitOnly: out += partial.
+void AddPartialLaunch(float* out, const float* partial,
+                      const std::uint32_t* fault, std::size_t count,
+                      hipStream_t stream);
 
 }  // namespace gufo::models::qwen38_flash_next::rocm::expert_helper
 

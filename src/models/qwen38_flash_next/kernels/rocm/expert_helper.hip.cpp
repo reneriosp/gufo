@@ -2,6 +2,7 @@
 // handshake through pinned host memory and the row exchange around it.
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 
 #include "src/models/qwen38_flash_next/kernels/rocm/expert_helper_kernels.hpp"
@@ -179,7 +180,165 @@ __global__ void FinishKernel(const float* expert_out, const float* weights,
   }
 }
 
+__global__ void PostWideKernel(const __half* x_half, std::int32_t* ids,
+                               float* weights, const std::int32_t* map,
+                               std::uint32_t* hot_counts, void* mailbox,
+                               std::uint32_t* requests, std::uint32_t* picks,
+                               std::uint32_t* arrived, std::uint32_t n,
+                               std::uint32_t hidden, std::uint32_t used) {
+  auto* mx = static_cast<uint4*>(mailbox);
+  const std::size_t x_bytes = std::size_t{n} * hidden * sizeof(__half);
+  auto* mids =
+      reinterpret_cast<std::int32_t*>(static_cast<char*>(mailbox) + x_bytes);
+  auto* mw = reinterpret_cast<float*>(mids + std::size_t{n} * used);
+  const std::size_t t0 = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  const std::size_t stride = std::size_t{gridDim.x} * blockDim.x;
+  const auto* src = reinterpret_cast<const uint4*>(x_half);
+  for (std::size_t i = t0; i < x_bytes / sizeof(uint4); i += stride)
+    mx[i] = src[i];
+  for (std::size_t i = t0; i < std::size_t{n} * used; i += stride) {
+    const std::int32_t e = ids[i];
+    mids[i] = e;
+    mw[i] = weights[i];
+    if (e >= 0) {
+      atomicAdd(picks + e, 1U);
+      const std::int32_t local = map[e];
+      if (local >= 0) {
+        atomicAdd(hot_counts + local, 1U);
+        ids[i] = -1;
+        weights[i] = 0.0F;
+      }
+    }
+  }
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const std::uint32_t before = atomicAdd(arrived, 1U);
+    if (before == gridDim.x - 1) {
+      *arrived = 0;
+      __threadfence();
+      AddRelease(requests);
+    }
+  }
+}
+
+__global__ void WaitOnlyKernel(const std::uint32_t* requests,
+                               const std::uint32_t* answers,
+                               std::uint32_t* fault, std::uint32_t layer,
+                               bool helper, std::uint64_t timeout_ticks) {
+  bool ok;
+  if (helper) {
+    const std::uint32_t target = LoadAcquire(answers) + 1;
+    ok = Spin(
+        [&] {
+          return static_cast<std::int32_t>(LoadAcquire(requests) - target) >= 0;
+        },
+        fault, timeout_ticks);
+  } else {
+    const std::uint32_t target = LoadAcquire(requests);
+    ok = Spin(
+        [&] {
+          return static_cast<std::int32_t>(LoadAcquire(answers) - target) >= 0;
+        },
+        fault, timeout_ticks);
+  }
+  if (!ok)
+    RaiseFault(fault, layer);
+}
+
+__global__ void LoadWideKernel(const void* mailbox, const std::int32_t* map,
+                               const std::uint32_t* fault, __half* x_half,
+                               std::int32_t* ids_hot, float* weights,
+                               std::uint32_t n, std::uint32_t hidden,
+                               std::uint32_t used, std::uint32_t experts) {
+  const bool ok = __hip_atomic_load(fault, __ATOMIC_RELAXED,
+                                    __HIP_MEMORY_SCOPE_SYSTEM) == 0;
+  const std::size_t x_bytes = std::size_t{n} * hidden * sizeof(__half);
+  const auto* mx = static_cast<const uint4*>(mailbox);
+  const auto* mids = reinterpret_cast<const std::int32_t*>(
+      static_cast<const char*>(mailbox) + x_bytes);
+  const auto* mw = reinterpret_cast<const float*>(mids + std::size_t{n} * used);
+  const std::size_t t0 = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  const std::size_t stride = std::size_t{gridDim.x} * blockDim.x;
+  auto* dst = reinterpret_cast<uint4*>(x_half);
+  for (std::size_t i = t0; i < x_bytes / sizeof(uint4); i += stride)
+    dst[i] = ok ? mx[i] : uint4{0, 0, 0, 0};
+  for (std::size_t i = t0; i < std::size_t{n} * used; i += stride) {
+    std::int32_t local = -1;
+    if (ok) {
+      const std::int32_t e = mids[i];
+      if (e >= 0 && static_cast<std::uint32_t>(e) < experts)
+        local = map[e];
+    }
+    ids_hot[i] = local;
+    weights[i] = ok && local >= 0 ? mw[i] : 0.0F;
+  }
+}
+
+__global__ void AnswerKernel(std::uint32_t* answers) {
+  __threadfence_system();
+  AddRelease(answers);
+}
+
+__global__ void AddPartialKernel(float* out, const float* partial,
+                                 const std::uint32_t* fault,
+                                 std::size_t count) {
+  if (__hip_atomic_load(fault, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) !=
+      0)
+    return;
+  const std::size_t stride = std::size_t{gridDim.x} * blockDim.x;
+  for (std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+       i < count; i += stride)
+    out[i] += partial[i];
+}
+
+unsigned WideBlocks(std::size_t items) {
+  return static_cast<unsigned>(
+      std::min<std::size_t>(1024, (items + kThreads * 4 - 1) / (kThreads * 4)));
+}
+
 }  // namespace
+
+void PostWideLaunch(const __half* x_half, std::int32_t* ids, float* weights,
+                    const std::int32_t* map, std::uint32_t* hot_counts,
+                    void* mailbox, std::uint32_t* requests,
+                    std::uint32_t* picks, std::uint32_t* arrived,
+                    std::uint32_t n, std::uint32_t hidden, std::uint32_t used,
+                    hipStream_t stream) {
+  hipLaunchKernelGGL(
+      PostWideKernel, dim3(WideBlocks(std::size_t{n} * hidden / 8)),
+      dim3(kThreads), 0, stream, x_half, ids, weights, map, hot_counts, mailbox,
+      requests, picks, arrived, n, hidden, used);
+}
+
+void WaitOnlyLaunch(const std::uint32_t* requests, const std::uint32_t* answers,
+                    std::uint32_t* fault, std::uint32_t layer, bool helper,
+                    std::uint64_t timeout_ticks, hipStream_t stream) {
+  hipLaunchKernelGGL(WaitOnlyKernel, dim3(1), dim3(1), 0, stream, requests,
+                     answers, fault, layer, helper, timeout_ticks);
+}
+
+void LoadWideLaunch(const void* mailbox, const std::int32_t* map,
+                    const std::uint32_t* fault, __half* x_half,
+                    std::int32_t* ids_hot, float* weights, std::uint32_t n,
+                    std::uint32_t hidden, std::uint32_t used,
+                    std::uint32_t experts, hipStream_t stream) {
+  hipLaunchKernelGGL(LoadWideKernel,
+                     dim3(WideBlocks(std::size_t{n} * hidden / 8)),
+                     dim3(kThreads), 0, stream, mailbox, map, fault, x_half,
+                     ids_hot, weights, n, hidden, used, experts);
+}
+
+void AnswerLaunch(std::uint32_t* answers, hipStream_t stream) {
+  hipLaunchKernelGGL(AnswerKernel, dim3(1), dim3(1), 0, stream, answers);
+}
+
+void AddPartialLaunch(float* out, const float* partial,
+                      const std::uint32_t* fault, std::size_t count,
+                      hipStream_t stream) {
+  hipLaunchKernelGGL(AddPartialKernel, dim3(WideBlocks(count)), dim3(kThreads),
+                     0, stream, out, partial, fault, count);
+}
 
 void PostKernelLaunch(const float* x, const std::int32_t* ids,
                       const float* weights, const std::int32_t* map,
