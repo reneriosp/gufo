@@ -63,7 +63,8 @@ void PostWideLaunch(const __half* x_half, std::int32_t* ids, float* weights,
 /// answers) or for the answer to the latest one (false); a timeout raises
 /// `*fault`.
 void WaitOnlyLaunch(const std::uint32_t* requests, const std::uint32_t* answers,
-                    std::uint32_t* fault, std::uint32_t layer, bool helper,
+                    std::uint32_t* fault, unsigned long long* waited,
+                    std::uint32_t layer, bool helper,
                     std::uint64_t timeout_ticks, hipStream_t stream);
 
 /// Helper, after WaitOnly: loads the wide mailbox (ids mapped to local

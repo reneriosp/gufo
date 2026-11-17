@@ -178,6 +178,9 @@ private:
   std::size_t fault_offset_{0};
   std::size_t picks_offset_{0};
   std::size_t waited_offset_{0};
+  std::size_t wide_waited_offset_{0};
+  std::uint64_t wide_waited_logged_{0};
+  std::uint64_t wide_calls_{0};
   std::uint64_t waited_logged_{0};
   double ticks_per_us_{100.0};
   std::uint64_t passes_{0};

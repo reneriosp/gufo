@@ -1232,6 +1232,11 @@ private:
   mutable HelperPass helper_pass_;
   /// Layer whose request Moe has posted and MoeExperts has yet to collect.
   mutable int helper_layer_{-1};
+  /// GUFO_PREFILL_PROFILE=1: stream events around each wide layer's MoE.
+  mutable std::vector<hipEvent_t> prof_events_;
+  mutable unsigned prof_layers_{0};
+  void ProfMark(int which, std::uint32_t rows) const;
+  void ProfReport(std::uint32_t rows) const;
   /// Requests posted to the helper in the pass in flight.
   mutable std::uint32_t helper_posts_{0};
   /// Set before an attention-side combine whose FFN combine fuses the MoE

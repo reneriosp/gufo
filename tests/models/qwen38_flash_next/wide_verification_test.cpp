@@ -933,6 +933,8 @@ int main(int argc, char** argv) {
           Executor::Create(*helped_model, ngram.get(), options, &error);
       if (!helped)
         Throw("executor", error);
+      // The wide (prefill) route is opt-in; this test covers it.
+      setenv("GUFO_EXPERT_WIDE", "1", 1);
       rocm::ExpertHelper::Options helper_options;
       helper_options.device = 1;
       helper_options.hot_per_layer = std::getenv("GUFO_TEST_HOT") != nullptr

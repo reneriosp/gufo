@@ -199,7 +199,8 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
       h->picks_offset_ +
       RoundUp(std::size_t{h->layers_} * h->experts_ * sizeof(std::uint32_t),
               kLine);
-  h->mailbox_offset_ = h->waited_offset_ + kLine;
+  h->wide_waited_offset_ = h->waited_offset_ + kLine;
+  h->mailbox_offset_ = h->wide_waited_offset_ + kLine;
   h->mailbox_stride_ = in_bytes;
   h->out_offset_ = h->mailbox_offset_ + std::size_t{h->layers_} * in_bytes;
   const std::size_t pinned_bytes =
@@ -891,8 +892,19 @@ bool ExpertHelper::LaunchWide(std::uint32_t layer, std::uint32_t n,
       hipMemcpyAsync(tiles_dev, tiles_host, n_tiles * sizeof(std::int32_t),
                      hipMemcpyHostToDevice, stream_) != hipSuccess)
     return Fail(error_msg, "wide tile upload");
-  expert_helper::WaitOnlyLaunch(counters, answers, fault, layer, true,
+  expert_helper::WaitOnlyLaunch(counters, answers, fault, nullptr, layer, true,
                                 timeout_ticks_, stream_);
+  if (++wide_calls_ % 480 == 0) {
+    const auto waited_now = *reinterpret_cast<const volatile std::uint64_t*>(
+        pinned_ + wide_waited_offset_);
+    std::fprintf(stderr,
+                 "[expert-split] %llu wide layers so far (last n=%u): the main "
+                 "device waited %.1f ms per layer for the helper\n",
+                 static_cast<unsigned long long>(wide_calls_), n,
+                 static_cast<double>(waited_now - wide_waited_logged_) /
+                     ticks_per_us_ / 1000.0 / 480.0);
+    wide_waited_logged_ = waited_now;
+  }
   expert_helper::LoadWideLaunch(
       wide_in_helper_, map_helper_ + std::size_t{layer} * experts_, fault, wx_,
       wids_, ww_, n, hidden_, used_, experts_, stream_);
@@ -939,7 +951,9 @@ void ExpertHelper::WaitAddWide(std::uint32_t layer, float* out, std::uint32_t n,
       counters,
       reinterpret_cast<const std::uint32_t*>(
           reinterpret_cast<const char*>(counters) + kLine),
-      fault, layer, false, timeout_ticks_, stream);
+      fault,
+      reinterpret_cast<unsigned long long*>(pinned_main_ + wide_waited_offset_),
+      layer, false, timeout_ticks_, stream);
   expert_helper::AddPartialLaunch(out, wide_out_main_, fault,
                                   std::size_t{n} * hidden_, stream);
 }

@@ -2029,7 +2029,10 @@ bool Executor::SetExpertHelper(std::unique_ptr<ExpertHelper> helper,
     return false;
   }
   const char* wide = std::getenv("GUFO_EXPERT_WIDE");
-  if ((wide == nullptr || std::atoi(wide) != 0) &&
+  // Off by default: it moves about half the prefill picks to the helper but
+  // measured no prefill gain (see the plan file); GUFO_EXPERT_WIDE=1 enables
+  // it.
+  if (wide != nullptr && std::atoi(wide) != 0 &&
       !helper->EnableWide(options_.max_batch, error_msg))
     return false;
   helper_ = std::move(helper);
@@ -4076,6 +4079,43 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   return !project_output || Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
 }
 
+void Executor::ProfMark(int which, std::uint32_t rows) const {
+  static const bool enabled = std::getenv("GUFO_PREFILL_PROFILE") != nullptr;
+  if (!enabled || !prefill_phase || rows <= kVecBatch)
+    return;
+  const std::size_t index = std::size_t{prof_layers_} * 3 + which;
+  while (prof_events_.size() <= index) {
+    hipEvent_t e{};
+    if (hipEventCreate(&e) != hipSuccess)
+      return;
+    prof_events_.push_back(e);
+  }
+  (void)hipEventRecord(prof_events_[index], stream_);
+  if (which == 2)
+    ++prof_layers_;
+}
+
+void Executor::ProfReport(std::uint32_t rows) const {
+  if (prof_layers_ == 0)
+    return;
+  (void)hipStreamSynchronize(stream_);
+  double moe = 0, experts = 0;
+  for (unsigned i = 0; i < prof_layers_; ++i) {
+    float a = 0, b = 0;
+    (void)hipEventElapsedTime(&a, prof_events_[i * 3], prof_events_[i * 3 + 2]);
+    (void)hipEventElapsedTime(&b, prof_events_[i * 3 + 1],
+                              prof_events_[i * 3 + 2]);
+    moe += a;
+    experts += b;
+  }
+  std::fprintf(stderr,
+               "[prefill-profile] %u rows, %u layers: Moe %.1f ms/layer, of "
+               "which the expert section %.1f ms/layer%s\n",
+               rows, prof_layers_, moe / prof_layers_, experts / prof_layers_,
+               helper_ && helper_pass_.wide ? " (expert helper on)" : "");
+  prof_layers_ = 0;
+}
+
 int Executor::HelperWideLayer(const DeviceLayer& l, std::uint32_t rows,
                               bool last_only) const {
   if (!helper_ || !helper_pass_.wide || helper_pass_.rows != rows ||
@@ -4094,6 +4134,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                    bool last_only) const {
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
+  if (!last_only)
+    ProfMark(0, n_tokens);
   // Router logits and the shared-expert gate come out of one GEMM.
   if (!Dense(l.router, x, s_.router, n_tokens, error_msg)) {
     return false;
@@ -4405,6 +4447,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   // F16 matrix-core GEMM per (expert, row tile).
   const bool wmma_experts = WmmaExperts(l, n_tokens);
   if (wmma_experts) {
+    ProfMark(1, n_tokens);
     RoutedCompact(s_.ids, s_.expert_counts, s_.routed_bounds, s_.routed_cursors,
                   s_.rows_token, s_.rows_slot, n_tokens, used, c.num_experts,
                   stream_);
@@ -4510,6 +4553,8 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                        stream_);
     helper_layer_ = -1;
   }
+  if (wmma_experts)
+    ProfMark(2, n_tokens);
   return true;
 }
 
@@ -5161,6 +5206,7 @@ bool Executor::ForwardStage(Session& session,
   if (!Run(session, key, graph, body, error_msg)) {
     return false;
   }
+  ProfReport(n);
   if (npu_ok_at_start && NpuPassFailed(error_msg)) {
     return false;
   }

@@ -224,8 +224,10 @@ __global__ void PostWideKernel(const __half* x_half, std::int32_t* ids,
 
 __global__ void WaitOnlyKernel(const std::uint32_t* requests,
                                const std::uint32_t* answers,
-                               std::uint32_t* fault, std::uint32_t layer,
-                               bool helper, std::uint64_t timeout_ticks) {
+                               std::uint32_t* fault, unsigned long long* waited,
+                               std::uint32_t layer, bool helper,
+                               std::uint64_t timeout_ticks) {
+  const std::uint64_t begun = wall_clock64();
   bool ok;
   if (helper) {
     const std::uint32_t target = LoadAcquire(answers) + 1;
@@ -244,6 +246,8 @@ __global__ void WaitOnlyKernel(const std::uint32_t* requests,
   }
   if (!ok)
     RaiseFault(fault, layer);
+  if (!helper && waited != nullptr)
+    atomicAdd(waited, static_cast<unsigned long long>(wall_clock64() - begun));
 }
 
 __global__ void LoadWideKernel(const void* mailbox, const std::int32_t* map,
@@ -312,10 +316,11 @@ void PostWideLaunch(const __half* x_half, std::int32_t* ids, float* weights,
 }
 
 void WaitOnlyLaunch(const std::uint32_t* requests, const std::uint32_t* answers,
-                    std::uint32_t* fault, std::uint32_t layer, bool helper,
+                    std::uint32_t* fault, unsigned long long* waited,
+                    std::uint32_t layer, bool helper,
                     std::uint64_t timeout_ticks, hipStream_t stream) {
   hipLaunchKernelGGL(WaitOnlyKernel, dim3(1), dim3(1), 0, stream, requests,
-                     answers, fault, layer, helper, timeout_ticks);
+                     answers, fault, waited, layer, helper, timeout_ticks);
 }
 
 void LoadWideLaunch(const void* mailbox, const std::int32_t* map,
