@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -94,6 +95,12 @@ public:
   /// decode histogram (the GUFO_EXPERT_STATS format, usable as
   /// GUFO_EXPERT_HOT).
   void NotePass();
+  /// Re-ranks each layer's experts by `scores` ([layer][expert]) and swaps up
+  /// to `max_layers` layers' best improvements (at most `max_swaps` experts
+  /// each) into the helper's memory; returns the experts swapped, -1 on an
+  /// error. Both devices must be idle (after a synchronized pass).
+  int Rebalance(std::span<const double> scores, std::uint32_t max_layers,
+                std::uint32_t max_swaps, std::string* error_msg);
 
 private:
   ExpertHelper() = default;
@@ -104,6 +111,9 @@ private:
     void* down{nullptr};
     int gate_type{0};
     int down_type{0};
+    /// The full tensors on the main device, and the bytes of one expert.
+    const void* source[3]{nullptr, nullptr, nullptr};
+    std::size_t slab[3]{0, 0, 0};
   };
   struct Mailbox;  // pinned memory shared by both devices
 
@@ -140,6 +150,10 @@ private:
   std::uint64_t passes_{0};
   std::uint64_t launched_{0};
   std::vector<std::uint32_t> logged_;
+  /// Decayed decode picks per expert: what the hot sets are re-ranked by.
+  std::vector<double> scores_;
+  bool adapt_{true};
+  void* swap_staging_{nullptr};
   std::vector<std::int32_t> hot_flags_;  // expert -> local index, per layer
   std::string decode_stats_path_;
   // Expert -> local index (or -1) per layer, one copy per device.

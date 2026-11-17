@@ -939,11 +939,28 @@ int main(int argc, char** argv) {
           rocm::ExpertHelper::Create(*helped_model, helper_options, &error);
       if (!helper || !helped->SetExpertHelper(std::move(helper), &error))
         Throw("expert helper", error);
-      const int failures = SplitChecks(*exec, *helped);
-      const auto launches = helped->expert_helper()->launches();
+      int failures = SplitChecks(*exec, *helped);
+      auto launches = helped->expert_helper()->launches();
       std::cout << "expert helper passes: " << launches << '\n';
       if (launches == 0)
         throw std::runtime_error("the expert helper never ran");
+      // Re-rank so that the helper holds the six highest ids instead of the
+      // six lowest ones (ids 0-9 start hot): its copies are swapped in place
+      // and the results must not change.
+      auto* helper_ptr =
+          const_cast<rocm::ExpertHelper*>(helped->expert_helper());
+      std::vector<double> scores(std::size_t{config.num_layers} *
+                                 config.num_experts);
+      for (std::size_t i = 0; i < scores.size(); ++i)
+        scores[i] = static_cast<double>(i % config.num_experts) + 1.0;
+      const int swapped =
+          helper_ptr->Rebalance(scores, config.num_layers, 16, &error);
+      std::cout << "re-ranked: " << swapped << " experts swapped\n";
+      if (swapped <= 0)
+        throw std::runtime_error("re-ranking swapped nothing: " + error);
+      failures += SplitChecks(*exec, *helped);
+      if (helped->expert_helper()->launches() <= launches)
+        throw std::runtime_error("the helper did not run after re-ranking");
       return failures;
     }
     if (graph_only) {

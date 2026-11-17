@@ -1,12 +1,14 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/expert_helper.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <numeric>
 #include <sstream>
+#include <utility>
 
 #include "qfn_mmq.h"
 #include "src/models/qwen38_flash_next/kernels/rocm/expert_helper_kernels.hpp"
@@ -314,6 +316,35 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
     h->decode_stats_path_ = path;
   h->logged_.assign(std::size_t{h->layers_} * h->experts_, 0);
   h->hot_flags_ = std::move(map);
+  // Re-ranking starts from the calibration histogram (scaled to a modest
+  // weight per layer so a few hundred real passes outvote it).
+  h->scores_.assign(std::size_t{h->layers_} * h->experts_, 0.0);
+  if (!histogram.empty()) {
+    for (std::uint32_t l = 0; l < h->layers_; ++l) {
+      double total = 0;
+      const auto* row = histogram.data() + std::size_t{l} * h->experts_;
+      for (std::uint32_t e = 0; e < h->experts_; ++e)
+        total += static_cast<double>(row[e]);
+      if (total > 0)
+        for (std::uint32_t e = 0; e < h->experts_; ++e)
+          h->scores_[std::size_t{l} * h->experts_ + e] =
+              static_cast<double>(row[e]) / total * 50000.0;
+    }
+  }
+  if (const char* v = std::getenv("GUFO_EXPERT_ADAPT"); v != nullptr)
+    h->adapt_ = std::atoi(v) != 0;
+  {
+    std::size_t biggest = 0;
+    for (std::uint32_t l = 0; l < h->layers_; ++l)
+      if (h->served_[l])
+        biggest = std::max({biggest, SlabBytes(layers[l].ffn_gate_exps),
+                            SlabBytes(layers[l].ffn_down_exps)});
+    if (hipHostMalloc(&h->swap_staging_, biggest, hipHostMallocPortable) !=
+        hipSuccess) {
+      Fail(error_msg, "swap staging memory");
+      return nullptr;
+    }
+  }
   h->layer_.resize(h->layers_);
   for (std::uint32_t l = 0; l < h->layers_; ++l) {
     if (!h->served_[l])
@@ -322,6 +353,9 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
     Layer& dst = h->layer_[l];
     dst.gate_type = static_cast<int>(L.ffn_gate_exps.type);
     dst.down_type = static_cast<int>(L.ffn_down_exps.type);
+    dst.source[0] = L.ffn_gate_exps.data;
+    dst.source[1] = L.ffn_up_exps.data;
+    dst.source[2] = L.ffn_down_exps.data;
     const struct {
       const DeviceTensor* src;
       void** out;
@@ -330,6 +364,7 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
                     {&L.ffn_down_exps, &dst.down}};
     for (const auto& t : tensors) {
       const std::size_t slab = SlabBytes(*t.src);
+      dst.slab[&t - tensors] = slab;
       if (!alloc(t.out, hot * slab, "hot expert weights"))
         return nullptr;
       {
@@ -412,6 +447,8 @@ ExpertHelper::~ExpertHelper() {
   }
   if (pinned_ != nullptr)
     (void)hipHostFree(pinned_);
+  if (swap_staging_ != nullptr)
+    (void)hipHostFree(swap_staging_);
 }
 
 void ExpertHelper::Post(std::uint32_t layer, const float* x,
@@ -559,6 +596,7 @@ void ExpertHelper::NotePass() {
     const std::uint32_t now = picks[i];
     const std::uint32_t delta = now - logged_[i];
     logged_[i] = now;
+    scores_[i] = scores_[i] * 0.95 + static_cast<double>(delta);
     all += delta;
     if (hot_flags_[i] >= 0)
       hot += delta;
@@ -585,6 +623,127 @@ void ExpertHelper::NotePass() {
       std::fclose(f);
     }
   }
+  if (adapt_) {
+    // Re-rank by the decayed picks, a few layers at a time (each swap copies
+    // about 3 MB), here between two passes.
+    std::string error;
+    const auto begun = std::chrono::steady_clock::now();
+    const int swapped = Rebalance(scores_, 12, 40, &error);
+    if (swapped < 0)
+      std::fprintf(stderr, "[expert-split] re-ranking failed: %s\n",
+                   error.c_str());
+    else if (swapped > 0)
+      std::fprintf(stderr,
+                   "[expert-split] re-ranked: %d experts swapped in %.0f ms\n",
+                   swapped,
+                   std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - begun)
+                       .count());
+  }
+}
+
+int ExpertHelper::Rebalance(std::span<const double> scores,
+                            std::uint32_t max_layers, std::uint32_t max_swaps,
+                            std::string* error_msg) {
+  if (scores.size() != std::size_t{layers_} * experts_) {
+    Fail(error_msg, "rebalance: wrong score table size");
+    return -1;
+  }
+  struct Plan {
+    std::uint32_t layer;
+    double gain;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> swaps;  // out, in
+  };
+  std::vector<Plan> plans;
+  for (std::uint32_t l = 0; l < layers_; ++l) {
+    if (!served_[l])
+      continue;
+    const double* row = scores.data() + std::size_t{l} * experts_;
+    const auto* local = hot_flags_.data() + std::size_t{l} * experts_;
+    double total = 0;
+    std::vector<std::uint32_t> in;
+    std::vector<std::uint32_t> out;
+    for (std::uint32_t e = 0; e < experts_; ++e) {
+      total += row[e];
+      (local[e] >= 0 ? out : in).push_back(e);
+    }
+    if (total <= 0)
+      continue;
+    // Best outsiders first; weakest members first.
+    std::sort(in.begin(), in.end(),
+              [&](auto a, auto b) { return row[a] > row[b]; });
+    std::sort(out.begin(), out.end(),
+              [&](auto a, auto b) { return row[a] < row[b]; });
+    Plan plan{l, 0.0, {}};
+    for (std::size_t i = 0;
+         i < in.size() && i < out.size() && plan.swaps.size() < max_swaps;
+         ++i) {
+      // A swap must clearly pay: the newcomer beats the member by 10%.
+      if (row[in[i]] <= row[out[i]] * 1.1 + 1e-9)
+        break;
+      plan.gain += (row[in[i]] - row[out[i]]) / total;
+      plan.swaps.emplace_back(out[i], in[i]);
+    }
+    if (plan.gain >= 0.005)
+      plans.push_back(std::move(plan));
+  }
+  std::sort(plans.begin(), plans.end(),
+            [](const Plan& a, const Plan& b) { return a.gain > b.gain; });
+  if (plans.size() > max_layers)
+    plans.resize(max_layers);
+  int swapped = 0;
+  for (const Plan& plan : plans) {
+    const Layer& w = layer_[plan.layer];
+    auto* local = hot_flags_.data() + std::size_t{plan.layer} * experts_;
+    for (const auto& [gone, came] : plan.swaps) {
+      const std::int32_t j = local[gone];
+      void* const dst[3] = {w.gate, w.up, w.down};
+      for (int t = 0; t < 3; ++t) {
+        {
+          DeviceScope main_scope(main_device_);
+          if (const auto err = hipMemcpy(
+                  swap_staging_,
+                  static_cast<const char*>(w.source[t]) + w.slab[t] * came,
+                  w.slab[t], hipMemcpyDeviceToHost);
+              err != hipSuccess) {
+            Fail(error_msg, "rebalance read", err);
+            return -1;
+          }
+        }
+        DeviceScope helper_scope(device_);
+        if (const auto err =
+                hipMemcpy(static_cast<char*>(dst[t]) + w.slab[t] * j,
+                          swap_staging_, w.slab[t], hipMemcpyHostToDevice);
+            err != hipSuccess) {
+          Fail(error_msg, "rebalance write", err);
+          return -1;
+        }
+      }
+      local[gone] = -1;
+      local[came] = j;
+      ++swapped;
+    }
+    const std::size_t row_bytes = experts_ * sizeof(std::int32_t);
+    {
+      DeviceScope main_scope(main_device_);
+      if (const auto err =
+              hipMemcpy(map_main_ + std::size_t{plan.layer} * experts_, local,
+                        row_bytes, hipMemcpyHostToDevice);
+          err != hipSuccess) {
+        Fail(error_msg, "rebalance map (main)", err);
+        return -1;
+      }
+    }
+    DeviceScope helper_scope(device_);
+    if (const auto err =
+            hipMemcpy(map_helper_ + std::size_t{plan.layer} * experts_, local,
+                      row_bytes, hipMemcpyHostToDevice);
+        err != hipSuccess) {
+      Fail(error_msg, "rebalance map (helper)", err);
+      return -1;
+    }
+  }
+  return swapped;
 }
 
 bool ExpertHelper::CheckFault(std::string* error_msg) {
