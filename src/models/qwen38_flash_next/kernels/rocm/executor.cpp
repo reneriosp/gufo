@@ -1609,6 +1609,7 @@ bool Executor::AllocateScratch(std::size_t T, Scratch* out,
   }
   s.router = f32(T * (c.num_experts + 1));
   s.ids = Alloc<std::int32_t>(a, slots, error_msg);
+  s.ids_cold = Alloc<std::int32_t>(a, slots, error_msg);
   s.expert_counts = Alloc<std::uint32_t>(a, c.num_experts, error_msg);
   {
     const std::size_t compact = RoutedCompactRows(slots, c.num_experts);
@@ -2017,6 +2018,17 @@ bool Executor::SetBack(std::unique_ptr<Executor> back, std::string* error_msg) {
   res_out_prefill_ = split_res_[0];
   back_owner_ = std::move(back);
   back_ = back_owner_.get();
+  return true;
+}
+
+bool Executor::SetExpertHelper(std::unique_ptr<ExpertHelper> helper,
+                               std::string* error_msg) {
+  if (back_ != nullptr || !helper) {
+    AssignError(error_msg,
+                "the expert split and the layer split cannot be combined");
+    return false;
+  }
+  helper_ = std::move(helper);
   return true;
 }
 
@@ -4133,6 +4145,20 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
       }
     }
   }
+  // Expert split: publish this layer's rows and routing to the helper device
+  // (which computes its hot experts meanwhile) and mask them out of this
+  // device's own expert launches. Decode-sized passes only.
+  helper_layer_ = -1;
+  if (helper_ && helper_pass_.rows == n_tokens && !prefill_phase &&
+      !last_only) {
+    const auto layer = static_cast<std::size_t>(&l - model_->layers().data());
+    if (layer < c.num_layers && layer >= helper_pass_.lo &&
+        layer < helper_pass_.hi && helper_->Serves(layer)) {
+      helper_->Post(static_cast<std::uint32_t>(layer), x, s_.ids, s_.weights,
+                    s_.ids_cold, n_tokens, stream_);
+      helper_layer_ = static_cast<int>(layer);
+    }
+  }
   // Restore the launch stream and publish any queued side work even when a
   // shared-expert launch throws. The join guard runs after this scope unwinds.
   struct JoinGuard {
@@ -4288,7 +4314,8 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       if (std::FILE* f = std::fopen(stats_path, "w")) {
         std::fprintf(f, "%u %u\n", c.num_layers, c.num_experts);
         for (std::size_t i = 0; i < histogram.size(); ++i)
-          std::fprintf(f, "%llu%c", static_cast<unsigned long long>(histogram[i]),
+          std::fprintf(f, "%llu%c",
+                       static_cast<unsigned long long>(histogram[i]),
                        (i + 1) % c.num_experts == 0 ? '\n' : ' ');
         std::fclose(f);
       }
@@ -4361,13 +4388,15 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       return false;
     }
   } else {
-    if (!GatedExperts(l.ffn_gate_exps, l.ffn_up_exps, x, s_.ids, s_.gate_e,
+    // With the expert helper, the experts it computes are inactive slots here.
+    const std::int32_t* ids = helper_layer_ >= 0 ? s_.ids_cold : s_.ids;
+    if (!GatedExperts(l.ffn_gate_exps, l.ffn_up_exps, x, ids, s_.gate_e,
                       n_tokens, used, error_msg)) {
       return false;
     }
     // The down projection sees one (token, slot) row per expert id.
-    if (!Experts(l.ffn_down_exps, s_.gate_e, s_.ids, s_.down_e, slots, 1,
-                 n_tokens, error_msg)) {
+    if (!Experts(l.ffn_down_exps, s_.gate_e, ids, s_.down_e, slots, 1, n_tokens,
+                 error_msg)) {
       return false;
     }
   }
@@ -4391,6 +4420,12 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   } else {
     MoeEpilogue(s_.down_e, s_.weights, s_.shexp_out, s_.router + c.num_experts,
                 c.num_experts + 1, out, n_tokens, used, c.hidden_size, stream_);
+  }
+  if (helper_layer_ >= 0) {
+    // The helper's weighted sums for the experts masked above.
+    helper_->WaitAdd(static_cast<std::uint32_t>(helper_layer_), out, n_tokens,
+                     stream_);
+    helper_layer_ = -1;
   }
   return true;
 }
@@ -4488,6 +4523,43 @@ bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
 bool Executor::Run(Session& session, std::uint64_t key, bool graph,
                    const std::function<bool()>& body, std::string* error_msg,
                    bool synchronize) const {
+  if (helper_pass_.rows == 0 || !helper_)
+    return RunImpl(session, key, graph, body, error_msg, synchronize);
+  static const bool trace = std::getenv("GUFO_EXPERT_TRACE") != nullptr;
+  if (trace)
+    std::fprintf(
+        stderr,
+        "[expert-trace] run key=%llx graph=%d sync=%d rows=%u [%u,%u)\n",
+        static_cast<unsigned long long>(key), graph, synchronize,
+        helper_pass_.rows, helper_pass_.lo, helper_pass_.hi);
+  const bool ok = RunImpl(session, key, graph, body, error_msg, synchronize);
+  if (!ok) {
+    // Whatever the helper was waiting for may never come: let its spins
+    // time out and clear what is pending.
+    (void)hipStreamSynchronize(stream_);
+    std::string ignored;
+    (void)helper_->Synchronize(&ignored);
+    (void)helper_->CheckFault(&ignored);
+    return false;
+  }
+  if (!synchronize)
+    return true;
+  const bool healthy =
+      helper_->Synchronize(error_msg) && helper_->CheckFault(error_msg);
+  if (healthy)
+    helper_->NotePass();
+  return healthy;
+}
+
+bool Executor::RunImpl(Session& session, std::uint64_t key, bool graph,
+                       const std::function<bool()>& body,
+                       std::string* error_msg, bool synchronize) const {
+  // The helper's side of this execution of the pass starts before it.
+  const auto helper_go = [&]() -> bool {
+    return helper_pass_.rows == 0 || !helper_ ||
+           helper_->Launch(helper_pass_.rows, helper_pass_.lo, helper_pass_.hi,
+                           error_msg);
+  };
   // Graphs hold their executor's scratch addresses: a session shared by two
   // executors keeps one set per executor.
   key |= std::uint64_t{executor_id_} << 58;
@@ -4507,7 +4579,7 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
       if (synchronize && (key & (std::uint64_t{1} << 40)) == 0) {
         auto dispatch = DispatchState();
         const auto before = SavedDispatch();
-        if (!body())
+        if (!helper_go() || !body())
           return false;
         // Producer readiness and alternating scratch addresses must match
         // the executed pass when the graph records its kernel arguments.
@@ -4560,12 +4632,12 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
       }
       session.graphs_.emplace(key, exec);
     }
-    if (!enqueued &&
-        !Check(hipGraphLaunch(exec, stream_), "graph launch", error_msg)) {
+    if (!enqueued && (!helper_go() || !Check(hipGraphLaunch(exec, stream_),
+                                             "graph launch", error_msg))) {
       return false;
     }
   } else {
-    if (!body()) {
+    if (!helper_go() || !body()) {
       return false;
     }
     session.warmed_.insert(key);
@@ -4954,6 +5026,13 @@ bool Executor::ForwardStage(Session& session,
                             (static_cast<std::uint64_t>(speculative) << 32) |
                             (static_cast<std::uint64_t>(sparse) << 33) |
                             (std::uint64_t{logits != nullptr} << 34);
+  // Expert split: decode-sized passes only; the guard clears it on any exit.
+  const std::uint32_t helper_rows =
+      helper_ && !prefill_phase && n <= ExpertHelper::kMaxRows ? n : 0;
+  struct HelperPassGuard {
+    HelperPass& pass;
+    ~HelperPassGuard() { pass = {}; }
+  } helper_pass_guard{helper_pass_};
   // PLE first consumes the disk rows at its injection layer. Queue the
   // preceding layers before waiting, including on captured graph replay.
   // Both pieces use the same stream and arithmetic as the unsplit graph.
@@ -4968,6 +5047,7 @@ bool Executor::ForwardStage(Session& session,
                          error_msg);
     };
     constexpr std::uint64_t kPrefixKey = std::uint64_t{1} << 35;
+    helper_pass_ = {helper_rows, layer_begin(), first_layer};
     if (!Run(session, key | kPrefixKey, graph, prefix, error_msg, false)) {
       return false;
     }
@@ -4990,6 +5070,7 @@ bool Executor::ForwardStage(Session& session,
   if (graph && ple_pending_ && !WaitPle(error_msg)) {
     return false;
   }
+  helper_pass_ = {helper_rows, first_layer, layer_end()};
   if (!Run(session, key, graph, body, error_msg)) {
     return false;
   }

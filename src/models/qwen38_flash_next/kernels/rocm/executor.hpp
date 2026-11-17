@@ -27,6 +27,7 @@
 #include "src/models/qwen38_flash_next/continuation_hooks.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/blaslt.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/expert_helper.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/mtp_sampling.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
@@ -394,6 +395,14 @@ public:
   [[nodiscard]] bool SetPrefillBack(std::unique_ptr<Executor> back,
                                     std::string* error_msg);
   [[nodiscard]] bool split() const noexcept { return back_ != nullptr; }
+  /// Expert split (expert_helper.hpp): a second device computes each layer's
+  /// hottest routed experts during decode-sized passes. An alternative to the
+  /// layer split, not combined with it.
+  [[nodiscard]] bool SetExpertHelper(std::unique_ptr<ExpertHelper> helper,
+                                     std::string* error_msg);
+  [[nodiscard]] const ExpertHelper* expert_helper() const noexcept {
+    return helper_.get();
+  }
   [[nodiscard]] int device_id() const noexcept {
     return model_->slice().device;
   }
@@ -920,6 +929,9 @@ private:
   bool Run(Session& session, std::uint64_t key, bool graph,
            const std::function<bool()>& body, std::string* error_msg,
            bool synchronize = true) const;
+  bool RunImpl(Session& session, std::uint64_t key, bool graph,
+               const std::function<bool()>& body, std::string* error_msg,
+               bool synchronize) const;
   /// The host-side dispatch state a pass advances. A pass that is executed
   /// and then recorded again must restore it first (Run).
   [[nodiscard]] auto DispatchState() const {
@@ -1033,6 +1045,7 @@ private:
     // moe
     float* router;
     std::int32_t* ids;
+    std::int32_t* ids_cold;  ///< ids without the expert helper's experts
     std::uint32_t* expert_counts;
     // Routed WMMA route: 16-row padded bucket bounds, scatter cursors, the
     // compact row -> (token, slot) maps and the tiled Q8 gathered rows.
@@ -1190,6 +1203,17 @@ private:
   bool wide_mixer_{false};
   /// Set by Moe when its epilogue is left for the combine that follows.
   mutable bool moe_pending_{false};
+  /// Expert split: the device that computes the hot experts, and the pass in
+  /// flight (rows and layers [lo, hi) it serves; rows 0 = none).
+  std::unique_ptr<ExpertHelper> helper_;
+  struct HelperPass {
+    std::uint32_t rows{0};
+    std::uint32_t lo{0};
+    std::uint32_t hi{0};
+  };
+  mutable HelperPass helper_pass_;
+  /// Layer whose request Moe has posted and MoeExperts has yet to collect.
+  mutable int helper_layer_{-1};
   /// Set before an attention-side combine whose FFN combine fuses the MoE
   /// epilogue: that combine may then leave its residual update to the next
   /// one (res_deferred_), which reads s_.block_out and s_.hc_defer_w.

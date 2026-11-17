@@ -393,6 +393,40 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
         split.first_back, c.num_layers - 1, split.back_device,
         static_cast<double>(m->back_device_->resident_bytes()) / (1 << 30));
   }
+  // Expert split: GUFO_EXPERT_DEVICE=<hip device> keeps a copy of each layer's
+  // hottest routed experts there. GUFO_EXPERT_HOT=<histogram> ranks them
+  // (GUFO_EXPERT_STATS output), GUFO_EXPERT_COUNT fixes how many per layer
+  // (default: what fits, less GUFO_EXPERT_RESERVE_MIB, default 4096).
+  if (const char* device = std::getenv("GUFO_EXPERT_DEVICE");
+      device != nullptr && device[0] != '\0') {
+    if (m->back_device_) {
+      AssignError(error_msg,
+                  "GUFO_EXPERT_DEVICE and GUFO_SPLIT_DEVICE are alternatives");
+      return nullptr;
+    }
+    rocm::ExpertHelper::Options helper_options;
+    helper_options.device = std::atoi(device);
+    if (const char* v = std::getenv("GUFO_EXPERT_COUNT");
+        v != nullptr && v[0] != '\0')
+      helper_options.hot_per_layer = static_cast<std::uint32_t>(std::atoi(v));
+    if (const char* v = std::getenv("GUFO_EXPERT_HOT");
+        v != nullptr && v[0] != '\0')
+      helper_options.hot_file = v;
+    if (const char* v = std::getenv("GUFO_EXPERT_RESERVE_MIB");
+        v != nullptr && v[0] != '\0')
+      helper_options.reserve_bytes = std::uint64_t(std::atoll(v)) << 20;
+    auto helper =
+        rocm::ExpertHelper::Create(*m->device_, helper_options, error_msg);
+    if (!helper || !m->executor_->SetExpertHelper(std::move(helper), error_msg))
+      return nullptr;
+    const rocm::ExpertHelper* h = m->executor_->expert_helper();
+    std::fprintf(stderr,
+                 "expert split: %u hot experts per layer on device %d "
+                 "(%.1f GiB), expected share of picks %.0f%%\n",
+                 h->hot_per_layer(), h->device(),
+                 static_cast<double>(h->resident_bytes()) / (1 << 30),
+                 100.0 * h->expected_share());
+  }
   return m;
 }
 

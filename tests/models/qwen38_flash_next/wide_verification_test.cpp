@@ -845,7 +845,8 @@ int main(int argc, char** argv) {
   const bool graph_only =
       argc == 2 && std::string_view(argv[1]) == "--decode-graph-only";
   const bool split_only = argc == 2 && std::string_view(argv[1]) == "--split";
-  if (argc != 1 && !graph_only && !split_only)
+  const bool expert_only = argc == 2 && std::string_view(argv[1]) == "--expert";
+  if (argc != 1 && !graph_only && !split_only && !expert_only)
     return 2;
   try {
     auto config = SyntheticConfig();
@@ -910,6 +911,40 @@ int main(int argc, char** argv) {
       if (!front || !back || !front->SetBack(std::move(back), &error))
         Throw("split executors", error);
       return SplitChecks(*exec, *front);
+    }
+    if (expert_only) {
+      // The same synthetic weights in an executor whose decode-sized passes
+      // send ten of each layer's sixteen experts to a helper on HIP device 1
+      // (its spin-waiting kernels need a GPU of their own; run with both cards
+      // visible, the card holding the weights first): same logits, drafts and
+      // rollbacks to float rounding.
+      int devices = 0;
+      if (hipGetDeviceCount(&devices) != hipSuccess || devices < 2) {
+        std::cout << "skipped: the expert split needs two GPUs\n";
+        return 0;
+      }
+      auto helped_model = rocm::DeviceModelTestAccess::Build(config);
+      if (!helped_model->SetDraftVocab(2048, {8000, 8001}, &error))
+        Throw("draft vocabulary", error);
+      const Executor::Options options{
+          .max_batch = 2048U, .max_logit_rows = 8, .max_speculative = 8};
+      auto helped =
+          Executor::Create(*helped_model, ngram.get(), options, &error);
+      if (!helped)
+        Throw("executor", error);
+      rocm::ExpertHelper::Options helper_options;
+      helper_options.device = 1;
+      helper_options.hot_per_layer = 10;
+      auto helper =
+          rocm::ExpertHelper::Create(*helped_model, helper_options, &error);
+      if (!helper || !helped->SetExpertHelper(std::move(helper), &error))
+        Throw("expert helper", error);
+      const int failures = SplitChecks(*exec, *helped);
+      const auto launches = helped->expert_helper()->launches();
+      std::cout << "expert helper passes: " << launches << '\n';
+      if (launches == 0)
+        throw std::runtime_error("the expert helper never ran");
+      return failures;
     }
     if (graph_only) {
       DecodeGraphChecks(*exec);

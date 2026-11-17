@@ -1,0 +1,615 @@
+#include "src/models/qwen38_flash_next/kernels/rocm/expert_helper.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <numeric>
+#include <sstream>
+
+#include "qfn_mmq.h"
+#include "src/models/qwen38_flash_next/kernels/rocm/expert_helper_kernels.hpp"
+
+namespace gufo::models::qwen38_flash_next::rocm {
+namespace {
+
+bool Fail(std::string* error_msg, const std::string& what, hipError_t err) {
+  if (error_msg != nullptr)
+    *error_msg = "expert helper: " + what + ": " + hipGetErrorString(err);
+  return false;
+}
+
+bool Fail(std::string* error_msg, const std::string& what) {
+  if (error_msg != nullptr)
+    *error_msg = "expert helper: " + what;
+  return false;
+}
+
+class DeviceScope {
+public:
+  explicit DeviceScope(int device) {
+    if (hipGetDevice(&previous_) == hipSuccess && previous_ != device &&
+        hipSetDevice(device) == hipSuccess)
+      restore_ = true;
+  }
+  ~DeviceScope() {
+    if (restore_)
+      (void)hipSetDevice(previous_);
+  }
+  DeviceScope(const DeviceScope&) = delete;
+  DeviceScope& operator=(const DeviceScope&) = delete;
+
+private:
+  int previous_{-1};
+  bool restore_{false};
+};
+
+constexpr std::size_t kLine = 64;
+
+std::size_t RoundUp(std::size_t v, std::size_t to) {
+  return (v + to - 1) / to * to;
+}
+
+/// Bytes of one expert's matrix in `t`.
+std::size_t SlabBytes(const DeviceTensor& t) {
+  TensorRef ref;
+  ref.type = t.type;
+  ref.cols = t.cols;
+  return ref.RowBytes() * t.rows;
+}
+
+}  // namespace
+
+std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
+                                                   const Options& options,
+                                                   std::string* error_msg) {
+  std::unique_ptr<ExpertHelper> h(new ExpertHelper());
+  const Config& c = model.config();
+  const auto& layers = model.layers();
+  if (hipGetDevice(&h->main_device_) != hipSuccess)
+    return nullptr;
+  int count = 0;
+  if (hipGetDeviceCount(&count) != hipSuccess || options.device < 0 ||
+      options.device >= count || options.device == h->main_device_) {
+    Fail(error_msg, "GUFO_EXPERT_DEVICE must name a second HIP device");
+    return nullptr;
+  }
+  h->device_ = options.device;
+  h->layers_ = c.num_layers;
+  h->experts_ = c.num_experts;
+  h->used_ = c.num_experts_used;
+  h->hidden_ = c.hidden_size;
+  h->ff_ = c.expert_ff;
+  if (layers.size() < c.num_layers || h->experts_ == 0 ||
+      h->used_ * kMaxRows > 256) {
+    Fail(error_msg, "unsupported model shape");
+    return nullptr;
+  }
+  // Which layers have routed experts the kernels can read, and what one
+  // expert costs across all of them.
+  h->served_.assign(h->layers_, false);
+  std::size_t per_expert_all = 0;
+  for (std::uint32_t l = 0; l < h->layers_; ++l) {
+    const DeviceLayer& L = layers[l];
+    const bool types_ok = (L.ffn_gate_exps.type == core::GgmlType::kQ4_K ||
+                           L.ffn_gate_exps.type == core::GgmlType::kQ5_K) &&
+                          L.ffn_up_exps.type == L.ffn_gate_exps.type &&
+                          (L.ffn_down_exps.type == core::GgmlType::kQ5_1 ||
+                           L.ffn_down_exps.type == core::GgmlType::kQ8_0);
+    if (!L.ffn_gate_exps.empty() && !L.ffn_up_exps.empty() &&
+        !L.ffn_down_exps.empty() && types_ok &&
+        L.ffn_gate_exps.experts == h->experts_ &&
+        L.ffn_gate_exps.rows == h->ff_ && L.ffn_down_exps.rows == h->hidden_) {
+      h->served_[l] = true;
+      per_expert_all +=
+          2 * SlabBytes(L.ffn_gate_exps) + SlabBytes(L.ffn_down_exps);
+    }
+  }
+  if (per_expert_all == 0) {
+    Fail(error_msg, "no layer has routed experts in a supported format");
+    return nullptr;
+  }
+
+  DeviceScope helper_scope(h->device_);
+  if (qfn_mmq_init(h->device_) != 0) {
+    Fail(error_msg, "quantized GEMM initialization failed on the helper");
+    return nullptr;
+  }
+  std::size_t free_bytes = 0;
+  std::size_t total_bytes = 0;
+  if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
+    Fail(error_msg, "cannot query the helper's memory");
+    return nullptr;
+  }
+  std::uint32_t hot = options.hot_per_layer;
+  if (hot == 0) {
+    const std::size_t budget = free_bytes > options.reserve_bytes
+                                   ? free_bytes - options.reserve_bytes
+                                   : 0;
+    hot = static_cast<std::uint32_t>(
+        std::min<std::size_t>(h->experts_, budget / per_expert_all));
+  }
+  hot = std::min(hot, h->experts_);
+  if (hot == 0) {
+    Fail(error_msg, "no expert fits the helper's memory");
+    return nullptr;
+  }
+  h->hot_ = hot;
+
+  // Rank each layer's experts by the histogram.
+  std::vector<std::uint64_t> histogram;
+  if (!options.hot_file.empty()) {
+    std::ifstream in(options.hot_file);
+    std::uint32_t file_layers = 0;
+    std::uint32_t file_experts = 0;
+    if (!(in >> file_layers >> file_experts) || file_layers < h->layers_ ||
+        file_experts != h->experts_) {
+      Fail(error_msg, "cannot use the routing histogram " + options.hot_file);
+      return nullptr;
+    }
+    histogram.resize(std::size_t{file_layers} * file_experts);
+    for (auto& v : histogram)
+      if (!(in >> v)) {
+        Fail(error_msg, "short routing histogram " + options.hot_file);
+        return nullptr;
+      }
+  }
+  std::vector<std::int32_t> map(std::size_t{h->layers_} * h->experts_, -1);
+  std::vector<std::vector<std::uint32_t>> hot_sets(h->layers_);
+  double covered = 0;
+  double total_picks = 0;
+  for (std::uint32_t l = 0; l < h->layers_; ++l) {
+    std::vector<std::uint32_t> order(h->experts_);
+    std::iota(order.begin(), order.end(), 0U);
+    if (!histogram.empty()) {
+      const auto* row = histogram.data() + std::size_t{l} * h->experts_;
+      std::stable_sort(
+          order.begin(), order.end(),
+          [&](std::uint32_t a, std::uint32_t b) { return row[a] > row[b]; });
+      for (std::uint32_t e = 0; e < h->experts_; ++e) {
+        total_picks += static_cast<double>(row[e]);
+        if (std::find(order.begin(), order.begin() + hot, e) !=
+            order.begin() + hot)
+          covered += static_cast<double>(row[e]);
+      }
+    }
+    order.resize(hot);
+    std::sort(order.begin(), order.end());
+    for (std::uint32_t j = 0; j < hot; ++j)
+      map[std::size_t{l} * h->experts_ + order[j]] =
+          static_cast<std::int32_t>(j);
+    hot_sets[l] = std::move(order);
+  }
+  h->share_ = total_picks > 0 ? covered / total_picks : 0.0;
+
+  // Pinned memory shared by both devices: counters, then per-layer mailboxes.
+  const std::size_t in_bytes =
+      RoundUp(std::size_t{kMaxRows} * (h->hidden_ + 2 * h->used_) * 4, kLine);
+  const std::size_t out_bytes =
+      RoundUp(std::size_t{kMaxRows} * h->hidden_ * 4, kLine);
+  h->flags_offset_ = 0;
+  h->fault_offset_ = RoundUp(std::size_t{h->layers_} * 2 * kLine, kLine);
+  h->picks_offset_ = h->fault_offset_ + kLine;
+  h->waited_offset_ =
+      h->picks_offset_ +
+      RoundUp(std::size_t{h->layers_} * h->experts_ * sizeof(std::uint32_t),
+              kLine);
+  h->mailbox_offset_ = h->waited_offset_ + kLine;
+  h->mailbox_stride_ = in_bytes;
+  h->out_offset_ = h->mailbox_offset_ + std::size_t{h->layers_} * in_bytes;
+  const std::size_t pinned_bytes =
+      h->out_offset_ + std::size_t{h->layers_} * out_bytes;
+  void* pinned = nullptr;
+  if (const auto err = hipHostMalloc(
+          &pinned, pinned_bytes,
+          hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent);
+      err != hipSuccess) {
+    Fail(error_msg, "pinned exchange memory", err);
+    return nullptr;
+  }
+  h->pinned_ = static_cast<char*>(pinned);
+  std::memset(h->pinned_, 0, pinned_bytes);
+  if (const auto err = hipHostGetDevicePointer(
+          reinterpret_cast<void**>(&h->pinned_helper_), h->pinned_, 0);
+      err != hipSuccess) {
+    Fail(error_msg, "mapped exchange memory (helper)", err);
+    return nullptr;
+  }
+  {
+    DeviceScope main_scope(h->main_device_);
+    if (const auto err = hipHostGetDevicePointer(
+            reinterpret_cast<void**>(&h->pinned_main_), h->pinned_, 0);
+        err != hipSuccess) {
+      Fail(error_msg, "mapped exchange memory (main)", err);
+      return nullptr;
+    }
+    const std::size_t map_bytes = map.size() * sizeof(std::int32_t);
+    if (const auto err =
+            hipMalloc(reinterpret_cast<void**>(&h->map_main_), map_bytes);
+        err != hipSuccess) {
+      Fail(error_msg, "main expert map", err);
+      return nullptr;
+    }
+    if (const auto err = hipMemcpy(h->map_main_, map.data(), map_bytes,
+                                   hipMemcpyHostToDevice);
+        err != hipSuccess) {
+      Fail(error_msg, "main expert map upload", err);
+      return nullptr;
+    }
+  }
+  {
+    const std::size_t map_bytes = map.size() * sizeof(std::int32_t);
+    if (hipMalloc(reinterpret_cast<void**>(&h->map_helper_), map_bytes) !=
+            hipSuccess ||
+        hipMemcpy(h->map_helper_, map.data(), map_bytes,
+                  hipMemcpyHostToDevice) != hipSuccess) {
+      Fail(error_msg, "helper expert map");
+      return nullptr;
+    }
+  }
+  const auto alloc = [&](void** p, std::size_t bytes, const char* what) {
+    if (const auto err = hipMalloc(p, bytes); err != hipSuccess)
+      return Fail(error_msg, what, err);
+    h->allocations_.push_back(*p);
+    return true;
+  };
+  const std::size_t rows_used = std::size_t{kMaxRows} * h->used_;
+  if (!alloc(reinterpret_cast<void**>(&h->x_),
+             std::size_t{kMaxRows} * h->hidden_ * 4, "helper rows") ||
+      !alloc(reinterpret_cast<void**>(&h->w_), rows_used * 4,
+             "helper weights") ||
+      !alloc(reinterpret_cast<void**>(&h->gate_e_), rows_used * h->ff_ * 4,
+             "helper gate output") ||
+      !alloc(reinterpret_cast<void**>(&h->down_e_), rows_used * h->hidden_ * 4,
+             "helper down output") ||
+      !alloc(reinterpret_cast<void**>(&h->ids_hot_), rows_used * 4,
+             "helper ids") ||
+      !alloc(reinterpret_cast<void**>(&h->arrived_), 64, "helper counter"))
+    return nullptr;
+  if (hipMemset(h->arrived_, 0, 64) != hipSuccess ||
+      hipStreamCreateWithFlags(&h->stream_, hipStreamNonBlocking) !=
+          hipSuccess) {
+    Fail(error_msg, "helper stream");
+    return nullptr;
+  }
+  int khz_main = 0;
+  int khz_helper = 0;
+  if (hipDeviceGetAttribute(&khz_helper, hipDeviceAttributeWallClockRate,
+                            h->device_) != hipSuccess ||
+      hipDeviceGetAttribute(&khz_main, hipDeviceAttributeWallClockRate,
+                            h->main_device_) != hipSuccess ||
+      khz_main <= 0 || khz_helper <= 0) {
+    khz_main = khz_helper = 100000;
+  }
+  // The timeout is in each device's own wall-clock ticks.
+  // GUFO_EXPERT_TIMEOUT_MS: how long a spin may wait for the other device.
+  std::uint64_t timeout_ms = 4000;
+  if (const char* v = std::getenv("GUFO_EXPERT_TIMEOUT_MS");
+      v != nullptr && std::atoll(v) > 0)
+    timeout_ms = static_cast<std::uint64_t>(std::atoll(v));
+  h->timeout_ticks_ = timeout_ms * std::min(khz_main, khz_helper);
+  h->ticks_per_us_ = khz_main / 1000.0;
+
+  // Copy the hot experts: from the main device's tensors, through a pinned
+  // staging buffer (a direct copy between the two cards faults).
+  void* staging = nullptr;
+  std::size_t staging_bytes = 0;
+  for (std::uint32_t l = 0; l < h->layers_; ++l)
+    if (h->served_[l])
+      staging_bytes = std::max<std::size_t>(
+          {staging_bytes, hot * SlabBytes(layers[l].ffn_gate_exps),
+           hot * SlabBytes(layers[l].ffn_down_exps)});
+  if (hipHostMalloc(&staging, staging_bytes, hipHostMallocPortable) !=
+      hipSuccess) {
+    Fail(error_msg, "staging memory");
+    return nullptr;
+  }
+  struct StagingFree {
+    void* p;
+    ~StagingFree() { (void)hipHostFree(p); }
+  } staging_free{staging};
+  if (const char* path = std::getenv("GUFO_EXPERT_DECODE_STATS");
+      path != nullptr && path[0] != '\0')
+    h->decode_stats_path_ = path;
+  h->logged_.assign(std::size_t{h->layers_} * h->experts_, 0);
+  h->hot_flags_ = std::move(map);
+  h->layer_.resize(h->layers_);
+  for (std::uint32_t l = 0; l < h->layers_; ++l) {
+    if (!h->served_[l])
+      continue;
+    const DeviceLayer& L = layers[l];
+    Layer& dst = h->layer_[l];
+    dst.gate_type = static_cast<int>(L.ffn_gate_exps.type);
+    dst.down_type = static_cast<int>(L.ffn_down_exps.type);
+    const struct {
+      const DeviceTensor* src;
+      void** out;
+    } tensors[3] = {{&L.ffn_gate_exps, &dst.gate},
+                    {&L.ffn_up_exps, &dst.up},
+                    {&L.ffn_down_exps, &dst.down}};
+    for (const auto& t : tensors) {
+      const std::size_t slab = SlabBytes(*t.src);
+      if (!alloc(t.out, hot * slab, "hot expert weights"))
+        return nullptr;
+      {
+        DeviceScope main_scope(h->main_device_);
+        for (std::uint32_t j = 0; j < hot; ++j) {
+          const auto* from =
+              static_cast<const char*>(t.src->data) + slab * hot_sets[l][j];
+          if (const auto err = hipMemcpy(static_cast<char*>(staging) + j * slab,
+                                         from, slab, hipMemcpyDeviceToHost);
+              err != hipSuccess) {
+            Fail(error_msg, "hot expert read", err);
+            return nullptr;
+          }
+        }
+      }
+      if (const auto err =
+              hipMemcpy(*t.out, staging, hot * slab, hipMemcpyHostToDevice);
+          err != hipSuccess) {
+        Fail(error_msg, "hot expert upload", err);
+        return nullptr;
+      }
+      h->bytes_ += hot * slab;
+    }
+  }
+  // Grow the quantized GEMM arenas now: capture cannot allocate. A request
+  // with every slot inactive touches the same shapes as a real one.
+  {
+    std::vector<std::int32_t> none(rows_used, -1);
+    std::int32_t* ids = h->ids_hot_;
+    if (hipMemcpy(ids, none.data(), rows_used * 4, hipMemcpyHostToDevice) !=
+        hipSuccess) {
+      Fail(error_msg, "helper warm-up");
+      return nullptr;
+    }
+    std::uint32_t first = 0;
+    while (first < h->layers_ && !h->served_[first])
+      ++first;
+    const Layer& w = h->layer_[first];
+    for (std::uint32_t n = 1; n <= kMaxRows; ++n) {
+      if (qfn_mmq_moe_gated_vec(
+              w.gate_type, w.gate, w.up, h->x_, ids, h->gate_e_,
+              static_cast<int>(h->ff_), static_cast<int>(h->hidden_),
+              static_cast<int>(n), static_cast<int>(std::max(hot, h->used_)),
+              static_cast<int>(h->used_), h->stream_) != 0 ||
+          qfn_mmq_moe_vec(w.down_type, w.down, h->gate_e_, ids, h->down_e_,
+                          static_cast<int>(h->hidden_),
+                          static_cast<int>(h->ff_),
+                          static_cast<int>(n * h->used_),
+                          static_cast<int>(std::max(hot, h->used_)), 1,
+                          h->stream_, nullptr, nullptr) != 0) {
+        Fail(error_msg, "helper warm-up kernels failed");
+        return nullptr;
+      }
+    }
+    if (hipStreamSynchronize(h->stream_) != hipSuccess) {
+      Fail(error_msg, "helper warm-up sync");
+      return nullptr;
+    }
+  }
+  return h;
+}
+
+ExpertHelper::~ExpertHelper() {
+  {
+    DeviceScope scope(device_);
+    if (stream_ != nullptr)
+      (void)hipStreamSynchronize(stream_);
+    for (auto& [key, exec] : graphs_)
+      (void)hipGraphExecDestroy(exec);
+    for (void* p : allocations_)
+      (void)hipFree(p);
+    if (map_helper_ != nullptr)
+      (void)hipFree(map_helper_);
+    if (stream_ != nullptr)
+      (void)hipStreamDestroy(stream_);
+  }
+  if (map_main_ != nullptr) {
+    DeviceScope scope(main_device_);
+    (void)hipFree(map_main_);
+  }
+  if (pinned_ != nullptr)
+    (void)hipHostFree(pinned_);
+}
+
+void ExpertHelper::Post(std::uint32_t layer, const float* x,
+                        const std::int32_t* ids, const float* weights,
+                        std::int32_t* ids_cold, std::uint32_t n,
+                        hipStream_t stream) const {
+  auto* counters = reinterpret_cast<std::uint32_t*>(
+      pinned_main_ + flags_offset_ + std::size_t{layer} * 2 * kLine);
+  auto* mailbox = reinterpret_cast<float*>(
+      pinned_main_ + mailbox_offset_ + std::size_t{layer} * mailbox_stride_);
+  expert_helper::PostKernelLaunch(
+      x, ids, weights, map_main_ + std::size_t{layer} * experts_, ids_cold,
+      mailbox, counters,
+      reinterpret_cast<std::uint32_t*>(pinned_main_ + picks_offset_) +
+          std::size_t{layer} * experts_,
+      n, hidden_, used_, stream);
+}
+
+void ExpertHelper::WaitAdd(std::uint32_t layer, float* out, std::uint32_t n,
+                           hipStream_t stream) const {
+  auto* counters = reinterpret_cast<std::uint32_t*>(
+      pinned_main_ + flags_offset_ + std::size_t{layer} * 2 * kLine);
+  const std::size_t out_stride =
+      RoundUp(std::size_t{kMaxRows} * hidden_ * 4, kLine);
+  const auto* partial = reinterpret_cast<const float*>(
+      pinned_main_ + out_offset_ + std::size_t{layer} * out_stride);
+  auto* fault = reinterpret_cast<std::uint32_t*>(pinned_main_ + fault_offset_);
+  expert_helper::WaitAddKernelLaunch(
+      out, partial, counters,
+      reinterpret_cast<const std::uint32_t*>(
+          reinterpret_cast<const char*>(counters) + kLine),
+      fault,
+      reinterpret_cast<unsigned long long*>(pinned_main_ + waited_offset_),
+      layer, n, hidden_, timeout_ticks_, stream);
+}
+
+bool ExpertHelper::Body(std::uint32_t n, std::uint32_t lo, std::uint32_t hi,
+                        std::string* error_msg) {
+  const std::size_t out_stride =
+      RoundUp(std::size_t{kMaxRows} * hidden_ * 4, kLine);
+  auto* fault =
+      reinterpret_cast<std::uint32_t*>(pinned_helper_ + fault_offset_);
+  for (std::uint32_t l = lo; l < hi; ++l) {
+    if (!served_[l])
+      continue;
+    auto* counters = reinterpret_cast<std::uint32_t*>(
+        pinned_helper_ + flags_offset_ + std::size_t{l} * 2 * kLine);
+    auto* answers = reinterpret_cast<std::uint32_t*>(
+        reinterpret_cast<char*>(counters) + kLine);
+    const auto* mailbox = reinterpret_cast<const float*>(
+        pinned_helper_ + mailbox_offset_ + std::size_t{l} * mailbox_stride_);
+    auto* partial = reinterpret_cast<float*>(pinned_helper_ + out_offset_ +
+                                             std::size_t{l} * out_stride);
+    expert_helper::BeginKernelLaunch(mailbox, counters, answers, fault,
+                                     map_helper_ + std::size_t{l} * experts_,
+                                     x_, ids_hot_, w_, l, n, hidden_, used_,
+                                     experts_, timeout_ticks_, stream_);
+    const Layer& w = layer_[l];
+    if (qfn_mmq_moe_gated_vec(w.gate_type, w.gate, w.up, x_, ids_hot_, gate_e_,
+                              static_cast<int>(ff_), static_cast<int>(hidden_),
+                              static_cast<int>(n),
+                              static_cast<int>(std::max(hot_, used_)),
+                              static_cast<int>(used_), stream_) != 0 ||
+        qfn_mmq_moe_vec(w.down_type, w.down, gate_e_, ids_hot_, down_e_,
+                        static_cast<int>(hidden_), static_cast<int>(ff_),
+                        static_cast<int>(n * used_),
+                        static_cast<int>(std::max(hot_, used_)), 1, stream_,
+                        nullptr, nullptr) != 0)
+      return Fail(error_msg, "expert kernels failed");
+    expert_helper::FinishKernelLaunch(down_e_, w_, ids_hot_, partial, answers,
+                                      arrived_, n, hidden_, used_, stream_);
+  }
+  return true;
+}
+
+bool ExpertHelper::Launch(std::uint32_t n, std::uint32_t lo, std::uint32_t hi,
+                          std::string* error_msg) {
+  if (n == 0 || n > kMaxRows || hi > layers_ || lo >= hi)
+    return Fail(error_msg, "pass shape outside the helper's limits");
+  // GUFO_EXPERT_DEBUG_DROP=N: the Nth launch is skipped, so the main
+  // device's wait times out (tests the recovery).
+  static const unsigned drop = [] {
+    const char* v = std::getenv("GUFO_EXPERT_DEBUG_DROP");
+    return v != nullptr ? static_cast<unsigned>(std::atoi(v)) : 0U;
+  }();
+  static unsigned launches = 0;
+  if (drop != 0 && ++launches == drop)
+    return true;
+  static const bool trace = std::getenv("GUFO_EXPERT_TRACE") != nullptr;
+  if (trace) {
+    std::fprintf(stderr,
+                 "[expert-trace] launch n=%u layers [%u,%u) #%llu counters", n,
+                 lo, hi, static_cast<unsigned long long>(launched_ + 1));
+    for (std::uint32_t l = 0; l < layers_; ++l) {
+      const auto* c = reinterpret_cast<const volatile std::uint32_t*>(
+          pinned_ + flags_offset_ + std::size_t{l} * 2 * kLine);
+      std::fprintf(stderr, " L%u:%u/%u", l, c[0], c[kLine / 4]);
+    }
+    std::fprintf(stderr, "\n");
+  }
+  DeviceScope scope(device_);
+  const auto key = std::make_tuple(n, lo, hi);
+  auto it = graphs_.find(key);
+  if (it == graphs_.end()) {
+    hipGraph_t captured = nullptr;
+    if (const auto err =
+            hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal);
+        err != hipSuccess)
+      return Fail(error_msg, "capture", err);
+    const bool ok = Body(n, lo, hi, error_msg);
+    const auto end = hipStreamEndCapture(stream_, &captured);
+    if (!ok || end != hipSuccess) {
+      if (captured != nullptr)
+        (void)hipGraphDestroy(captured);
+      return ok ? Fail(error_msg, "capture end", end) : false;
+    }
+    hipGraphExec_t exec = nullptr;
+    const auto inst = hipGraphInstantiate(&exec, captured, nullptr, nullptr, 0);
+    (void)hipGraphDestroy(captured);
+    if (inst != hipSuccess)
+      return Fail(error_msg, "graph instantiate", inst);
+    it = graphs_.emplace(key, exec).first;
+  }
+  if (const auto err = hipGraphLaunch(it->second, stream_); err != hipSuccess)
+    return Fail(error_msg, "graph launch", err);
+  ++launched_;
+  return true;
+}
+
+bool ExpertHelper::Synchronize(std::string* error_msg) {
+  DeviceScope scope(device_);
+  if (const auto err = hipStreamSynchronize(stream_); err != hipSuccess)
+    return Fail(error_msg, "stream", err);
+  return true;
+}
+
+void ExpertHelper::NotePass() {
+  if (++passes_ % 256 != 0)
+    return;
+  const auto* picks =
+      reinterpret_cast<const volatile std::uint32_t*>(pinned_ + picks_offset_);
+  std::uint64_t hot = 0;
+  std::uint64_t all = 0;
+  for (std::size_t i = 0; i < logged_.size(); ++i) {
+    const std::uint32_t now = picks[i];
+    const std::uint32_t delta = now - logged_[i];
+    logged_[i] = now;
+    all += delta;
+    if (hot_flags_[i] >= 0)
+      hot += delta;
+  }
+  const std::uint64_t waited = *reinterpret_cast<const volatile std::uint64_t*>(
+      pinned_ + waited_offset_);
+  const double wait_us =
+      static_cast<double>(waited - waited_logged_) / ticks_per_us_ / 256.0;
+  waited_logged_ = waited;
+  if (all > 0)
+    std::fprintf(stderr,
+                 "[expert-split] %llu passes: hot experts took %.1f%% of %llu "
+                 "decode picks; the main device waited %.0f us per pass for "
+                 "the helper\n",
+                 static_cast<unsigned long long>(passes_),
+                 100.0 * static_cast<double>(hot) / static_cast<double>(all),
+                 static_cast<unsigned long long>(all), wait_us);
+  if (!decode_stats_path_.empty()) {
+    if (std::FILE* f = std::fopen(decode_stats_path_.c_str(), "w")) {
+      std::fprintf(f, "%u %u\n", layers_, experts_);
+      for (std::size_t i = 0; i < logged_.size(); ++i)
+        std::fprintf(f, "%u%c", static_cast<unsigned>(picks[i]),
+                     (i + 1) % experts_ == 0 ? '\n' : ' ');
+      std::fclose(f);
+    }
+  }
+}
+
+bool ExpertHelper::CheckFault(std::string* error_msg) {
+  // Both sides are drained: make every answer count equal its request count,
+  // so a pass that ended early leaves nothing pending.
+  auto* fault =
+      reinterpret_cast<volatile std::uint32_t*>(pinned_ + fault_offset_);
+  bool clean = true;
+  for (std::uint32_t l = 0; l < layers_; ++l) {
+    auto* requests = reinterpret_cast<volatile std::uint32_t*>(
+        pinned_ + flags_offset_ + std::size_t{l} * 2 * kLine);
+    auto* answers = reinterpret_cast<volatile std::uint32_t*>(
+        pinned_ + flags_offset_ + std::size_t{l} * 2 * kLine + kLine);
+    if (*requests != *answers) {
+      *answers = *requests;
+      clean = false;
+    }
+  }
+  const std::uint32_t stuck = *fault;
+  *fault = 0;
+  if (stuck != 0)
+    return Fail(error_msg, "layer " + std::to_string(stuck - 1) +
+                               " timed out waiting for the other device");
+  (void)clean;
+  return true;
+}
+
+}  // namespace gufo::models::qwen38_flash_next::rocm

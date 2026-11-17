@@ -64,6 +64,13 @@ if (ENGINE_ENABLE_HIP)
     COMMAND qwen38_flash_next_wide_verification_test --split)
   set_tests_properties(qwen38_flash_next.split_forward PROPERTIES
     LABELS "qwen38_flash_next;hip;gpu;gfx1151")
+  # Expert split: an executor sending hot experts to a helper must match the
+  # whole executor the same way. Needs two GPUs, the one holding the weights
+  # first (HIP_VISIBLE_DEVICES=<igpu>,<other>); skips itself with one.
+  add_test(NAME qwen38_flash_next.expert_split_forward
+    COMMAND qwen38_flash_next_wide_verification_test --expert)
+  set_tests_properties(qwen38_flash_next.expert_split_forward PROPERTIES
+    LABELS "qwen38_flash_next;hip;gpu;gfx1151;two_gpus")
   # The rope phase and RMS checks compare against the scalar CPU oracle.
   target_link_libraries(qwen38_flash_next_attention_ops_test PRIVATE
     gufo_qwen38_flash_next_reference)

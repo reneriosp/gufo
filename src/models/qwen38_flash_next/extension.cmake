@@ -128,6 +128,7 @@ gufo_extension_target(
     kernels/rocm/blaslt.cpp
     kernels/rocm/device_model.cpp
     kernels/rocm/executor.cpp
+    kernels/rocm/expert_helper.cpp
     kernels/rocm/batch.cpp
     ${QFN_NPU_SOURCES}
     engine.cpp
@@ -152,6 +153,7 @@ if(TARGET gufo_qwen38_flash_next_hip)
     SOURCES
       kernels/rocm/kernels.hip.cpp
       kernels/rocm/draft_head.hip.cpp
+      kernels/rocm/expert_helper.hip.cpp
       kernels/rocm/w8a8_wave64.hip
   )
   set_source_files_properties(${QFN_ROCM_DIR}/w8a8_wave64.hip

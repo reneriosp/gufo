@@ -2,7 +2,7 @@
 # run-gufo.sh - launcher for the Gufo text server (Qwen3.8 Flash-Next Q4_K_XL, MTP drafting) in a container.
 #
 # USAGE
-#   run-gufo.sh [--gpu igpu|r9700|both|split] [--npu|--no-npu] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
+#   run-gufo.sh [--gpu igpu|r9700|both|split|expert] [--npu|--no-npu] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
 #
 #   The old form `run-gufo.sh [--npu] [context] [sessions]` still works (the context default is unchanged; sessions now default to 3).
 #   Every setting is an environment variable with the default shown below; a variable that is unset is simply
@@ -35,6 +35,17 @@
 #           SPLIT_LAYER=N (first layer on the R9700), SPLIT_RESERVE_MIB (R9700 memory kept free, default 6400 plus the
 #           sessions' K/V), SPLIT_BACK_MIB (cap on the R9700's layer weights), SPLIT_PROFILE=1 (time of each half),
 #           DEBUG_LAYER_ERRORS=1, CONTAINER_ENV="A=1 B=2" (extra server environment).
+#   expert  ONE Flash-Next server on both cards, split by EXPERT instead of by layer: the whole model stays on the iGPU
+#           (so the NPU, paged KV, preemption and the disk cache keep working) and the R9700 holds a copy of each layer's
+#           hottest routed experts (about 190 of 512 per layer in 32 GiB). In decode-sized passes (up to 8 rows) the
+#           iGPU hands each layer's input rows and routing to the R9700 through pinned memory, computes the other
+#           experts itself, and adds the R9700's weighted sums; spin-wait kernels inside the graphs do the handshake
+#           (4 s timeout, then the pass fails). Prefill and batched multi-session decode run on the iGPU alone.
+#           An alternative to `split`, not combined with it. EXPERT_COUNT=N (hot experts per layer, default: what fits),
+#           EXPERT_RESERVE_MIB (R9700 memory kept free, default 4096), EXPERT_HOT=<file> (routing histogram ranking the
+#           experts; default tools/expert-hot/qwen38-flash-next.txt: decode picks over 46 varied prompts, thinking on and off), EXPERT_DECODE_STATS=<file> (the server rewrites it
+#           with how often each expert was picked in decode passes: the same format, to use as EXPERT_HOT; its log
+#           line "[expert-split] ... hot experts took N% of decode picks" shows how well the hot sets fit the workload).
 #   The HIP device of each card is looked up by its KFD gfx_target_version (gfx1151 = 110501, gfx1201 = 120001),
 #   never by position, because adding a card renumbers the others.
 #
@@ -218,13 +229,18 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-case "$GPU" in igpu|r9700|both|split) ;; *) echo "bad --gpu: '$GPU' (igpu, r9700, both or split)" >&2; exit 2 ;; esac
+case "$GPU" in igpu|r9700|both|split|expert) ;; *) echo "bad --gpu: '$GPU' (igpu, r9700, both, split or expert)" >&2; exit 2 ;; esac
+# --gpu expert: the iGPU's server with the R9700 computing each layer's hottest routed experts (see GPU SELECTION).
+EXPERT_GPU=${EXPERT_GPU-}
+if [ "$GPU" = expert ]; then GPU=igpu; EXPERT_GPU=r9700; fi
+[ -n "$EXPERT_GPU" ] && [ "$EXPERT_GPU" != r9700 ] && { echo "bad EXPERT_GPU: $EXPERT_GPU (r9700)" >&2; exit 2; }
+[ -n "$EXPERT_GPU" ] && [ -n "${SPLIT_GPU:-}" ] && { echo "the expert split and the layer split are alternatives" >&2; exit 2; }
 # --gpu split: ONE Flash-Next server whose layers are split over both cards (see GPU SELECTION). It is the iGPU's
 # server (name, port, container) with the last layers, the output head and the MTP block on the R9700.
 SPLIT_GPU=${SPLIT_GPU-}
 if [ "$GPU" = split ]; then GPU=igpu; SPLIT_GPU=r9700; fi
 [ -n "$SPLIT_GPU" ] && [ "$SPLIT_GPU" != r9700 ] && { echo "bad SPLIT_GPU: $SPLIT_GPU (r9700)" >&2; exit 2; }
-export GPU SPLIT_GPU
+export GPU SPLIT_GPU EXPERT_GPU
 # The device id never changes, the bus number does.
 find_npu_pci() {
   for d in /sys/bus/pci/devices/*; do
@@ -415,6 +431,23 @@ if [ -n "$GPU_DEVICE" ] && [ "$GPU_DEVICE" != all ]; then
       [ -n "$val" ] && set -- "$@" -e "GUFO_$v=$val"
     done
     echo "GPU: layers split over the iGPU (HIP device $GPU_DEVICE, first layers) and the R9700 (HIP device $split_idx, last layers, head, MTP)" >&2
+  elif [ -n "$EXPERT_GPU" ]; then
+    expert_idx=$(hip_index_of 120001) || { echo "--gpu expert: no R9700 found" >&2; exit 1; }
+    set -- "$@" -e "HIP_VISIBLE_DEVICES=$GPU_DEVICE,$expert_idx" -e GUFO_EXPERT_DEVICE=1
+    EXPERT_HOT=${EXPERT_HOT:-$(cd "$(dirname "$0")" && pwd)/tools/expert-hot/qwen38-flash-next.txt}
+    if [ -f "$EXPERT_HOT" ]; then
+      set -- "$@" -v "$EXPERT_HOT":/expert-hot.txt:ro,Z -e GUFO_EXPERT_HOT=/expert-hot.txt
+    else
+      echo "note: no routing histogram at $EXPERT_HOT, hot experts are the lowest ids" >&2
+    fi
+    if [ -n "${EXPERT_DECODE_STATS:-}" ]; then
+      [ -e "$EXPERT_DECODE_STATS" ] || : > "$EXPERT_DECODE_STATS"
+      set -- "$@" -v "$EXPERT_DECODE_STATS":/expert-decode-stats.txt:Z -e GUFO_EXPERT_DECODE_STATS=/expert-decode-stats.txt
+    fi
+    [ -n "${EXPERT_COUNT:-}" ] && set -- "$@" -e "GUFO_EXPERT_COUNT=$EXPERT_COUNT"
+    [ -n "${EXPERT_RESERVE_MIB:-}" ] && set -- "$@" -e "GUFO_EXPERT_RESERVE_MIB=$EXPERT_RESERVE_MIB"
+    [ "${VISION_GPU:-same}" = r9700 ] && echo "note: VISION_GPU=r9700 ignored with --gpu expert (the R9700 holds experts)" >&2
+    echo "GPU: whole model on the iGPU (HIP device $GPU_DEVICE), hot experts on the R9700 (HIP device $expert_idx)" >&2
   elif [ "${VISION_GPU:-same}" = r9700 ] && [ "$GPU" = igpu ]; then
     vision_idx=$(hip_index_of 120001) || { echo "VISION_GPU=r9700: no R9700 found" >&2; exit 1; }
     set -- "$@" -e "HIP_VISIBLE_DEVICES=$GPU_DEVICE,$vision_idx" -e GUFO_VISION_DEVICE=1
