@@ -154,7 +154,7 @@ SplitPlan PlanSplit(const ModelWeights& w, const MtpWeights* mtp,
             : 0;
     // The device heap keeps 4 GiB free for command submission, and the
     // executor's own scratch takes about 2 GiB at a 4096-row chunk.
-    const std::uint64_t reserve = env_mib("GUFO_SPLIT_RESERVE_MIB", 6400) << 20;
+    const std::uint64_t reserve = env_mib("GUFO_SPLIT_RESERVE_MIB", 8800) << 20;
     std::uint64_t budget =
         free_bytes > reserve + fixed ? free_bytes - reserve - fixed : 0;
     budget = budget > per_session_fixed * sessions
@@ -376,6 +376,13 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     auto back =
         rocm::Executor::Create(*m->back_device_, nullptr, exec, error_msg);
     if (!back || !m->executor_->SetBack(std::move(back), error_msg))
+      return nullptr;
+    // A second back executor (own scratch and stream) for prefill passes, so
+    // decode steps run in a prefill's layer hook never meet them.
+    auto prefill_back =
+        rocm::Executor::Create(*m->back_device_, nullptr, exec, error_msg);
+    if (!prefill_back ||
+        !m->executor_->SetPrefillBack(std::move(prefill_back), error_msg))
       return nullptr;
     std::fprintf(
         stderr,
@@ -2010,17 +2017,6 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
         r.max_tokens, *r.sampler, r.result, &r.outcome->error, r.stop_at_eos);
     return r.outcome->completed;
   }
-  if (requests.front().session->model_->executor_->split()) {
-    // Layers split across two devices cannot share projections between
-    // sessions: decode them one after the other.
-    bool all = true;
-    for (const auto& r : requests) {
-      r.outcome->completed = r.session->DecodeStep(
-          r.max_tokens, *r.sampler, r.result, &r.outcome->error, r.stop_at_eos);
-      all = all && r.outcome->completed;
-    }
-    return all;
-  }
   auto& exec = *requests.front().session->model_->executor_;
   std::optional<std::uint32_t> batch_drafts;
   std::uint32_t batch_context = 0;
@@ -2209,14 +2205,6 @@ bool Session::EvaluateBatchImpl(std::span<const AdvanceRequest> requests,
     const auto& r = requests.front();
     r.outcome->completed = r.session->Evaluate(r.token, &r.outcome->error);
     return r.outcome->completed;
-  }
-  if (requests.front().session->model_->executor_->split()) {
-    bool all = true;
-    for (const auto& r : requests) {
-      r.outcome->completed = r.session->Evaluate(r.token, &r.outcome->error);
-      all = all && r.outcome->completed;
-    }
-    return all;
   }
   auto& exec = *requests.front().session->model_->executor_;
   if (!DraftCatchUpBatch(requests, error_msg))

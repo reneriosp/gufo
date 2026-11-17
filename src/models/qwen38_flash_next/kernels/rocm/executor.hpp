@@ -33,6 +33,29 @@
 
 namespace gufo::models::qwen38_flash_next::rocm {
 
+/// Makes `device` the calling thread's HIP device for the scope (layer
+/// split); a negative device leaves the thread alone.
+class ScopedDevice {
+public:
+  explicit ScopedDevice(int device) {
+    if (device < 0)
+      return;
+    if (hipGetDevice(&previous_) == hipSuccess && previous_ != device &&
+        hipSetDevice(device) == hipSuccess)
+      restore_ = true;
+  }
+  ~ScopedDevice() {
+    if (restore_)
+      (void)hipSetDevice(previous_);
+  }
+  ScopedDevice(const ScopedDevice&) = delete;
+  ScopedDevice& operator=(const ScopedDevice&) = delete;
+
+private:
+  int previous_{-1};
+  bool restore_{false};
+};
+
 class Executor;
 class SnapshotAllocator;
 struct ArgmaxCandidate;
@@ -367,6 +390,9 @@ public:
   /// are not available while split.
   [[nodiscard]] bool SetBack(std::unique_ptr<Executor> back,
                              std::string* error_msg);
+  /// A second back executor for prefill passes (see back_prefill_).
+  [[nodiscard]] bool SetPrefillBack(std::unique_ptr<Executor> back,
+                                    std::string* error_msg);
   [[nodiscard]] bool split() const noexcept { return back_ != nullptr; }
   [[nodiscard]] int device_id() const noexcept {
     return model_->slice().device;
@@ -677,7 +703,26 @@ private:
   /// Pinned residual rows the front's last layer writes and the back's first
   /// layer reads ([max_batch][hc_dim] floats). Allocated by the back.
   mutable float* res_in_host_{nullptr};
-  float* split_res_[2]{nullptr, nullptr};  ///< alternating residual buffers
+  /// Residual buffers: [0] and [1] alternate between the passes of a prefill,
+  /// [2] serves decode graphs (a decode inside a prefill's layer hook must
+  /// not touch the prefill's).
+  float* split_res_[3]{nullptr, nullptr, nullptr};
+  mutable float* res_out_prefill_{nullptr};
+  /// A second back executor, on the same device and weights, for prefill
+  /// passes: prefill runs on a worker thread while decode (through the layer
+  /// hook) uses back_. 0 for every executor but that one.
+  std::unique_ptr<Executor> back_prefill_owner_;
+  Executor* back_prefill_{nullptr};
+  std::uint32_t executor_id_{0};
+  [[nodiscard]] Executor* PrefillBack() const noexcept {
+    return back_prefill_ != nullptr ? back_prefill_ : back_;
+  }
+  /// This executor may run `s` (same model; the session's state is plain
+  /// device memory, its graphs are keyed by executor).
+  [[nodiscard]] bool Shares(const Session& s) const noexcept {
+    return s.owner_ == this ||
+           (s.owner_ != nullptr && s.owner_->model_ == model_);
+  }
   std::uint32_t pipeline_rows_{0};
   bool ForwardPipelined(Session& session, std::span<const std::int32_t> tokens,
                         std::uint32_t n_logits, float* logits,
@@ -1076,6 +1121,8 @@ private:
   [[nodiscard]] std::size_t WideSegmentFloats() const;
   bool ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                         std::string* error) const;
+  bool ForwardBatchStage(std::span<const BatchItem> items, bool wide,
+                         std::string* error) const;
   mutable const float* selected_logits_{nullptr};
   [[nodiscard]] const float* VerificationLogits() const {
     return selected_logits_ != nullptr ? selected_logits_ : s_.logits;

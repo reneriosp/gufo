@@ -6,14 +6,14 @@
 #include <bit>
 #include <cerrno>
 #include <chrono>
-#include <condition_variable>
-#include <mutex>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <mutex>
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <unistd.h>
@@ -56,29 +56,6 @@ bool TwoBankEnv() {
 constexpr std::uint32_t kNpuSlicesMax = 16;  ///< C buffers per NPU group
 
 using core::GgmlType;
-
-/// Makes `device` the calling thread's HIP device for the scope (layer
-/// split); a negative device leaves the thread alone.
-class ScopedDevice {
-public:
-  explicit ScopedDevice(int device) {
-    if (device < 0)
-      return;
-    if (hipGetDevice(&previous_) == hipSuccess && previous_ != device &&
-        hipSetDevice(device) == hipSuccess)
-      restore_ = true;
-  }
-  ~ScopedDevice() {
-    if (restore_)
-      (void)hipSetDevice(previous_);
-  }
-  ScopedDevice(const ScopedDevice&) = delete;
-  ScopedDevice& operator=(const ScopedDevice&) = delete;
-
-private:
-  int previous_{-1};
-  bool restore_{false};
-};
 
 /// GUFO_DEBUG_LAYER_ERRORS=1: drain the device and report an error left behind.
 void DebugStep(const char* what, bool capturing, const void* where = nullptr) {
@@ -2023,7 +2000,7 @@ bool Executor::SetBack(std::unique_ptr<Executor> back, std::string* error_msg) {
   }
   // The residual rows travel through pinned host memory both devices map.
   ScopedDevice device_scope(back->device());
-  // Two buffers: a pipelined prefill fills one while the back reads the other.
+  // Three buffers (see split_res_).
   for (auto& buffer : split_res_) {
     void* pinned = nullptr;
     if (!Check(back->host_allocations_.Allocate(
@@ -2035,10 +2012,26 @@ bool Executor::SetBack(std::unique_ptr<Executor> back, std::string* error_msg) {
       return false;
     buffer = static_cast<float*>(pinned);
   }
-  back->res_in_host_ = split_res_[0];
-  res_out_host_ = split_res_[0];
+  back->res_in_host_ = split_res_[2];
+  res_out_host_ = split_res_[2];
+  res_out_prefill_ = split_res_[0];
   back_owner_ = std::move(back);
   back_ = back_owner_.get();
+  return true;
+}
+
+bool Executor::SetPrefillBack(std::unique_ptr<Executor> back,
+                              std::string* error_msg) {
+  if (back_ == nullptr || back == nullptr || back_prefill_ != nullptr ||
+      back->model_ != back_->model_ ||
+      back->options_.max_batch != back_->options_.max_batch) {
+    AssignError(error_msg, "the prefill back executor must mirror the back");
+    return false;
+  }
+  back->executor_id_ = 1;
+  back->res_in_host_ = split_res_[0];
+  back_prefill_owner_ = std::move(back);
+  back_prefill_ = back_prefill_owner_.get();
   return true;
 }
 
@@ -2564,8 +2557,8 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
   }
   ScopedDevice device_scope(device());
   // A layer split: the back's layers, draft block and rope constants follow.
-  if (back_ != nullptr &&
-      (s.back_ == nullptr || !back_->SetYarnFactor(*s.back_, factor, error_msg)))
+  if (back_ != nullptr && (s.back_ == nullptr ||
+                           !back_->SetYarnFactor(*s.back_, factor, error_msg)))
     return false;
   const Config& c = config();
   YarnRope to{};
@@ -4472,6 +4465,9 @@ bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
 bool Executor::Run(Session& session, std::uint64_t key, bool graph,
                    const std::function<bool()>& body, std::string* error_msg,
                    bool synchronize) const {
+  // Graphs hold their executor's scratch addresses: a session shared by two
+  // executors keeps one set per executor.
+  key |= std::uint64_t{executor_id_} << 58;
   // A batch shape runs eagerly once before it is captured: the first pass
   // grows the GEMM tier's arena, which capture forbids.
   if (graph && session.warmed_.contains(key)) {
@@ -4583,14 +4579,22 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                     checkpoints, next))
     return false;
   const auto t1 = std::chrono::steady_clock::now();
-  const bool ok = back_->Forward(*session.back_, tokens, n_logits, logits, mode,
-                                 error_msg, checkpoints, next);
+  Executor* back = mode == ForwardMode::kPrefill ? PrefillBack() : back_;
+  // Prefill passes hand rows over through buffer 0, decode through buffer 2.
+  if (mode == ForwardMode::kPrefill)
+    back->res_in_host_ = split_res_[0];
+  const bool ok = back->Forward(*session.back_, tokens, n_logits, logits, mode,
+                                error_msg, checkpoints, next);
+  if (back == back_)
+    back_->res_in_host_ = split_res_[2];
   if (profile && tokens.size() >= 1000) {
     const auto t2 = std::chrono::steady_clock::now();
-    std::fprintf(stderr, "[split-profile] prefill %zu rows: front %.0f ms, back %.0f ms\n",
-                 tokens.size(),
-                 std::chrono::duration<double, std::milli>(t1 - t0).count(),
-                 std::chrono::duration<double, std::milli>(t2 - t1).count());
+    std::fprintf(
+        stderr,
+        "[split-profile] prefill %zu rows: front %.0f ms, back %.0f ms\n",
+        tokens.size(),
+        std::chrono::duration<double, std::milli>(t1 - t0).count(),
+        std::chrono::duration<double, std::milli>(t2 - t1).count());
   }
   if (profile && tokens.size() <= 8) {
     static double front_us = 0, back_us = 0;
@@ -4620,6 +4624,7 @@ bool Executor::ForwardPipelined(Session& session,
                                 std::string* error_msg,
                                 std::span<const std::int32_t> next) const {
   const auto& c = config();
+  Executor* const pb = PrefillBack();
   const std::size_t n = tokens.size();
   const std::size_t limit = options_.max_batch;
   const std::size_t ratio = std::max<std::uint32_t>(1, c.compress_ratio);
@@ -4628,7 +4633,8 @@ bool Executor::ForwardPipelined(Session& session,
   std::vector<std::size_t> first(parts + 1, 0);
   for (std::size_t j = 0; j < parts; ++j)
     first[j + 1] = std::min(n, first[j] + base);
-  if (first[parts] != n || n - first[parts - 1] < 96 || session.back_ == nullptr) {
+  if (first[parts] != n || n - first[parts - 1] < 96 ||
+      session.back_ == nullptr) {
     AssignError(error_msg, "cannot split this prefill into passes");
     return false;
   }
@@ -4638,9 +4644,9 @@ bool Executor::ForwardPipelined(Session& session,
   ContinuationHooks* hooks = session.continuation_hooks_;
   if (hooks != nullptr) {
     const auto end = session.position_ + static_cast<std::uint32_t>(n);
-    hooks->BeforeWrite(false, session.position_, end, session.blocks_,
-                       end > c.indexer_top_k ? end / c.compress_ratio
-                                             : session.blocks_);
+    hooks->BeforeWrite(
+        false, session.position_, end, session.blocks_,
+        end > c.indexer_top_k ? end / c.compress_ratio : session.blocks_);
     if (back_session.mtp_enabled_) {
       const auto at = back_session.mtp_.position;
       const auto to = at + static_cast<std::uint32_t>(n);
@@ -4653,7 +4659,8 @@ bool Executor::ForwardPipelined(Session& session,
     Session& front;
     Session& back;
     ContinuationHooks* saved;
-    HooksOff(Session& f, Session& b) : front(f), back(b), saved(f.continuation_hooks_) {
+    HooksOff(Session& f, Session& b)
+        : front(f), back(b), saved(f.continuation_hooks_) {
       front.continuation_hooks_ = nullptr;
       back.continuation_hooks_ = nullptr;
     }
@@ -4673,26 +4680,28 @@ bool Executor::ForwardPipelined(Session& session,
     const auto rows = tokens.subspan(first[j], first[j + 1] - first[j]);
     const bool last = j + 1 == parts;
     std::string error;
-    back_->res_in_host_ = split_res_[j & 1];
+    pb->res_in_host_ = split_res_[j & 1];
     const auto following =
         last ? next
-             : tokens.subspan(first[j + 1],
-                              std::min<std::size_t>(first[j + 2 > parts ? parts : j + 2] -
-                                                        first[j + 1],
-                                                    options_.max_batch));
-    bool ok = back_->Forward(back_session, rows, last ? n_logits : 0,
-                             last ? logits : nullptr, ForwardMode::kPrefill,
-                             &error, {}, following);
+             : tokens.subspan(
+                   first[j + 1],
+                   std::min<std::size_t>(
+                       first[j + 2 > parts ? parts : j + 2] - first[j + 1],
+                       options_.max_batch));
+    bool ok = pb->Forward(back_session, rows, last ? n_logits : 0,
+                          last ? logits : nullptr, ForwardMode::kPrefill,
+                          &error, {}, following);
     // Between passes the engine feeds the draft block the token that starts
     // the next one, from the hidden row the pass kept.
     if (ok && !last && back_session.mtp_enabled_) {
       const auto kept = static_cast<std::int32_t>(
           std::min<std::size_t>(rows.size(), options_.max_speculative));
-      ok = back_->MtpForward(back_session, tokens.subspan(first[j + 1], 1),
-                             kept - 1, {.kv_only = true}, &error);
+      ok = pb->MtpForward(back_session, tokens.subspan(first[j + 1], 1),
+                          kept - 1, {.kv_only = true}, &error);
     }
     if (!ok)
-      worker_error = error.empty() ? "back half of a prefill pass failed" : error;
+      worker_error =
+          error.empty() ? "back half of a prefill pass failed" : error;
     return ok;
   };
   std::thread worker([&] {
@@ -4729,15 +4738,15 @@ bool Executor::ForwardPipelined(Session& session,
         break;
       }
     }
-    res_out_host_ = split_res_[j & 1];
+    res_out_prefill_ = split_res_[j & 1];
     const auto rows = tokens.subspan(first[j], first[j + 1] - first[j]);
     const auto following =
         j + 1 == parts
             ? next
             : tokens.subspan(first[j + 1],
-                             std::min<std::size_t>(first[std::min(j + 2, parts)] -
-                                                       first[j + 1],
-                                                   options_.max_batch));
+                             std::min<std::size_t>(
+                                 first[std::min(j + 2, parts)] - first[j + 1],
+                                 options_.max_batch));
     try {
       ok = ForwardStage(session, rows, 0, nullptr, ForwardMode::kPrefill,
                         error_msg, {}, following);
@@ -4746,7 +4755,7 @@ bool Executor::ForwardPipelined(Session& session,
       stop = true;
       changed.notify_all();
       worker.join();
-      res_out_host_ = split_res_[0];
+      res_out_prefill_ = split_res_[0];
       throw;
     }
     {
@@ -4764,8 +4773,8 @@ bool Executor::ForwardPipelined(Session& session,
   }
   changed.notify_all();
   worker.join();
-  res_out_host_ = split_res_[0];
-  back_->res_in_host_ = split_res_[0];
+  res_out_prefill_ = split_res_[0];
+  pb->res_in_host_ = split_res_[0];
   if (ok && !worker_error.empty())
     ok = false;
   if (!worker_error.empty())
@@ -4820,7 +4829,7 @@ bool Executor::ForwardStage(Session& session,
     AssignError(error_msg, "requested logit rows exceed the batch or limit");
     return false;
   }
-  if (session.owner_ != this || session.position_ + n > session.max_context_) {
+  if (!Shares(session) || session.position_ + n > session.max_context_) {
     AssignError(error_msg, "session context is full");
     return false;
   }
@@ -4946,8 +4955,9 @@ bool Executor::ForwardStage(Session& session,
                      first_layer, layer_end(), error_msg, checkpoints, graph))
       return false;
     // Front of a split: hand the finished residual rows to the back.
-    return res_out_host_ == nullptr ||
-           CopyPinned(s_.res, res_out_host_,
+    float* const out = prefill_phase ? res_out_prefill_ : res_out_host_;
+    return out == nullptr ||
+           CopyPinned(s_.res, out,
                       static_cast<std::size_t>(n) * c.HcDim() * sizeof(float),
                       hipMemcpyDeviceToHost, stream_, "split residual download",
                       error_msg);
@@ -7090,7 +7100,7 @@ bool Executor::MtpForward(Session& session,
   ScopedDevice device_scope(device());
   DropReadyQ8();
   const auto n = static_cast<std::uint32_t>(tokens.size());
-  if (session.owner_ != this ||
+  if (!Shares(session) ||
       std::any_of(tokens.begin(), tokens.end(), [&](auto t) {
         return t < 0 || static_cast<std::uint32_t>(t) >= config().vocab_size;
       })) {

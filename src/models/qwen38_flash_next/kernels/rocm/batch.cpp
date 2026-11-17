@@ -187,10 +187,18 @@ void Executor::CombineBatch(float* res, const float* gamma,
 
 bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
                                std::string* error) const {
-  if (back_ != nullptr)
-    return Fail(error,
-                "concurrent MTP decoding is not available when the layers are "
-                "split across two devices");
+  if (back_ != nullptr) {
+    // The draft block and its state live on the back.
+    std::vector<MtpBatchItem> mapped(items.begin(), items.end());
+    for (auto& item : mapped) {
+      if (item.session == nullptr || item.session->back_ == nullptr)
+        return Fail(error, "invalid MTP body request");
+      item.session = item.session->back_.get();
+    }
+    ScopedDevice device_scope(back_->device());
+    return back_->MtpForwardBatch(mapped, error);
+  }
+  ScopedDevice device_scope(device());
   const Config& c = config();
   DropReadyQ8();
   if (!has_mtp() || items.empty() || items.size() > kBatchSessions) {
@@ -484,10 +492,17 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
 
 bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
                         std::string* error) const {
-  if (back_ != nullptr)
-    return Fail(error,
-                "concurrent MTP decoding is not available when the layers are "
-                "split across two devices");
+  if (back_ != nullptr) {
+    std::vector<MtpHeadItem> mapped(items.begin(), items.end());
+    for (auto& item : mapped) {
+      if (item.session == nullptr || item.session->back_ == nullptr)
+        return Fail(error, "invalid MTP head request");
+      item.session = item.session->back_.get();
+    }
+    ScopedDevice device_scope(back_->device());
+    return back_->MtpHeads(mapped, error);
+  }
+  ScopedDevice device_scope(device());
   selected_logits_ = nullptr;
   if (!has_mtp() || items.empty() || items.size() > kBatchSessions ||
       items.size() > options_.max_batch) {
@@ -862,10 +877,28 @@ bool Executor::ForwardWide(Session& session,
 
 bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                                 std::string* error) const {
-  if (back_ != nullptr)
-    return Fail(error,
-                "concurrent decoding is not available when the layers are "
-                "split across two devices");
+  ScopedDevice device_scope(device());
+  if (back_ != nullptr) {
+    // The front half of the batch, then the back half with the residual rows
+    // handed over through pinned memory (see ForwardBatchStage).
+    if (wide)
+      return Fail(error, "wide verification is not available when split");
+    std::vector<BatchItem> mapped(items.begin(), items.end());
+    for (auto& item : mapped) {
+      if (item.session == nullptr || item.session->back_ == nullptr)
+        return Fail(error, "invalid session in decode batch");
+      item.session = item.session->back_.get();
+    }
+    if (!ForwardBatchStage(items, wide, error))
+      return false;
+    return back_->ForwardBatchStage(mapped, wide, error);
+  }
+  return ForwardBatchStage(items, wide, error);
+}
+
+bool Executor::ForwardBatchStage(std::span<const BatchItem> items, bool wide,
+                                 std::string* error) const {
+  ScopedDevice device_scope(device());
   selected_logits_ = nullptr;
   wide_rows_ = 0;
   DropReadyQ8();
@@ -881,7 +914,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
   std::uint32_t max_tokens = 0;
   for (std::size_t i = 0; i < items.size(); ++i) {
     const auto& item = items[i];
-    if (item.session == nullptr || item.session->owner_ != this ||
+    if (item.session == nullptr || !Shares(*item.session) ||
         item.tokens.empty() ||
         (wide ? item.tokens.size() > max_copy_rows() || !item.speculative ||
                     !item.session->mtp_enabled_
@@ -1035,7 +1068,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                           session.mtp_.position, -1, session.mtp_.blocks};
     std::copy(item.tokens.begin(), item.tokens.end(),
               tokens_host_ + offsets[i]);
-    if (c.ple_layer >= 0) {
+    if (c.ple_layer >= 0 && OwnsPle()) {
       ngram_owners_.push_back(
           {item.tokens.size() * c.ple_heads, &session.ngram_counters_});
       for (std::size_t t = 0; t < item.tokens.size(); ++t) {
@@ -1049,7 +1082,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       }
     }
   }
-  if (c.ple_layer >= 0) {
+  if (c.ple_layer >= 0 && OwnsPle()) {
     if (ngram_ == nullptr ||
         !ngram_->StartRead(std::span(host_rows_).first(rows * c.ple_heads),
                            std::span(host_emb_, static_cast<std::size_t>(rows) *
@@ -1095,18 +1128,26 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                error)) {
       return false;
     }
-    EmbedTokens(model_->token_embd().data,
-                EmbeddingType(model_->token_embd().type), base.tokens, base.res,
-                rows, c.hidden_size, c.hc_count, stream_);
-    for (std::size_t i = 0; i < items.size(); ++i) {
-      items[i].session->vision_input_.Inject(
-          base.res + std::size_t{offsets[i]} * c.HcDim(),
-          items[i].session->position_, items[i].tokens.size(), c.hidden_size,
-          c.hc_count, stream_);
+    if (layer_begin() == 0) {
+      EmbedTokens(model_->token_embd().data,
+                  EmbeddingType(model_->token_embd().type), base.tokens,
+                  base.res, rows, c.hidden_size, c.hc_count, stream_);
+      for (std::size_t i = 0; i < items.size(); ++i) {
+        items[i].session->vision_input_.Inject(
+            base.res + std::size_t{offsets[i]} * c.HcDim(),
+            items[i].session->position_, items[i].tokens.size(), c.hidden_size,
+            c.hc_count, stream_);
+      }
+    } else if (!Check(
+                   hipMemcpyAsync(base.res, res_in_host_,
+                                  std::size_t{rows} * c.HcDim() * sizeof(float),
+                                  hipMemcpyHostToDevice, stream_),
+                   error)) {
+      return false;
     }
     const auto& layers = model_->layers();
     bool normed = false;
-    for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    for (std::uint32_t il = layer_begin(); il < layer_end(); ++il) {
       if (!AnyActive(items))
         return true;
       const auto& l = layers[il];
@@ -1315,6 +1356,14 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       CombineBatch(base.res, next_norm, rows);
       normed = next_norm != nullptr;
     }
+    if (layer_end() < c.num_layers) {
+      // Front of a split: the residual rows go to the back half.
+      UseScratch(base);
+      return Check(hipMemcpyAsync(res_out_host_, base.res,
+                                  std::size_t{rows} * c.HcDim() * sizeof(float),
+                                  hipMemcpyDeviceToHost, stream_),
+                   error);
+    }
     for (std::size_t i = 0; i < items.size(); ++i) {
       const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
       UseScratch(RowScratch(base, offsets[i]));
@@ -1360,6 +1409,9 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
 
 bool Executor::SelectBatchLogits(std::uint32_t offset, std::uint32_t rows,
                                  float* logits, std::string* error) const {
+  if (back_ != nullptr)
+    return back_->SelectBatchLogits(offset, rows, logits, error);
+  ScopedDevice device_scope(device());
   if (rows == 0 || rows > std::max(options_.max_logit_rows, wide_rows_) ||
       offset > batch_rows_ || rows > batch_rows_ - offset) {
     return Fail(error, "logit rows outside the completed decode batch");

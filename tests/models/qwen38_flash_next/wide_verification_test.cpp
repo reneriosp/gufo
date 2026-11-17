@@ -782,6 +782,60 @@ int SplitChecks(const Executor& whole, const Executor& split) {
       Throw("split prefill after reset", error);
     check(la, lb, "prefill after reset " + std::to_string(length));
   }
+  // Two sessions decoding as one batch (shared projections), 1 and 3 rows each.
+  {
+    std::unique_ptr<Session> wa[2], sb[2];
+    for (int k = 0; k < 2; ++k) {
+      wa[k] = whole.CreateSession(gufo::core::SessionMode::kSpeculative, 2304,
+                                  &error);
+      sb[k] = split.CreateSession(gufo::core::SessionMode::kSpeculative, 2304,
+                                  &error);
+      if (!wa[k] || !sb[k])
+        Throw("batch sessions", error);
+      std::vector<std::int32_t> prompt(40 + 30 * k);
+      for (std::size_t t = 0; t < prompt.size(); ++t)
+        prompt[t] =
+            static_cast<std::int32_t>((t * 7919U + 13U * k) % (vocab - 2));
+      std::vector<float> l(vocab);
+      if (!whole.Forward(*wa[k], prompt, 1, l.data(),
+                         Executor::ForwardMode::kPrefill, &error) ||
+          !split.Forward(*sb[k], prompt, 1, l.data(),
+                         Executor::ForwardMode::kPrefill, &error))
+        Throw("batch prefill", error);
+    }
+    for (int step = 0; step < 3; ++step) {
+      const std::array<std::int32_t, 3> chain{
+          static_cast<std::int32_t>(100 + step),
+          static_cast<std::int32_t>(200 + step),
+          static_cast<std::int32_t>(300 + step)};
+      const std::array<Executor::BatchItem, 2> wi{
+          Executor::BatchItem{wa[0].get(), std::span(chain).first(1), false},
+          Executor::BatchItem{wa[1].get(), std::span(chain), true}};
+      const std::array<Executor::BatchItem, 2> si{
+          Executor::BatchItem{sb[0].get(), std::span(chain).first(1), false},
+          Executor::BatchItem{sb[1].get(), std::span(chain), true}};
+      if (!whole.ForwardBatch(wi, &error) || !split.ForwardBatch(si, &error))
+        Throw("batched decode", error);
+      std::vector<float> ra(4 * vocab), rb(4 * vocab);
+      if (!whole.SelectBatchLogits(0, 1, ra.data(), &error) ||
+          !split.SelectBatchLogits(0, 1, rb.data(), &error) ||
+          !whole.SelectBatchLogits(1, 3, ra.data() + vocab, &error) ||
+          !split.SelectBatchLogits(1, 3, rb.data() + vocab, &error))
+        Throw("batch logits", error);
+      check(std::span<const float>(ra).first(vocab),
+            std::span<const float>(rb).first(vocab),
+            "batched decode row, step " + std::to_string(step));
+      check(std::span<const float>(ra).subspan(vocab),
+            std::span<const float>(rb).subspan(vocab),
+            "batched verify rows, step " + std::to_string(step));
+      if (!whole.Rollback(*wa[1], 2, &error) ||
+          !split.Rollback(*sb[1], 2, &error))
+        Throw("batched rollback", error);
+      if (wa[0]->position() != sb[0]->position() ||
+          wa[1]->position() != sb[1]->position())
+        throw std::runtime_error("split batch left another position");
+    }
+  }
   return failures == 0 ? 0 : 1;
 }
 

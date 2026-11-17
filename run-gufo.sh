@@ -29,7 +29,7 @@
 #           layers, the output head and the MTP block on the R9700 (about a quarter of the model fits its 32 GiB), the
 #           residual rows handed over once per pass through pinned host memory. Decode is 19-30% faster than the iGPU
 #           alone [measured], prefill level. The iGPU server's name and port; profile plain, 1 session, no NPU. The
-#           RAM prefix cache works (state of both halves is captured and restored); more sessions (-j) decode one
+#           RAM prefix cache works (state of both halves is captured and restored); more sessions (-j) decode as one batch, and a decode batch beside a prefill uses its own R9700 executor
 #           after the other. Not available: NPU, paged KV, preemption, disk cache, prefill checkpoints.
 #           Prefill chunks are 16384 rows (SPLIT_PREFILL_CHUNK) run as passes of 4224 whose halves overlap.
 #           SPLIT_LAYER=N (first layer on the R9700), SPLIT_RESERVE_MIB (R9700 memory kept free, default 6400 plus the

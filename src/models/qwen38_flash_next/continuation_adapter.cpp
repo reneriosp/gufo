@@ -564,7 +564,8 @@ ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
       add(state.metadata.data(), bytes, true);
       break;
     case ContinuationPart::kConvolution:
-      add(native.Holder(component.layer).linear_[component.layer].conv_state, bytes);
+      add(native.Holder(component.layer).linear_[component.layer].conv_state,
+          bytes);
       break;
     case ContinuationPart::kRecurrent:
       add(native.Holder(component.layer).linear_[component.layer].state, bytes);
@@ -603,9 +604,11 @@ ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
       const auto physical = begin & (native.index_capacity_ - 1);
       const auto tail = std::min(rows, native.index_capacity_ - physical);
       const auto width = std::size_t{c.indexer_head_dim} * sizeof(float);
-      auto* pointer = reinterpret_cast<std::byte*>(
-          draft ? native.Draft().mtp_.index_k
-                : native.Holder(component.layer).attention_[component.layer].index_k);
+      auto* pointer =
+          reinterpret_cast<std::byte*>(draft ? native.Draft().mtp_.index_k
+                                             : native.Holder(component.layer)
+                                                   .attention_[component.layer]
+                                                   .index_k);
       add(pointer + physical * width, tail * width);
       add(pointer, (rows - tail) * width, false, tail * width);
       break;
@@ -704,7 +707,7 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
             std::memcpy(destination, source, end - first);
           else
             Check(CopyToHost(destination, source, end - first,
-                                          transfer.Native()));
+                             transfer.Native()));
         }
       });
 }
@@ -755,7 +758,7 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(
               std::memcpy(destination, source, end - first);
             else
               Check(CopyToDevice(destination, source, end - first,
-                                              transfer.Native()));
+                                 transfer.Native()));
           }
         });
   } catch (...) {
@@ -773,11 +776,13 @@ cache::Completion ContinuationAdapter::CopyRowsOut(const cache::Slot& slot,
   if (!state.IsValid())
     throw std::logic_error("cannot read an invalid Flash-Next slot");
   const auto& native = state.CaptureState();
-  const auto rows =
-      component.part == ContinuationPart::kTokens ? native.position_
-      : Pool(component.part)
-          ? (Draft(component.part) ? native.Draft().mtp_.blocks : native.blocks_)
-          : (Draft(component.part) ? native.Draft().mtp_.position : native.position_);
+  const auto rows = component.part == ContinuationPart::kTokens
+                        ? native.position_
+                    : Pool(component.part)
+                        ? (Draft(component.part) ? native.Draft().mtp_.blocks
+                                                 : native.blocks_)
+                        : (Draft(component.part) ? native.Draft().mtp_.position
+                                                 : native.position_);
   const auto row = component.descriptor.row_bytes;
   if (!row || first > end || end > rows || bytes.size() != (end - first) * row)
     throw std::invalid_argument("invalid Flash-Next row capture");
@@ -794,7 +799,7 @@ cache::Completion ContinuationAdapter::CopyRowsOut(const cache::Slot& slot,
           CopyNativeKeys(native, component, first, end, bytes, transfer);
         else if (!bytes.empty())
           Check(CopyToHost(bytes.data(), source, bytes.size(),
-                                        transfer.Native()));
+                           transfer.Native()));
       });
 }
 void ContinuationAdapter::CopyNativeKeys(
@@ -808,10 +813,12 @@ void ContinuationAdapter::CopyNativeKeys(
           ? native.Holder(component.layer).attention_[component.layer].k_cache
       : component.part == ContinuationPart::kPooledKeys
           ? native.Holder(component.layer).attention_[component.layer].block_k
-      : component.part == ContinuationPart::kDraftKey ? native.Draft().mtp_.k_cache
-                                                      : native.Draft().mtp_.block_k);
-  const auto* rope = draft ? native.Draft().vision_input_.rope()
-                           : native.Holder(component.layer).attention_[component.layer].rope;
+      : component.part == ContinuationPart::kDraftKey
+          ? native.Draft().mtp_.k_cache
+          : native.Draft().mtp_.block_k);
+  const auto* rope =
+      draft ? native.Draft().vision_input_.rope()
+            : native.Holder(component.layer).attention_[component.layer].rope;
   const rocm::Session& holder =
       draft ? native.Draft() : native.Holder(component.layer);
   if (const int where = DeviceOf(rows);
@@ -827,8 +834,8 @@ void ContinuationAdapter::CopyNativeKeys(
         static_cast<std::uint32_t>(end - first), Pool(component.part), rope,
         static_cast<__half*>(staging), own);
     const auto done = hipStreamSynchronize(own);
-    const auto copied = hipMemcpy(bytes.data(), staging, bytes.size(),
-                                  hipMemcpyDeviceToHost);
+    const auto copied =
+        hipMemcpy(bytes.data(), staging, bytes.size(), hipMemcpyDeviceToHost);
     (void)hipFree(staging);
     (void)hipStreamDestroy(own);
     Check(done);
@@ -914,8 +921,8 @@ cache::Completion ContinuationAdapter::CopyRowsIn(
           if (component.part == ContinuationPart::kTokens && !bytes.empty())
             std::memcpy(destination, bytes.data(), bytes.size());
           else if (!bytes.empty())
-            Check(CopyToDevice(destination, bytes.data(),
-                                            bytes.size(), transfer.Native()));
+            Check(CopyToDevice(destination, bytes.data(), bytes.size(),
+                               transfer.Native()));
         });
   } catch (...) {
     state.failed = true;
