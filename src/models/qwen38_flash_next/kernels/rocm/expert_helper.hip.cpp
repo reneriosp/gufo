@@ -48,10 +48,11 @@ __device__ bool Spin(Ready ready, const std::uint32_t* fault,
 
 __global__ void PostKernel(const float* x, const std::int32_t* ids,
                            const float* weights, const std::int32_t* map,
-                           std::int32_t* ids_cold, float* mailbox,
-                           std::uint32_t* requests, std::uint32_t* picks,
-                           std::uint32_t* arrived, std::uint32_t n,
-                           std::uint32_t hidden, std::uint32_t used) {
+                           const std::int32_t* cold, std::int32_t* ids_cold,
+                           float* mailbox, std::uint32_t* requests,
+                           std::uint32_t* picks, std::uint32_t* arrived,
+                           std::uint32_t n, std::uint32_t hidden,
+                           std::uint32_t used) {
   float* mx = mailbox;
   auto* mids = reinterpret_cast<std::int32_t*>(mx + std::size_t{n} * hidden);
   auto* mw = reinterpret_cast<float*>(mids + std::size_t{n} * used);
@@ -63,7 +64,7 @@ __global__ void PostKernel(const float* x, const std::int32_t* ids,
     const std::int32_t e = ids[i];
     mids[i] = e;
     mw[i] = weights[i];
-    ids_cold[i] = e >= 0 && map[e] >= 0 ? -1 : e;
+    ids_cold[i] = e < 0 ? e : (map[e] >= 0 ? -1 : cold[e]);
     if (e >= 0)
       atomicAdd(picks + e, 1U);  // how often each expert is picked in decode
   }
@@ -182,6 +183,7 @@ __global__ void FinishKernel(const float* expert_out, const float* weights,
 
 __global__ void PostWideKernel(const __half* x_half, std::int32_t* ids,
                                float* weights, const std::int32_t* map,
+                               const std::int32_t* cold,
                                std::uint32_t* hot_counts, void* mailbox,
                                std::uint32_t* requests, std::uint32_t* picks,
                                std::uint32_t* arrived, std::uint32_t n,
@@ -207,6 +209,8 @@ __global__ void PostWideKernel(const __half* x_half, std::int32_t* ids,
         atomicAdd(hot_counts + local, 1U);
         ids[i] = -1;
         weights[i] = 0.0F;
+      } else {
+        ids[i] = cold[e];  // this device's own numbering of the expert
       }
     }
   }
@@ -304,15 +308,16 @@ unsigned WideBlocks(std::size_t items) {
 }  // namespace
 
 void PostWideLaunch(const __half* x_half, std::int32_t* ids, float* weights,
-                    const std::int32_t* map, std::uint32_t* hot_counts,
-                    void* mailbox, std::uint32_t* requests,
-                    std::uint32_t* picks, std::uint32_t* arrived,
-                    std::uint32_t n, std::uint32_t hidden, std::uint32_t used,
+                    const std::int32_t* map, const std::int32_t* cold,
+                    std::uint32_t* hot_counts, void* mailbox,
+                    std::uint32_t* requests, std::uint32_t* picks,
+                    std::uint32_t* arrived, std::uint32_t n,
+                    std::uint32_t hidden, std::uint32_t used,
                     hipStream_t stream) {
   hipLaunchKernelGGL(
       PostWideKernel, dim3(WideBlocks(std::size_t{n} * hidden / 8)),
-      dim3(kThreads), 0, stream, x_half, ids, weights, map, hot_counts, mailbox,
-      requests, picks, arrived, n, hidden, used);
+      dim3(kThreads), 0, stream, x_half, ids, weights, map, cold, hot_counts,
+      mailbox, requests, picks, arrived, n, hidden, used);
 }
 
 void WaitOnlyLaunch(const std::uint32_t* requests, const std::uint32_t* answers,
@@ -347,14 +352,14 @@ void AddPartialLaunch(float* out, const float* partial,
 
 void PostKernelLaunch(const float* x, const std::int32_t* ids,
                       const float* weights, const std::int32_t* map,
-                      std::int32_t* ids_cold, float* mailbox,
-                      std::uint32_t* requests, std::uint32_t* picks,
-                      std::uint32_t* arrived, std::uint32_t n,
-                      std::uint32_t hidden, std::uint32_t used,
+                      const std::int32_t* cold, std::int32_t* ids_cold,
+                      float* mailbox, std::uint32_t* requests,
+                      std::uint32_t* picks, std::uint32_t* arrived,
+                      std::uint32_t n, std::uint32_t hidden, std::uint32_t used,
                       hipStream_t stream) {
   hipLaunchKernelGGL(PostKernel, dim3(kExchangeBlocks), dim3(kThreads), 0,
-                     stream, x, ids, weights, map, ids_cold, mailbox, requests,
-                     picks, arrived, n, hidden, used);
+                     stream, x, ids, weights, map, cold, ids_cold, mailbox,
+                     requests, picks, arrived, n, hidden, used);
 }
 
 void WaitAddKernelLaunch(float* out, const float* partial,

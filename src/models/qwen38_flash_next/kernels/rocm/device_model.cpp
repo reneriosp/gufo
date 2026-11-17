@@ -64,6 +64,9 @@ struct Uploader {
   bool defer_experts{false};
   /// The part of the model this walk uploads (layer split across devices).
   DeviceSlice slice{};
+  /// Expert split: layers whose hot experts the helper alone keeps.
+  const ExpertPlan* expert_plan{nullptr};
+  std::size_t layer_index{static_cast<std::size_t>(-1)};
 
   [[nodiscard]] bool Measuring() const noexcept { return weights == nullptr; }
 
@@ -396,7 +399,66 @@ struct Uploader {
     return d;
   }
 
+  /// Uploads the experts of `t` that the plan leaves to this device, in
+  /// order, as one tensor of fewer experts.
+  DeviceTensor CopyCold(const TensorRef& t, std::size_t layer) {
+    DeviceTensor d;
+    if (t.empty() || !ok)
+      return d;
+    const std::size_t slab = t.RowBytes() * t.rows;
+    std::size_t cold = 0;
+    for (std::uint64_t e = 0; e < t.experts; ++e)
+      cold += !expert_plan->Hot(layer, static_cast<std::uint32_t>(e));
+    const std::size_t size = slab * cold;
+    void* ptr = nullptr;
+    if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
+      Fail("device allocation failed for " + std::string(t.name) + " (" +
+           std::to_string(size) + " bytes)");
+      return d;
+    }
+    if (Measuring())
+      return d;
+    allocations.push_back(ptr);
+    bytes += size + kTailMargin;
+    // Contiguous runs of cold experts go in one copy each.
+    std::size_t at = 0;
+    for (std::uint64_t e = 0; e < t.experts && ok;) {
+      if (expert_plan->Hot(layer, static_cast<std::uint32_t>(e))) {
+        ++e;
+        continue;
+      }
+      std::uint64_t end = e;
+      while (end < t.experts &&
+             !expert_plan->Hot(layer, static_cast<std::uint32_t>(end)))
+        ++end;
+      const std::size_t run = slab * (end - e);
+      if (!stager.Copy(shard_base + t.shard, t.file_offset + slab * e, run,
+                       static_cast<std::uint8_t*>(ptr) + at, error)) {
+        Fail("upload failed for " + std::string(t.name) +
+             (error != nullptr ? ": " + *error : std::string()));
+        return d;
+      }
+      at += run;
+      e = end;
+    }
+    (void)hipMemsetAsync(static_cast<std::uint8_t*>(ptr) + size, 0, kTailMargin,
+                         nullptr);
+    d.data = ptr;
+    d.type = t.type;
+    d.cols = static_cast<std::uint32_t>(t.cols);
+    d.rows = static_cast<std::uint32_t>(t.rows);
+    d.experts = static_cast<std::uint32_t>(cold);
+    return d;
+  }
+
   void Experts(const LayerWeights& l, DeviceLayer& d) {
+    if (expert_plan != nullptr && expert_plan->Freed(layer_index)) {
+      d.ffn_gate_exps = CopyCold(l.ffn_gate_exps, layer_index);
+      d.ffn_up_exps = CopyCold(l.ffn_up_exps, layer_index);
+      d.ffn_down_exps = CopyCold(l.ffn_down_exps, layer_index);
+      d.cold_only = true;
+      return;
+    }
     d.ffn_gate_exps = Copy(l.ffn_gate_exps);
     d.ffn_up_exps = Copy(l.ffn_up_exps);
     d.ffn_down_exps = Copy(l.ffn_down_exps);
@@ -433,7 +495,9 @@ struct Uploader {
     u.layers.reserve(w.layers.size());
     for (std::size_t i = 0; i < w.layers.size(); ++i) {
       if (in_slice(i)) {
+        layer_index = i;
         u.layers.push_back(Layer(w.layers[i]));
+        layer_index = static_cast<std::size_t>(-1);
       } else {
         u.layers.emplace_back();
       }
@@ -448,8 +512,11 @@ struct Uploader {
     }
     if (hot_first) {
       for (std::size_t i = 0; i < w.layers.size() && ok; ++i) {
-        if (in_slice(i))
+        if (in_slice(i)) {
+          layer_index = i;
           Experts(w.layers[i], u.layers[i]);
+          layer_index = static_cast<std::size_t>(-1);
+        }
       }
       if (mtp != nullptr && slice.mtp && ok) {
         shard_base = trunk_shards;
@@ -579,7 +646,8 @@ void WidenBF16(const std::uint16_t* src, float* dst,
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const ModelWeights& w, const core::GgufReader& reader,
     const MtpWeights* mtp, const core::GgufReader* mtp_reader,
-    std::string* error_msg, const DeviceSlice& slice) {
+    std::string* error_msg, const DeviceSlice& slice,
+    const ExpertPlan* expert_plan) {
   if (slice.device >= 0 && hipSetDevice(slice.device) != hipSuccess) {
     if (error_msg != nullptr)
       *error_msg = "cannot select device " + std::to_string(slice.device);
@@ -678,6 +746,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     Uploader measure{*stager, nullptr,       conversions, allocations,
                      bytes,   max_half_cols, max_q8_cols, error_msg};
     measure.slice = slice;
+    measure.expert_plan = expert_plan;
     (void)measure.Model(w, mtp, shard_count);
     if (!measure.ok) {
       return nullptr;
@@ -689,6 +758,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   Uploader up{*stager,   &weights,          conversions,     m->allocations_,
               m->bytes_, m->max_half_cols_, m->max_q8_cols_, error_msg};
   up.slice = slice;
+  up.expert_plan = expert_plan;
   Uploaded uploaded = up.Model(w, mtp, shard_count);
   if (!up.ok || !stager->Finish(error_msg)) {
     return nullptr;

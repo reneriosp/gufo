@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "src/models/qwen38_flash_next/abliteration.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/expert_plan.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/npu_gemm.hpp"
 #include "src/models/qwen38_flash_next/weights.hpp"
 
@@ -38,6 +39,10 @@ struct DeviceMixer {
 
 struct DeviceLayer {
   bool linear{false};
+  /// The routed expert tensors hold only the experts the expert helper does
+  /// not (ExpertPlan::freed), renumbered: every pass must go through the
+  /// helper.
+  bool cold_only{false};
   DeviceMixer hc_attn;
   DeviceMixer hc_ffn;
 
@@ -114,7 +119,8 @@ public:
   [[nodiscard]] static std::unique_ptr<DeviceModel> Upload(
       const ModelWeights& weights, const core::GgufReader& reader,
       const MtpWeights* mtp, const core::GgufReader* mtp_reader,
-      std::string* error_msg = nullptr, const DeviceSlice& slice = {});
+      std::string* error_msg = nullptr, const DeviceSlice& slice = {},
+      const ExpertPlan* expert_plan = nullptr);
 
   const Config& config() const noexcept { return config_; }
   const DeviceSlice& slice() const noexcept { return slice_; }

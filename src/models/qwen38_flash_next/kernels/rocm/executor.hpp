@@ -1232,6 +1232,8 @@ private:
   mutable HelperPass helper_pass_;
   /// Layer whose request Moe has posted and MoeExperts has yet to collect.
   mutable int helper_layer_{-1};
+  /// The posted layer takes the wide (prefill) route.
+  mutable bool helper_layer_wide_{false};
   /// GUFO_PREFILL_PROFILE=1: stream events around each wide layer's MoE.
   mutable std::vector<hipEvent_t> prof_events_;
   mutable unsigned prof_layers_{0};

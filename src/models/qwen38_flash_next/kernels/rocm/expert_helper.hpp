@@ -15,6 +15,7 @@
 
 #include "src/models/qwen38_flash_next/config.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/expert_plan.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
 
@@ -52,9 +53,19 @@ public:
 
   /// Copies the hot experts of every layer of `model` (resident on the
   /// current device) to `options.device`.
-  static std::unique_ptr<ExpertHelper> Create(const DeviceModel& model,
-                                              const Options& options,
-                                              std::string* error_msg);
+  /// With a `plan` (and the model's host `weights`), layers whose main-device
+  /// copies were left out of the upload are filled from the model file.
+  static std::unique_ptr<ExpertHelper> Create(
+      const DeviceModel& model, const Options& options, std::string* error_msg,
+      const ModelWeights* host = nullptr, const ExpertPlan* plan = nullptr);
+  /// Decides each layer's hot experts before the main device uploads
+  /// anything, from the model's tensor shapes and the helper device's free
+  /// memory (and `options`); with `free_main` the layers that can be served
+  /// completely are marked freed (their hot experts never reach the main
+  /// device). The main device must be current.
+  static bool MakePlan(const ModelWeights& weights, const Options& options,
+                       bool free_main, ExpertPlan* plan,
+                       std::string* error_msg);
   ~ExpertHelper();
   ExpertHelper(const ExpertHelper&) = delete;
   ExpertHelper& operator=(const ExpertHelper&) = delete;
@@ -194,6 +205,8 @@ private:
   std::string decode_stats_path_;
   // Expert -> local index (or -1) per layer, one copy per device.
   std::int32_t* map_main_{nullptr};
+  /// Expert -> index in the main device's (possibly cold-only) tensors.
+  std::int32_t* cold_main_{nullptr};
   std::int32_t* map_helper_{nullptr};
   // Helper scratch.
   float* x_{nullptr};

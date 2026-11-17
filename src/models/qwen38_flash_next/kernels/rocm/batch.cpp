@@ -845,6 +845,10 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
       ids = base.ids_cold;
     }
   }
+  if (l.cold_only && helped < 0)
+    return Fail(error,
+                "a layer's hot experts live on the other device and "
+                "this pass has no route to it");
   if (!GatedDenseBatch(l.shexp_up, l.shexp_gate, x, base.shexp_up, rows,
                        error) ||
       !DenseBatch(l.shexp_down, base.shexp_up, base.shexp_out, rows, error))

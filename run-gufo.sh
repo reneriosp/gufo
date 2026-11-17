@@ -41,6 +41,8 @@
 #           iGPU hands each layer's input rows and routing to the R9700 through pinned memory, computes the other
 #           experts itself, and adds the R9700's weighted sums; spin-wait kernels inside the graphs do the handshake
 #           (4 s timeout, then the pass fails). Prefill and batched multi-session decode run on the iGPU alone.
+#           EXPERT_FREE=1 leaves the hot experts out of the iGPU's upload altogether (about 27 GiB of RAM back; the R9700
+#           then holds the only copy and prefill goes through it too; layers the helper cannot serve completely keep theirs).
 #           An alternative to `split`, not combined with it. EXPERT_COUNT=N (hot experts per layer, default: what fits),
 #           EXPERT_RESERVE_MIB (R9700 memory kept free, default 4096), EXPERT_HOT=<file> (routing histogram ranking the
 #           experts; default tools/expert-hot/qwen38-flash-next.txt: decode picks over 46 varied prompts, thinking on and off), EXPERT_DECODE_STATS=<file> (the server rewrites it
@@ -452,6 +454,7 @@ if [ -n "$GPU_DEVICE" ] && [ "$GPU_DEVICE" != all ]; then
       [ -e "$EXPERT_DECODE_STATS" ] || : > "$EXPERT_DECODE_STATS"
       set -- "$@" -v "$EXPERT_DECODE_STATS":/expert-decode-stats.txt:Z -e GUFO_EXPERT_DECODE_STATS=/expert-decode-stats.txt
     fi
+    [ -n "${EXPERT_FREE:-}" ] && set -- "$@" -e "GUFO_EXPERT_FREE=$EXPERT_FREE"
     [ -n "${EXPERT_COUNT:-}" ] && set -- "$@" -e "GUFO_EXPERT_COUNT=$EXPERT_COUNT"
     [ -n "${EXPERT_RESERVE_MIB:-}" ] && set -- "$@" -e "GUFO_EXPERT_RESERVE_MIB=$EXPERT_RESERVE_MIB"
     [ "${VISION_GPU:-same}" = r9700 ] && echo "note: VISION_GPU=r9700 ignored with --gpu expert (the R9700 holds experts)" >&2

@@ -13,10 +13,10 @@ namespace gufo::models::qwen38_flash_next::rocm::expert_helper {
 /// raises `*requests`.
 void PostKernelLaunch(const float* x, const std::int32_t* ids,
                       const float* weights, const std::int32_t* map,
-                      std::int32_t* ids_cold, float* mailbox,
-                      std::uint32_t* requests, std::uint32_t* picks,
-                      std::uint32_t* arrived, std::uint32_t n,
-                      std::uint32_t hidden, std::uint32_t used,
+                      const std::int32_t* cold, std::int32_t* ids_cold,
+                      float* mailbox, std::uint32_t* requests,
+                      std::uint32_t* picks, std::uint32_t* arrived,
+                      std::uint32_t n, std::uint32_t hidden, std::uint32_t used,
                       hipStream_t stream);
 
 /// Main device: waits until `*answers` reaches the request count, then adds
@@ -53,10 +53,11 @@ void FinishKernelLaunch(const float* expert_out, const float* weights,
 /// the host), masks the helper's experts in `ids` and zeroes their `weights`
 /// (in place), and raises `*requests` from the last block.
 void PostWideLaunch(const __half* x_half, std::int32_t* ids, float* weights,
-                    const std::int32_t* map, std::uint32_t* hot_counts,
-                    void* mailbox, std::uint32_t* requests,
-                    std::uint32_t* picks, std::uint32_t* arrived,
-                    std::uint32_t n, std::uint32_t hidden, std::uint32_t used,
+                    const std::int32_t* map, const std::int32_t* cold,
+                    std::uint32_t* hot_counts, void* mailbox,
+                    std::uint32_t* requests, std::uint32_t* picks,
+                    std::uint32_t* arrived, std::uint32_t n,
+                    std::uint32_t hidden, std::uint32_t used,
                     hipStream_t stream);
 
 /// One thread waits for a request (`helper` = true: a request beyond the

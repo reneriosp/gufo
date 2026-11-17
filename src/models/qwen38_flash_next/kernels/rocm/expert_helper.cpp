@@ -66,7 +66,9 @@ std::size_t SlabBytes(const DeviceTensor& t) {
 
 std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
                                                    const Options& options,
-                                                   std::string* error_msg) {
+                                                   std::string* error_msg,
+                                                   const ModelWeights* host,
+                                                   const ExpertPlan* plan) {
   std::unique_ptr<ExpertHelper> h(new ExpertHelper());
   const Config& c = model.config();
   const auto& layers = model.layers();
@@ -84,9 +86,57 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
   h->used_ = c.num_experts_used;
   h->hidden_ = c.hidden_size;
   h->ff_ = c.expert_ff;
-  if (layers.size() < c.num_layers || h->experts_ == 0 || h->used_ > 32) {
+  if ((plan == nullptr && layers.size() < c.num_layers) ||
+      (plan != nullptr &&
+       (host == nullptr || host->layers.size() < c.num_layers)) ||
+      h->experts_ == 0 || h->used_ > 32) {
     Fail(error_msg, "unsupported model shape");
     return nullptr;
+  }
+  // What each layer's routed experts look like, from the main device's
+  // tensors or, when the plan left some out of the upload, from the file.
+  struct Info {
+    bool present{false};
+    core::GgmlType gate{}, up{}, down{};
+    std::uint32_t gate_rows{0}, down_rows{0}, experts{0};
+    std::size_t slab[3]{0, 0, 0};
+    const DeviceTensor* dev[3]{nullptr, nullptr, nullptr};
+    const TensorRef* ref[3]{nullptr, nullptr, nullptr};
+  };
+  std::vector<Info> info(h->layers_);
+  for (std::uint32_t l = 0; l < h->layers_; ++l) {
+    Info& I = info[l];
+    if (plan != nullptr) {
+      const LayerWeights& W = host->layers[l];
+      I.ref[0] = &W.ffn_gate_exps;
+      I.ref[1] = &W.ffn_up_exps;
+      I.ref[2] = &W.ffn_down_exps;
+      I.present = !W.ffn_gate_exps.empty() && !W.ffn_up_exps.empty() &&
+                  !W.ffn_down_exps.empty();
+      I.gate = W.ffn_gate_exps.type;
+      I.up = W.ffn_up_exps.type;
+      I.down = W.ffn_down_exps.type;
+      I.gate_rows = static_cast<std::uint32_t>(W.ffn_gate_exps.rows);
+      I.down_rows = static_cast<std::uint32_t>(W.ffn_down_exps.rows);
+      I.experts = static_cast<std::uint32_t>(W.ffn_gate_exps.experts);
+      for (int t = 0; t < 3; ++t)
+        I.slab[t] = I.ref[t]->RowBytes() * I.ref[t]->rows;
+    } else {
+      const DeviceLayer& L = layers[l];
+      I.dev[0] = &L.ffn_gate_exps;
+      I.dev[1] = &L.ffn_up_exps;
+      I.dev[2] = &L.ffn_down_exps;
+      I.present = !L.ffn_gate_exps.empty() && !L.ffn_up_exps.empty() &&
+                  !L.ffn_down_exps.empty();
+      I.gate = L.ffn_gate_exps.type;
+      I.up = L.ffn_up_exps.type;
+      I.down = L.ffn_down_exps.type;
+      I.gate_rows = L.ffn_gate_exps.rows;
+      I.down_rows = L.ffn_down_exps.rows;
+      I.experts = L.ffn_gate_exps.experts;
+      for (int t = 0; t < 3; ++t)
+        I.slab[t] = SlabBytes(*I.dev[t]);
+    }
   }
   // Which layers have routed experts the kernels can read, and what one
   // expert costs across all of them.
@@ -94,20 +144,16 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
   h->wide_ok_.assign(h->layers_, false);
   std::size_t per_expert_all = 0;
   for (std::uint32_t l = 0; l < h->layers_; ++l) {
-    const DeviceLayer& L = layers[l];
-    const bool types_ok = (L.ffn_gate_exps.type == core::GgmlType::kQ4_K ||
-                           L.ffn_gate_exps.type == core::GgmlType::kQ5_K) &&
-                          L.ffn_up_exps.type == L.ffn_gate_exps.type &&
-                          (L.ffn_down_exps.type == core::GgmlType::kQ5_1 ||
-                           L.ffn_down_exps.type == core::GgmlType::kQ8_0);
-    if (!L.ffn_gate_exps.empty() && !L.ffn_up_exps.empty() &&
-        !L.ffn_down_exps.empty() && types_ok &&
-        L.ffn_gate_exps.experts == h->experts_ &&
-        L.ffn_gate_exps.rows == h->ff_ && L.ffn_down_exps.rows == h->hidden_) {
+    const Info& I = info[l];
+    const bool types_ok =
+        (I.gate == core::GgmlType::kQ4_K || I.gate == core::GgmlType::kQ5_K) &&
+        I.up == I.gate &&
+        (I.down == core::GgmlType::kQ5_1 || I.down == core::GgmlType::kQ8_0);
+    if (I.present && types_ok && I.experts == h->experts_ &&
+        I.gate_rows == h->ff_ && I.down_rows == h->hidden_) {
       h->served_[l] = true;
-      h->wide_ok_[l] = L.ffn_gate_exps.type == core::GgmlType::kQ4_K;
-      per_expert_all +=
-          2 * SlabBytes(L.ffn_gate_exps) + SlabBytes(L.ffn_down_exps);
+      h->wide_ok_[l] = I.gate == core::GgmlType::kQ4_K;
+      per_expert_all += I.slab[0] + I.slab[1] + I.slab[2];
     }
   }
   if (per_expert_all == 0) {
@@ -126,7 +172,7 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
     Fail(error_msg, "cannot query the helper's memory");
     return nullptr;
   }
-  std::uint32_t hot = options.hot_per_layer;
+  std::uint32_t hot = plan != nullptr ? plan->hot : options.hot_per_layer;
   if (hot == 0) {
     const std::size_t budget = free_bytes > options.reserve_bytes
                                    ? free_bytes - options.reserve_bytes
@@ -143,7 +189,7 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
 
   // Rank each layer's experts by the histogram.
   std::vector<std::uint64_t> histogram;
-  if (!options.hot_file.empty()) {
+  if (plan == nullptr && !options.hot_file.empty()) {
     std::ifstream in(options.hot_file);
     std::uint32_t file_layers = 0;
     std::uint32_t file_experts = 0;
@@ -178,14 +224,24 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
           covered += static_cast<double>(row[e]);
       }
     }
-    order.resize(hot);
-    std::sort(order.begin(), order.end());
-    for (std::uint32_t j = 0; j < hot; ++j)
+    if (plan != nullptr) {
+      // The plan fixed the sets (the upload already left them out).
+      order.clear();
+      for (std::uint32_t e = 0; e < h->experts_; ++e)
+        if (h->served_[l] && plan->local[l][e] >= 0)
+          order.push_back(e);
+      order.resize(h->served_[l] ? hot : 0);
+    } else {
+      order.resize(hot);
+      std::sort(order.begin(), order.end());
+    }
+    for (std::uint32_t j = 0; j < order.size(); ++j)
       map[std::size_t{l} * h->experts_ + order[j]] =
           static_cast<std::int32_t>(j);
     hot_sets[l] = std::move(order);
   }
-  h->share_ = total_picks > 0 ? covered / total_picks : 0.0;
+  h->share_ = plan != nullptr ? plan->share
+                              : (total_picks > 0 ? covered / total_picks : 0.0);
 
   // Pinned memory shared by both devices: counters, then per-layer mailboxes.
   const std::size_t in_bytes =
@@ -246,6 +302,30 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
             hipSuccess ||
         hipMemset(h->arrived_main_, 0, 64) != hipSuccess) {
       Fail(error_msg, "main arrival counter");
+      return nullptr;
+    }
+    // The main device's numbering: the experts it keeps, in order, in a layer
+    // whose upload left the hot ones out; the expert's own id elsewhere.
+    std::vector<std::int32_t> cold(map.size());
+    for (std::uint32_t l = 0; l < h->layers_; ++l) {
+      std::int32_t next = 0;
+      for (std::uint32_t e = 0; e < h->experts_; ++e) {
+        const bool freed = plan != nullptr && plan->Freed(l);
+        const bool is_hot = map[std::size_t{l} * h->experts_ + e] >= 0;
+        cold[std::size_t{l} * h->experts_ + e] =
+            freed ? (is_hot ? -1 : next++) : static_cast<std::int32_t>(e);
+      }
+      if (plan != nullptr && plan->Freed(l) && !h->served_[l]) {
+        Fail(error_msg, "a freed layer cannot be served by the helper");
+        return nullptr;
+      }
+    }
+    const std::size_t cold_bytes = cold.size() * sizeof(std::int32_t);
+    if (hipMalloc(reinterpret_cast<void**>(&h->cold_main_), cold_bytes) !=
+            hipSuccess ||
+        hipMemcpy(h->cold_main_, cold.data(), cold_bytes,
+                  hipMemcpyHostToDevice) != hipSuccess) {
+      Fail(error_msg, "main cold-expert map");
       return nullptr;
     }
   }
@@ -309,8 +389,7 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
   for (std::uint32_t l = 0; l < h->layers_; ++l)
     if (h->served_[l])
       staging_bytes = std::max<std::size_t>(
-          {staging_bytes, hot * SlabBytes(layers[l].ffn_gate_exps),
-           hot * SlabBytes(layers[l].ffn_down_exps)});
+          {staging_bytes, hot * info[l].slab[0], hot * info[l].slab[2]});
   if (hipHostMalloc(&staging, staging_bytes, hipHostMallocPortable) !=
       hipSuccess) {
     Fail(error_msg, "staging memory");
@@ -340,14 +419,14 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
               static_cast<double>(row[e]) / total * 50000.0;
     }
   }
-  if (const char* v = std::getenv("GUFO_EXPERT_ADAPT"); v != nullptr)
+  if (const char* v = std::getenv("GUFO_EXPERT_ADAPT");
+      v != nullptr && plan == nullptr)
     h->adapt_ = std::atoi(v) != 0;
   {
     std::size_t biggest = 0;
     for (std::uint32_t l = 0; l < h->layers_; ++l)
       if (h->served_[l])
-        biggest = std::max({biggest, SlabBytes(layers[l].ffn_gate_exps),
-                            SlabBytes(layers[l].ffn_down_exps)});
+        biggest = std::max({biggest, info[l].slab[0], info[l].slab[2]});
     if (hipHostMalloc(&h->swap_staging_, biggest, hipHostMallocPortable) !=
         hipSuccess) {
       Fail(error_msg, "swap staging memory");
@@ -358,29 +437,28 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
   for (std::uint32_t l = 0; l < h->layers_; ++l) {
     if (!h->served_[l])
       continue;
-    const DeviceLayer& L = layers[l];
+    const Info& I = info[l];
     Layer& dst = h->layer_[l];
-    dst.gate_type = static_cast<int>(L.ffn_gate_exps.type);
-    dst.down_type = static_cast<int>(L.ffn_down_exps.type);
-    dst.source[0] = L.ffn_gate_exps.data;
-    dst.source[1] = L.ffn_up_exps.data;
-    dst.source[2] = L.ffn_down_exps.data;
-    const struct {
-      const DeviceTensor* src;
-      void** out;
-    } tensors[3] = {{&L.ffn_gate_exps, &dst.gate},
-                    {&L.ffn_up_exps, &dst.up},
-                    {&L.ffn_down_exps, &dst.down}};
-    for (const auto& t : tensors) {
-      const std::size_t slab = SlabBytes(*t.src);
-      dst.slab[&t - tensors] = slab;
-      if (!alloc(t.out, hot * slab, "hot expert weights"))
+    dst.gate_type = static_cast<int>(I.gate);
+    dst.down_type = static_cast<int>(I.down);
+    void** const outs[3] = {&dst.gate, &dst.up, &dst.down};
+    for (int t = 0; t < 3; ++t) {
+      const std::size_t slab = I.slab[t];
+      dst.slab[t] = slab;
+      dst.source[t] = plan == nullptr ? I.dev[t]->data : nullptr;
+      if (!alloc(outs[t], hot * slab, "hot expert weights"))
         return nullptr;
-      {
+      if (plan != nullptr) {
+        // From the mapped model file: no copy of these experts on the main
+        // device exists.
+        for (std::uint32_t j = 0; j < hot; ++j)
+          std::memcpy(static_cast<char*>(staging) + j * slab,
+                      I.ref[t]->Expert(hot_sets[l][j]), slab);
+      } else {
         DeviceScope main_scope(h->main_device_);
         for (std::uint32_t j = 0; j < hot; ++j) {
           const auto* from =
-              static_cast<const char*>(t.src->data) + slab * hot_sets[l][j];
+              static_cast<const char*>(I.dev[t]->data) + slab * hot_sets[l][j];
           if (const auto err = hipMemcpy(static_cast<char*>(staging) + j * slab,
                                          from, slab, hipMemcpyDeviceToHost);
               err != hipSuccess) {
@@ -390,7 +468,7 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
         }
       }
       if (const auto err =
-              hipMemcpy(*t.out, staging, hot * slab, hipMemcpyHostToDevice);
+              hipMemcpy(*outs[t], staging, hot * slab, hipMemcpyHostToDevice);
           err != hipSuccess) {
         Fail(error_msg, "hot expert upload", err);
         return nullptr;
@@ -460,6 +538,8 @@ ExpertHelper::~ExpertHelper() {
     (void)hipFree(map_main_);
     if (arrived_main_ != nullptr)
       (void)hipFree(arrived_main_);
+    if (cold_main_ != nullptr)
+      (void)hipFree(cold_main_);
   }
   if (pinned_ != nullptr)
     (void)hipHostFree(pinned_);
@@ -476,8 +556,8 @@ void ExpertHelper::Post(std::uint32_t layer, const float* x,
   auto* mailbox = reinterpret_cast<float*>(
       pinned_main_ + mailbox_offset_ + std::size_t{layer} * mailbox_stride_);
   expert_helper::PostKernelLaunch(
-      x, ids, weights, map_main_ + std::size_t{layer} * experts_, ids_cold,
-      mailbox, counters,
+      x, ids, weights, map_main_ + std::size_t{layer} * experts_,
+      cold_main_ + std::size_t{layer} * experts_, ids_cold, mailbox, counters,
       reinterpret_cast<std::uint32_t*>(pinned_main_ + picks_offset_) +
           std::size_t{layer} * experts_,
       arrived_main_, n, hidden_, used_, stream);
@@ -665,6 +745,12 @@ int ExpertHelper::Rebalance(std::span<const double> scores,
     Fail(error_msg, "rebalance: wrong score table size");
     return -1;
   }
+  for (const Layer& w : layer_)
+    if (w.source[0] == nullptr && w.gate != nullptr) {
+      Fail(error_msg,
+           "rebalance: the main device holds no copy of the experts");
+      return -1;
+    }
   struct Plan {
     std::uint32_t layer;
     double gain;
@@ -762,6 +848,109 @@ int ExpertHelper::Rebalance(std::span<const double> scores,
   return swapped;
 }
 
+bool ExpertHelper::MakePlan(const ModelWeights& weights, const Options& options,
+                            bool free_main, ExpertPlan* plan,
+                            std::string* error_msg) {
+  const Config& c = weights.config;
+  int main_device = -1;
+  int count = 0;
+  if (hipGetDevice(&main_device) != hipSuccess ||
+      hipGetDeviceCount(&count) != hipSuccess || options.device < 0 ||
+      options.device >= count || options.device == main_device)
+    return Fail(error_msg, "GUFO_EXPERT_DEVICE must name a second HIP device");
+  if (weights.layers.size() < c.num_layers || c.num_experts == 0)
+    return Fail(error_msg, "unsupported model shape");
+  plan->experts = c.num_experts;
+  plan->served.assign(c.num_layers, false);
+  plan->freed.assign(c.num_layers, false);
+  plan->local.assign(c.num_layers,
+                     std::vector<std::int32_t>(c.num_experts, -1));
+  std::size_t per_expert_all = 0;
+  for (std::uint32_t l = 0; l < c.num_layers; ++l) {
+    const LayerWeights& W = weights.layers[l];
+    const bool present = !W.ffn_gate_exps.empty() && !W.ffn_up_exps.empty() &&
+                         !W.ffn_down_exps.empty();
+    const auto g = W.ffn_gate_exps.type;
+    const auto d = W.ffn_down_exps.type;
+    const bool types_ok =
+        (g == core::GgmlType::kQ4_K || g == core::GgmlType::kQ5_K) &&
+        W.ffn_up_exps.type == g &&
+        (d == core::GgmlType::kQ5_1 || d == core::GgmlType::kQ8_0);
+    if (present && types_ok && W.ffn_gate_exps.experts == c.num_experts &&
+        W.ffn_gate_exps.rows == c.expert_ff &&
+        W.ffn_down_exps.rows == c.hidden_size) {
+      plan->served[l] = true;
+      // Freed only where every pass can be served: gate/up Q4_K (the batched
+      // decode route) and the types the wide route reads.
+      plan->freed[l] = free_main && g == core::GgmlType::kQ4_K;
+      per_expert_all +=
+          (W.ffn_gate_exps.RowBytes() * W.ffn_gate_exps.rows) * 2 +
+          W.ffn_down_exps.RowBytes() * W.ffn_down_exps.rows;
+    }
+  }
+  if (per_expert_all == 0)
+    return Fail(error_msg, "no layer has routed experts in a supported format");
+  std::size_t free_bytes = 0;
+  std::size_t total_bytes = 0;
+  {
+    DeviceScope scope(options.device);
+    if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess)
+      return Fail(error_msg, "cannot query the helper's memory");
+  }
+  std::uint32_t hot = options.hot_per_layer;
+  if (hot == 0) {
+    const std::size_t budget = free_bytes > options.reserve_bytes
+                                   ? free_bytes - options.reserve_bytes
+                                   : 0;
+    hot = static_cast<std::uint32_t>(
+        std::min<std::size_t>(c.num_experts, budget / per_expert_all));
+  }
+  hot = std::min(hot, c.num_experts);
+  if (hot == 0)
+    return Fail(error_msg, "no expert fits the helper's memory");
+  plan->hot = hot;
+  std::vector<std::uint64_t> histogram;
+  if (!options.hot_file.empty()) {
+    std::ifstream in(options.hot_file);
+    std::uint32_t file_layers = 0;
+    std::uint32_t file_experts = 0;
+    if (!(in >> file_layers >> file_experts) || file_layers < c.num_layers ||
+        file_experts != c.num_experts)
+      return Fail(error_msg,
+                  "cannot use the routing histogram " + options.hot_file);
+    histogram.resize(std::size_t{file_layers} * file_experts);
+    for (auto& v : histogram)
+      if (!(in >> v))
+        return Fail(error_msg, "short routing histogram " + options.hot_file);
+  }
+  double covered = 0;
+  double total_picks = 0;
+  for (std::uint32_t l = 0; l < c.num_layers; ++l) {
+    if (!plan->served[l])
+      continue;
+    std::vector<std::uint32_t> order(c.num_experts);
+    std::iota(order.begin(), order.end(), 0U);
+    if (!histogram.empty()) {
+      const auto* row = histogram.data() + std::size_t{l} * c.num_experts;
+      std::stable_sort(
+          order.begin(), order.end(),
+          [&](std::uint32_t a, std::uint32_t b) { return row[a] > row[b]; });
+      for (std::uint32_t e = 0; e < c.num_experts; ++e) {
+        total_picks += static_cast<double>(row[e]);
+        if (std::find(order.begin(), order.begin() + hot, e) !=
+            order.begin() + hot)
+          covered += static_cast<double>(row[e]);
+      }
+    }
+    order.resize(hot);
+    std::sort(order.begin(), order.end());
+    for (std::uint32_t j = 0; j < hot; ++j)
+      plan->local[l][order[j]] = static_cast<std::int32_t>(j);
+  }
+  plan->share = total_picks > 0 ? covered / total_picks : 0.0;
+  return true;
+}
+
 bool ExpertHelper::EnableWide(std::uint32_t rows, std::string* error_msg) {
   if (rows == 0 || wide_cap_ != 0)
     return true;
@@ -848,7 +1037,8 @@ void ExpertHelper::PostWide(std::uint32_t layer, const __half* x_half,
       pinned_main_ + flags_offset_ + std::size_t{layer} * 2 * kLine);
   expert_helper::PostWideLaunch(
       x_half, ids, weights, map_main_ + std::size_t{layer} * experts_,
-      wide_counts_main_, wide_in_main_, counters,
+      cold_main_ + std::size_t{layer} * experts_, wide_counts_main_,
+      wide_in_main_, counters,
       reinterpret_cast<std::uint32_t*>(pinned_main_ + picks_offset_) +
           std::size_t{layer} * experts_,
       arrived_main_, n, hidden_, used_, stream);

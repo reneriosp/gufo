@@ -317,9 +317,50 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     back_slice = {split.first_back, 0xFFFFFFFFU, true, true, true,
                   split.back_device};
   }
+  // Expert split (GUFO_EXPERT_DEVICE): which experts the helper holds is
+  // decided now, so that with GUFO_EXPERT_FREE=1 the main device never
+  // uploads the hot ones.
+  rocm::ExpertHelper::Options helper_options;
+  bool expert_split = false;
+  if (const char* device = std::getenv("GUFO_EXPERT_DEVICE");
+      device != nullptr && device[0] != '\0') {
+    if (split.valid) {
+      AssignError(error_msg,
+                  "GUFO_EXPERT_DEVICE and GUFO_SPLIT_DEVICE are alternatives");
+      return nullptr;
+    }
+    expert_split = true;
+    helper_options.device = std::atoi(device);
+    if (const char* v = std::getenv("GUFO_EXPERT_COUNT");
+        v != nullptr && v[0] != '\0')
+      helper_options.hot_per_layer = static_cast<std::uint32_t>(std::atoi(v));
+    if (const char* v = std::getenv("GUFO_EXPERT_HOT");
+        v != nullptr && v[0] != '\0')
+      helper_options.hot_file = v;
+    if (const char* v = std::getenv("GUFO_EXPERT_RESERVE_MIB");
+        v != nullptr && v[0] != '\0')
+      helper_options.reserve_bytes = std::uint64_t(std::atoll(v)) << 20;
+  }
+  const char* free_env = std::getenv("GUFO_EXPERT_FREE");
+  const bool free_main =
+      expert_split && free_env != nullptr && std::atoi(free_env) != 0;
+  std::unique_ptr<rocm::ExpertPlan> expert_plan;
+  if (free_main) {
+    expert_plan = std::make_unique<rocm::ExpertPlan>();
+    if (!rocm::ExpertHelper::MakePlan(*m->weights_, helper_options, true,
+                                      expert_plan.get(), error_msg))
+      return nullptr;
+    std::size_t freed_layers = 0;
+    for (const bool f : expert_plan->freed)
+      freed_layers += f;
+    std::fprintf(stderr,
+                 "expert split: %zu layers keep only their other experts on "
+                 "the main device\n",
+                 freed_layers);
+  }
   m->device_ = rocm::DeviceModel::Upload(
       *m->weights_, *m->reader_, m->mtp_weights_.get(), m->mtp_reader_.get(),
-      error_msg, front_slice);
+      error_msg, front_slice, expert_plan.get());
   if (!m->device_) {
     return nullptr;
   }
@@ -416,35 +457,26 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   // hottest routed experts there. GUFO_EXPERT_HOT=<histogram> ranks them
   // (GUFO_EXPERT_STATS output), GUFO_EXPERT_COUNT fixes how many per layer
   // (default: what fits, less GUFO_EXPERT_RESERVE_MIB, default 4096).
-  if (const char* device = std::getenv("GUFO_EXPERT_DEVICE");
-      device != nullptr && device[0] != '\0') {
-    if (m->back_device_) {
-      AssignError(error_msg,
-                  "GUFO_EXPERT_DEVICE and GUFO_SPLIT_DEVICE are alternatives");
+  // GUFO_EXPERT_FREE=1 leaves those copies out of the main device altogether
+  // (the wide route then serves prefill too).
+  if (expert_split) {
+    auto helper = rocm::ExpertHelper::Create(
+        *m->device_, helper_options, error_msg,
+        free_main ? m->weights_.get() : nullptr, expert_plan.get());
+    if (!helper)
       return nullptr;
-    }
-    rocm::ExpertHelper::Options helper_options;
-    helper_options.device = std::atoi(device);
-    if (const char* v = std::getenv("GUFO_EXPERT_COUNT");
-        v != nullptr && v[0] != '\0')
-      helper_options.hot_per_layer = static_cast<std::uint32_t>(std::atoi(v));
-    if (const char* v = std::getenv("GUFO_EXPERT_HOT");
-        v != nullptr && v[0] != '\0')
-      helper_options.hot_file = v;
-    if (const char* v = std::getenv("GUFO_EXPERT_RESERVE_MIB");
-        v != nullptr && v[0] != '\0')
-      helper_options.reserve_bytes = std::uint64_t(std::atoll(v)) << 20;
-    auto helper =
-        rocm::ExpertHelper::Create(*m->device_, helper_options, error_msg);
-    if (!helper || !m->executor_->SetExpertHelper(std::move(helper), error_msg))
+    if (free_main && !helper->EnableWide(exec.max_batch, error_msg))
+      return nullptr;
+    if (!m->executor_->SetExpertHelper(std::move(helper), error_msg))
       return nullptr;
     const rocm::ExpertHelper* h = m->executor_->expert_helper();
     std::fprintf(stderr,
                  "expert split: %u hot experts per layer on device %d "
-                 "(%.1f GiB), expected share of picks %.0f%%\n",
+                 "(%.1f GiB), expected share of picks %.0f%%%s\n",
                  h->hot_per_layer(), h->device(),
                  static_cast<double>(h->resident_bytes()) / (1 << 30),
-                 100.0 * h->expected_share());
+                 100.0 * h->expected_share(),
+                 free_main ? ", main-device copies freed" : "");
   }
   return m;
 }

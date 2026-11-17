@@ -1934,6 +1934,22 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
                l.shexp_down.type == GgmlType::kQ8_0;
       }))
     return true;
+  // GUFO_DECODE_OVERLAP=0/1 skips the calibration. Layers whose hot experts
+  // live on the expert helper cannot run before it is attached: they are left
+  // out, and with too few left the calibration is skipped as well.
+  if (const char* v = std::getenv("GUFO_DECODE_OVERLAP");
+      v != nullptr && v[0] != '\0') {
+    decode_overlap_ = std::atoi(v) != 0;
+    return true;
+  }
+  std::vector<const DeviceLayer*> usable;
+  for (const auto& l : layers)
+    if (!l.cold_only)
+      usable.push_back(&l);
+  if (usable.size() < 4) {
+    decode_overlap_ = true;
+    return true;
+  }
   // One decode row through every layer: the weights stream from memory as
   // they do in decode instead of being reread from cache.
   std::vector<float> row(config().hidden_size);
@@ -1956,7 +1972,7 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
     for (int layout = 0; layout < 2; ++layout) {
       decode_overlap_ = layout == 1;
       const auto start = std::chrono::steady_clock::now();
-      for (const auto& l : layers) {
+      for (const DeviceLayer* l : usable) {
         // In decode the HC mixer rewrites each layer's MoE input, which
         // invalidates the converted-input caches. Clear them here too, so
         // every layer converts its input instead of reusing the previous
@@ -1964,7 +1980,7 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
         DropReadyQ8();
         q8t_src_ = nullptr;
         half_src_ = nullptr;
-        if (!Moe(l, s_.mixed, s_.block_out, 1, error_msg))
+        if (!Moe(*l, s_.mixed, s_.block_out, 1, error_msg))
           return false;
       }
       if (!Check(hipStreamSynchronize(stream_), "overlap calibration",
@@ -1980,6 +1996,12 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
   // A tie keeps the serial layout. The layouts' outputs are identical, so
   // either choice changes only speed.
   decode_overlap_ = best[1] < best[0];
+  if (std::getenv("GUFO_DECODE_OVERLAP_REPORT") != nullptr)
+    std::fprintf(
+        stderr,
+        "decode overlap calibration: %s (serial %.2f ms, overlapped %.2f ms)\n",
+        decode_overlap_ ? "overlapped" : "serial", best[0] * 1e3,
+        best[1] * 1e3);
   return true;
 }
 
@@ -2885,7 +2907,7 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
   }
   // The helper's hot-expert counts arrived with the same event: queue its
   // side of this layer now.
-  if (helper_layer_ >= 0 && helper_pass_.wide &&
+  if (helper_layer_ >= 0 && helper_layer_wide_ &&
       !helper_->LaunchWide(static_cast<std::uint32_t>(helper_layer_), n_tokens,
                            error_msg)) {
     return false;
@@ -4118,13 +4140,11 @@ void Executor::ProfReport(std::uint32_t rows) const {
 
 int Executor::HelperWideLayer(const DeviceLayer& l, std::uint32_t rows,
                               bool last_only) const {
-  if (!helper_ || !helper_pass_.wide || helper_pass_.rows != rows ||
-      !prefill_phase || last_only || !WidePrefill(rows) ||
-      !WmmaExperts(l, rows))
+  if (!helper_ || helper_->wide_rows() == 0 || rows > helper_->wide_rows() ||
+      !prefill_phase || last_only || !WmmaExperts(l, rows))
     return -1;
   const auto layer = static_cast<std::size_t>(&l - model_->layers().data());
-  if (layer >= config().num_layers || layer < helper_pass_.lo ||
-      layer >= helper_pass_.hi || !helper_->ServesWide(layer))
+  if (layer >= config().num_layers || !helper_->ServesWide(layer))
     return -1;
   return static_cast<int>(layer);
 }
@@ -4147,6 +4167,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   // out of the routing before the expert counts are taken, so the tile map
   // and every launch below cover only the experts this device keeps.
   helper_layer_ = -1;
+  helper_layer_wide_ = false;
   if (const int layer = HelperWideLayer(l, n_tokens, last_only); layer >= 0) {
     {
       if (!(half_src_ == x && half_rows_ == n_tokens &&
@@ -4163,6 +4184,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                         static_cast<const __half*>(s_.x_half), s_.ids,
                         s_.weights, n_tokens, stream_);
       helper_layer_ = layer;
+      helper_layer_wide_ = true;
       ++helper_posts_;
     }
   }
@@ -4270,7 +4292,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   // (which computes its hot experts meanwhile) and mask them out of this
   // device's own expert launches. Decode-sized passes only.
   if (helper_ && !helper_pass_.wide && helper_pass_.rows == n_tokens &&
-      !prefill_phase && !last_only) {
+      !prefill_phase && !last_only && helper_layer_ < 0) {
     const auto layer = static_cast<std::size_t>(&l - model_->layers().data());
     if (layer < c.num_layers && layer >= helper_pass_.lo &&
         layer < helper_pass_.hi && helper_->Serves(layer, n_tokens)) {
@@ -4279,6 +4301,12 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
       helper_layer_ = static_cast<int>(layer);
       ++helper_posts_;
     }
+  }
+  if (l.cold_only && helper_layer_ < 0) {
+    AssignError(error_msg,
+                "this layer's hot experts live on the other device and this "
+                "pass has no route to it");
+    return false;
   }
   // Restore the launch stream and publish any queued side work even when a
   // shared-expert launch throws. The join guard runs after this scope unwinds.
@@ -4545,7 +4573,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   }
   if (helper_layer_ >= 0) {
     // The helper's weighted sums for the experts masked above.
-    if (helper_pass_.wide)
+    if (helper_layer_wide_)
       helper_->WaitAddWide(static_cast<std::uint32_t>(helper_layer_), out,
                            n_tokens, stream_);
     else
@@ -5207,6 +5235,12 @@ bool Executor::ForwardStage(Session& session,
     return false;
   }
   ProfReport(n);
+  if (helper_wide) {
+    // Whatever nested decode rounds did to helper_pass_, this prefill's
+    // layers have all been waited on: report a timeout now.
+    if (!(helper_->Synchronize(error_msg) && helper_->CheckFault(error_msg)))
+      return false;
+  }
   if (npu_ok_at_start && NpuPassFailed(error_msg)) {
     return false;
   }

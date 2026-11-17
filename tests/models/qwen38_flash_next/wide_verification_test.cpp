@@ -663,7 +663,8 @@ int WideChecks(const Executor& exec) {
 /// give the logits, the draft proposals and the rollbacks of the unsplit
 /// executor to within float rounding: the residual rows only cross pinned
 /// host memory.
-int SplitChecks(const Executor& whole, const Executor& split) {
+int SplitChecks(const Executor& whole, const Executor& split,
+                double tolerance = 3e-2) {
   const auto vocab = whole.config().vocab_size;
   std::string error;
   int failures = 0;
@@ -695,7 +696,7 @@ int SplitChecks(const Executor& whole, const Executor& split) {
       token_ok = last[static_cast<std::size_t>(top)] - second <= 2 * worst ||
                  top == Argmax(b.subspan(b.size() - vocab));
     }
-    const bool same = ok && worst <= 3e-2 * scale && token_ok;
+    const bool same = ok && worst <= tolerance * scale && token_ok;
     std::cout << "split " << what << ": max diff " << worst << " of " << scale
               << (same ? " ok" : " DIFFER") << '\n';
     failures += !same;
@@ -945,7 +946,12 @@ int main(int argc, char** argv) {
           rocm::ExpertHelper::Create(*helped_model, helper_options, &error);
       if (!helper || !helped->SetExpertHelper(std::move(helper), &error))
         Throw("expert helper", error);
-      int failures = SplitChecks(*exec, *helped);
+      // The expert split adds the helper's partial sum of a token's ten expert
+      // slots to the main device's (a different float association than one
+      // sum); the int8 activations of the next layers turn that into
+      // differences of up to ~3% in the logits after rollbacks (measured),
+      // so the bound is 5% here; the greedy token must still agree.
+      int failures = SplitChecks(*exec, *helped, 5e-2);
       auto launches = helped->expert_helper()->launches();
       std::cout << "expert helper passes: " << launches << '\n';
       if (launches == 0)
@@ -964,7 +970,7 @@ int main(int argc, char** argv) {
       std::cout << "re-ranked: " << swapped << " experts swapped\n";
       if (swapped <= 0)
         throw std::runtime_error("re-ranking swapped nothing: " + error);
-      failures += SplitChecks(*exec, *helped);
+      failures += SplitChecks(*exec, *helped, 5e-2);
       if (helped->expert_helper()->launches() <= launches)
         throw std::runtime_error("the helper did not run after re-ranking");
       return failures;
