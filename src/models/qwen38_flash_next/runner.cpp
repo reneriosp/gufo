@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <typeinfo>
@@ -297,7 +298,8 @@ public:
           use_mtp_, max_context_, max_draft_tokens_,
           model_->DecodeConcurrency(),
           models::qwen38_flash_next::RopePositionPolicy(
-              model_->config().rope_scaling));
+              model_->config().rope_scaling),
+          model_->AdapterIdentity());
     } else {
       component_identity_ = QwenFlashNextProcessIdentity(
           model_.get(), max_context_, use_mtp_, max_draft_tokens_,
@@ -1054,12 +1056,23 @@ std::shared_ptr<ext::TextModelRunner> CreateQwenFlashNextTextRunner(
           .decode_concurrency =
               DecodeConcurrencyForSessions(options.session_count),
           .rope_scaling = rope_scaling,
+          .abliteration_path =
+              std::getenv("GUFO_LORA") != nullptr ? std::getenv("GUFO_LORA")
+                                                  : std::string{},
+          .abliteration_scale =
+              std::getenv("GUFO_LORA_SCALE") != nullptr
+                  ? std::strtof(std::getenv("GUFO_LORA_SCALE"), nullptr)
+                  : 1.0F,
       },
       &load_error);
   if (!model) {
     if (error)
       *error = "Failed to load Flash-Next model: " + load_error;
     return nullptr;
+  }
+  if (!model->AdapterSummary().empty()) {
+    gufo::server::Logger::Info(
+        "loader", "event=abliteration " + model->AdapterSummary());
   }
   try {
     models::qwen::vision::PrepareForServing(model->VisionEncoder());

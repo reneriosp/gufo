@@ -85,6 +85,9 @@
 #   IMAGE        container image                                          default localhost/gufo-fork-build
 #   NAME         container name; only this exact name is ever replaced or stopped    default gufo-port
 #   PORT         host port, bound to 127.0.0.1 only                       default 8080
+#   LORA         abliteration LoRA (a rank-1 GGUF adapter, see src/models/qwen38_flash_next/abliteration.hpp), mounted read-only; the
+#                server checks it against the model at load and refuses one it cannot apply exactly. Default: none.
+#   LORA_SCALE   strength of the removal, 1 = complete (default 1); below 1 removes only that fraction of the direction
 #   GPU_DEVICE   HIP device index to use (default: detected from KFD for the --gpu choice); "all" leaves HIP's own order
 #   VISION_GPU   r9700 = with --gpu igpu, run the image (vision) encoder on the R9700 while the language model stays on
 #                the iGPU: one server using both cards. Default same (the encoder shares the model's card).
@@ -398,6 +401,11 @@ busy=$(cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null | sort -n | 
 set -- podman run --name "$NAME" --device /dev/kfd --device /dev/dri --group-add keep-groups \
   --ulimit memlock=-1 -p "127.0.0.1:$PORT:8080" -v "$GUFO_BUILD":/g:ro,Z -v "$MODEL_DIR":/models:ro
 [ -n "$CACHE_DISK_DIR" ] && set -- "$@" -v "$CACHE_DISK_DIR":/cachedisk:Z
+if [ -n "${LORA:-}" ]; then
+  [ -f "$LORA" ] || { echo "LORA: no such file: $LORA" >&2; exit 1; }
+  set -- "$@" -v "$LORA":/lora/adapter.gguf:ro -e GUFO_LORA=/lora/adapter.gguf -e "GUFO_LORA_SCALE=${LORA_SCALE:-1}"
+  echo "abliteration adapter: $LORA (scale ${LORA_SCALE:-1})" >&2
+fi
 # More than one GPU: the HIP index of a card changes when a card is added (the R9700 became device 0 and the iGPU
 # device 1). Find the wanted card by its KFD gfx_target_version (gfx1151 = 110501, gfx1201 = 120001); HIP numbers
 # the GPU nodes in KFD order. GPU_DEVICE: empty = detect; a number = that HIP device; "all" = leave HIP's own order.

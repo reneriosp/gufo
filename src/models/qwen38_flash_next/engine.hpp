@@ -57,6 +57,11 @@ struct ModelOptions {
   /// artifact's own setting, which is always off: no GGUF metadata key sets
   /// it today.
   std::optional<RopeScaling> rope_scaling{};
+  /// Optional abliteration LoRA (a rank-1 GGUF adapter applied as a projection
+  /// of one direction out of the block outputs, see abliteration.hpp). Empty
+  /// loads none. `abliteration_scale` 1 removes the direction completely.
+  std::string abliteration_path;
+  float abliteration_scale = 1.0F;
 };
 
 class Session;
@@ -94,6 +99,16 @@ public:
   /// as Q8_0 (see `ExpandedQ8_0Tensors`). The official MTP sidecar ships its
   /// inject as Q8_0, so the draft block is not counted.
   [[nodiscard]] std::size_t ExpandedQ8_0Tensors() const noexcept;
+  /// Part of the cache identity: empty without an adapter, else the adapter's
+  /// digest and strength. A cached state made with another adapter (or none)
+  /// must never be reused.
+  [[nodiscard]] const std::string& AdapterIdentity() const noexcept {
+    return adapter_identity_;
+  }
+  /// One log line describing the loaded adapter (empty without one).
+  [[nodiscard]] const std::string& AdapterSummary() const noexcept {
+    return adapter_summary_;
+  }
   [[nodiscard]] std::uint32_t DecodeConcurrency() const noexcept {
     return options_.decode_concurrency;
   }
@@ -132,6 +147,8 @@ private:
   std::unique_ptr<rocm::DeviceModel> device_;
   /// Layer split: the layers, head and draft block on the second device.
   std::unique_ptr<rocm::DeviceModel> back_device_;
+  std::string adapter_identity_;
+  std::string adapter_summary_;
   std::unique_ptr<rocm::Executor> executor_;
   std::shared_ptr<qwen::vision::Encoder> vision_;
   MtpBatchController batch_policy_;

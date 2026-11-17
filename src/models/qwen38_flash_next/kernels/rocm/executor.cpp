@@ -3039,6 +3039,36 @@ bool Executor::FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const {
          m.up.cols == c.hc_low_rank;
 }
 
+void Executor::ProjectMixerOutput(std::uint32_t layer, float* y,
+                                  std::uint32_t rows) const {
+  const auto* a = model_->abliteration();
+  if (a != nullptr && a->mixer_layers[layer] != 0)
+    ProjectDirection(y, a->direction, a->scale, rows, config().hidden_size,
+                     stream_);
+}
+
+void Executor::ProjectFfnOutput(std::uint32_t layer, float* y,
+                                std::uint32_t rows) const {
+  const auto* a = model_->abliteration();
+  if (a != nullptr && a->ffn_layers[layer] != 0)
+    ProjectDirection(y, a->direction, a->scale, rows, config().hidden_size,
+                     stream_);
+}
+
+void Executor::ProjectEmbeddings(float* res, std::uint32_t tokens) const {
+  const auto* a = model_->abliteration();
+  if (a != nullptr && a->embedding)
+    ProjectDirection(res, a->direction, a->scale, tokens * config().hc_count,
+                     config().hidden_size, stream_);
+}
+
+void Executor::ProjectPleValue(float* y, std::uint32_t rows) const {
+  const auto* a = model_->abliteration();
+  if (a != nullptr && a->ple_value)
+    ProjectDirection(y, a->direction, a->scale, rows, config().hidden_size,
+                     stream_);
+}
+
 void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                        const float* inject_w, const DeviceMixer* next) const {
   const Config& c = config();
@@ -3492,6 +3522,7 @@ bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
       !Dense(l.ple_value, emb, s_.ple_value, error_msg)) {
     return false;
   }
+  ProjectPleValue(s_.ple_value, n);
   RmsNormRows(s_.ple_key, l.ple_norm_key.f32(), s_.ple_key, n, hc_dim,
               c.hc_count, c.rms_eps, stream_);
   RmsNormRows(res, l.ple_norm_query.f32(), s_.ple_query, n, hc_dim, c.hc_count,
@@ -4406,7 +4437,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   if (wmma_experts) {
     // The combine that follows folds this epilogue into its own pass when
     // it takes the F16 route (Combine); otherwise it runs here.
-    moe_pending_ = out == s_.block_out;
+    moe_pending_ = out == s_.block_out && !Projecting();
     if (!moe_pending_) {
       MoeEpilogueVec4F16(reinterpret_cast<const __half*>(s_.down_e), s_.weights,
                          s_.shexp_out, s_.router + c.num_experts,
@@ -5269,6 +5300,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       EmbedTokens(model_->token_embd().data,
                   SmallType(model_->token_embd().type), s_.tokens, s_.res, n,
                   c.hidden_size, c.hc_count, stream_);
+      // The adapter changes the token rows, not the vision embeddings.
+      ProjectEmbeddings(s_.res, n);
       session.vision_input_.Inject(s_.res, start_pos, n, c.hidden_size,
                                    c.hc_count, stream_);
     } else if (!CopyPinned(
@@ -5370,7 +5403,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                              ? (n - needed) / 128 * 128
                              : 0U;
     const auto finish = [&](std::uint32_t rows) {
-      defer_residual_ = WmmaExperts(l, rows);
+      defer_residual_ = !Projecting() && WmmaExperts(l, rows);
       // The wide FFN reads the mix only through its F16 rows (router, routed
       // experts) and tiled Q8 rows (shared expert).
       const bool no_f32 = prefill_phase && defer_residual_ &&
@@ -5378,12 +5411,14 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                           l.router.type == GgmlType::kF16 &&
                           l.shexp_gate.type == GgmlType::kQ8_0 &&
                           l.shexp_up.type == GgmlType::kQ8_0;
+      ProjectMixerOutput(il, s_.block_out, rows);
       Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn),
               &l.hc_ffn);
       if (!HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, rows, error_msg,
                  false, no_f32) ||
           !Moe(l, s_.mixed, s_.block_out, rows, error_msg))
         return false;
+      ProjectFfnOutput(il, s_.block_out, rows);
       // The next layer's mixer follows in this pass (without a PLE step:
       // next_norm is null before a PLE layer).
       check_step("moe", il);

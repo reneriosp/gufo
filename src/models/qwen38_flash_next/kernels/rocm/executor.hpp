@@ -1202,6 +1202,18 @@ private:
   /// The model geometry allows the wide mixer route (see Combine).
   bool wide_mixer_{false};
   /// Set by Moe when its epilogue is left for the combine that follows.
+  /// Abliteration adapter (see abliteration.hpp): the adapted block outputs and
+  /// embedding rows have one direction removed before anything reads them. An
+  /// adapter turns off the deferred residual update and the deferred MoE
+  /// epilogue, which would leave a block output unmaterialized.
+  [[nodiscard]] bool Projecting() const noexcept {
+    return model_->abliteration() != nullptr;
+  }
+  void ProjectMixerOutput(std::uint32_t layer, float* y,
+                          std::uint32_t rows) const;
+  void ProjectFfnOutput(std::uint32_t layer, float* y, std::uint32_t rows) const;
+  void ProjectEmbeddings(float* res, std::uint32_t tokens) const;
+  void ProjectPleValue(float* y, std::uint32_t rows) const;
   mutable bool moe_pending_{false};
   /// Expert split: the device that computes the hot experts, and the pass in
   /// flight (rows and layers [lo, hi) it serves; rows 0 = none).

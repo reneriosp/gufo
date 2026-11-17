@@ -7237,6 +7237,37 @@ void HcApplyDeferred(float* res, const float* block_out, const float* w,
                      stream, res, block_out, w, hidden);
 }
 
+/// y[row] -= scale * r * (r . y[row]) for each row of `hidden` floats, r a
+/// unit vector: the removal of one direction (see abliteration.hpp). One block
+/// per row; the dot product reduces in a fixed order, so the result does not
+/// depend on how many rows share the launch.
+__global__ void ProjectDirectionKernel(float* y, const float* r, float scale,
+                                       std::uint32_t hidden) {
+  __shared__ float partial[kThreads];
+  float* row = y + static_cast<std::size_t>(blockIdx.x) * hidden;
+  float acc = 0.0F;
+  for (std::uint32_t i = threadIdx.x; i < hidden; i += kThreads)
+    acc = __fmaf_rn(row[i], r[i], acc);
+  partial[threadIdx.x] = acc;
+  __syncthreads();
+  for (std::uint32_t half = kThreads / 2; half > 0; half >>= 1) {
+    if (threadIdx.x < half)
+      partial[threadIdx.x] += partial[threadIdx.x + half];
+    __syncthreads();
+  }
+  const float dot = scale * partial[0];
+  for (std::uint32_t i = threadIdx.x; i < hidden; i += kThreads)
+    row[i] = __fmaf_rn(-dot, r[i], row[i]);
+}
+
+void ProjectDirection(float* y, const float* r, float scale, std::uint32_t rows,
+                      std::uint32_t hidden, hipStream_t stream) {
+  if (rows == 0)
+    return;
+  hipLaunchKernelGGL(ProjectDirectionKernel, dim3(rows), dim3(kThreads), 0,
+                     stream, y, r, scale, hidden);
+}
+
 bool HcCombineF16(float* res, const float* block_out, const float* inject,
                   std::uint32_t inject_parts, const float* gamma, __half* xn,
                   void* xn_q8, std::uint32_t n_tokens, std::uint32_t hidden,
