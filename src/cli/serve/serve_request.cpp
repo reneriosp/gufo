@@ -97,6 +97,7 @@ server::TextServeConfig TextOf(const GufoCliServeLlm& options) {
   Set(options.cache_disk_staging_bytes, &text.cache_disk_staging_bytes);
   text.log_progress = options.log_progress;
   text.trace_path = Native(options.trace_path);
+  text.fork_env = Native(options.fork_env);
   // As `gufo --version` prints it; CMake defines both for this target.
   text.served_version = GUFO_RELEASE_VERSION " (" GUFO_REVISION ")";
   return text;

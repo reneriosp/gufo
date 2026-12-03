@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "gufo/ext/registry.hpp"
+#include "src/platform/os/env.hpp"
 #include "src/runtime/embedding_cache_settings.hpp"
 #include "src/runtime/logging/logging.hpp"
 #include "src/runtime/logging/trace.hpp"
@@ -106,6 +107,19 @@ std::optional<ReasoningOptions> ResolveReasoningDefaults(
   return options;
 }
 
+/// Puts the fork's option assignments (`NAME=VALUE` lines the command line
+/// parser checked) into the environment, where the engine reads them: a flag
+/// overrides a variable already set.
+void ApplyForkEnvironment(std::string_view lines) {
+  while (!lines.empty()) {
+    const auto end = lines.find('\n');
+    const auto line = lines.substr(0, end);
+    lines.remove_prefix(end == std::string_view::npos ? lines.size() : end + 1);
+    if (const auto equals = line.find('='); equals != std::string_view::npos)
+      (void)platform::SetEnv(line.substr(0, equals), line.substr(equals + 1));
+  }
+}
+
 }  // namespace
 
 std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
@@ -113,6 +127,7 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
   if (!context.PrepareServerOptions("llm")) {
     return ServeResult{.exit_code = 2};
   }
+  ApplyForkEnvironment(config.fork_env);
   // Every text runner declares a scheduling profile and the host splits
   // prompt passes beside decoders by layers.
   if (config.prefill_chunk_given) {

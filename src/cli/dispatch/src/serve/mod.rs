@@ -6,6 +6,7 @@
 
 mod decision;
 mod embedding;
+mod fork_options;
 mod image;
 mod rerank;
 mod speech;

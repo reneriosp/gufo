@@ -9,6 +9,8 @@ use crate::parser::{self, Kind, Parsed, Parser};
 use crate::provider::Declared;
 use crate::sampling::{GufoCliSampling, Sampling, SamplingOptions};
 
+use super::fork_options;
+
 /// Options left unset keep the C++ defaults; without
 /// `max_pending_requests_per_client`, the host uses `max_pending_requests`.
 /// Sampling options that are set are the ones the command line supplied.
@@ -53,6 +55,9 @@ pub struct GufoCliServeLlm {
     pub cache_disk_staging_bytes: GufoCliUnsigned,
     pub log_progress: bool,
     pub trace_path: GufoCliBytes,
+    /// `NAME=VALUE` lines of the fork's options (`fork_options`), applied to the
+    /// environment before the model loads.
+    pub fork_env: GufoCliBytes,
 }
 
 /// The parsed options; `None` keeps the default.
@@ -90,6 +95,7 @@ pub(crate) struct Config {
     pub cache_disk_staging_bytes: Option<u64>,
     pub log_progress: bool,
     pub trace_path: Vec<u8>,
+    pub fork_env: Vec<u8>,
 }
 
 /// The arrays a `GufoCliServeLlm` points into.
@@ -136,6 +142,7 @@ impl Config {
             cache_disk_staging_bytes: unsigned(self.cache_disk_staging_bytes),
             log_progress: self.log_progress,
             trace_path: bytes(&self.trace_path),
+            fork_env: bytes(&self.fork_env),
         };
         (config, Ffi { _names: names })
     }
@@ -180,6 +187,8 @@ pub(crate) struct Options {
     cache_disk_staging_bytes: usize,
     log_progress: usize,
     trace: usize,
+    /// The indexes of `fork_options::OPTIONS`, in order.
+    fork: Vec<usize>,
 }
 
 impl Command for Options {
@@ -429,6 +438,7 @@ snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8
             Kind::Flag,
         );
         let trace = add(b"", b"--trace", b"PATH", TRACE_HELP, b"Logging", Kind::Bytes);
+        let fork = fork_options::register(&mut add);
         Self {
             parser,
             model,
@@ -463,6 +473,7 @@ snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8
             cache_disk_staging_bytes,
             log_progress,
             trace,
+            fork,
         }
     }
     fn parser(&mut self) -> &mut Parser {
@@ -515,6 +526,7 @@ impl Options {
             cache_disk_staging_bytes: parsed.unsigned(self.cache_disk_staging_bytes),
             log_progress: parsed.flag(self.log_progress),
             trace_path: bytes(self.trace),
+            fork_env: fork_options::assignments(&self.fork, parsed),
         }
     }
 }
@@ -527,6 +539,7 @@ pub(crate) fn parse(
     let mut options = Options::new(b"llm");
     let mut names = ServedNames::default();
     let (names_index, cache_ram_index) = (options.names, options.cache_ram);
+    let fork_indexes = options.fork.clone();
     let parsed = parse_modality(
         &mut options.parser,
         true,
@@ -538,6 +551,8 @@ pub(crate) fn parse(
                 names.add(value)
             } else if index == cache_ram_index {
                 check_cache_ram(value)
+            } else if let Some(position) = fork_indexes.iter().position(|&i| i == index) {
+                fork_options::check(position, value)
             } else {
                 Ok(())
             }

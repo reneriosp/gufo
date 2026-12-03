@@ -37,6 +37,40 @@ fn text_options_keep_defaults_unless_given() {
     assert_eq!(config.max_pending_requests_per_client, None);
 }
 
+#[test]
+fn fork_options_become_environment_assignments() {
+    let (_, _, config) = text::parse(
+        &args(&[
+            "--paged-kv-preempt",
+            "on",
+            "--paged-kv-spill=off",
+            "--paged-kv-idle-spill-s",
+            "60",
+            "--vision-cache-ram-bytes=0",
+        ]),
+        &[],
+        &float,
+    )
+    .unwrap()
+    .unwrap();
+    // In the table's order; an option not given adds nothing.
+    assert_eq!(
+        String::from_utf8(config.fork_env).unwrap(),
+        "GUFO_PAGED_KV_SPILL=0\nGUFO_PAGED_KV_IDLE_SPILL_S=60\nGUFO_PAGED_KV_PREEMPT=1\n\
+         GUFO_VISION_CACHE_RAM_BYTES=0\n"
+    );
+    let (_, _, config) = text::parse(&args(&[]), &[], &float).unwrap().unwrap();
+    assert!(config.fork_env.is_empty());
+    assert_eq!(
+        error(text::parse(&args(&["--paged-kv-preempt", "maybe"]), &[], &float)),
+        "--paged-kv-preempt must be on or off"
+    );
+    assert_eq!(
+        error(text::parse(&args(&["--paged-kv-idle-spill-s", "-1"]), &[], &float)),
+        "--paged-kv-idle-spill-s must be a non-negative integer"
+    );
+}
+
 /// The first line of clap's message, after `error: `.
 fn error<T>(result: Result<T, Vec<u8>>) -> String {
     let text = String::from_utf8(result.err().unwrap()).unwrap();

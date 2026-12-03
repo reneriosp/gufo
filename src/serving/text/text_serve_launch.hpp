@@ -53,6 +53,9 @@ struct TextServeConfig {
   bool log_progress = false;
   bool enable_yarn = false;
   std::string trace_path;
+  /// `NAME=VALUE` lines of the fork's options, put into the environment before
+  /// the model loads (the settings the flags and the variables share).
+  std::string fork_env;
   /// Deprecated options given on the command line; each is logged and
   /// ignored.
   bool prefill_chunk_given = false;

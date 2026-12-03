@@ -253,6 +253,7 @@ typedef struct GufoCliServeLlm {
   GufoCliUnsigned cache_disk_staging_bytes;
   bool log_progress;
   GufoCliBytes trace_path;
+  GufoCliBytes fork_env;
 } GufoCliServeLlm;
 
 /* `gufo serve video`; without `manifest`, the pinned source manifest. */
