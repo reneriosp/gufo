@@ -584,6 +584,7 @@ HttpResponse StreamingResponse(
   const auto markup = SelectGenerationMarkup(generation->ToolDialectId());
   const auto reasoning = generation->ReasoningDelimiters();
   auto stream_log = std::make_shared<HttpResponse::StreamLog>();
+  auto keepalive = QueueKeepalive(generation);
   return {
       .status = 200,
       .reason = "OK",
@@ -750,6 +751,7 @@ HttpResponse StreamingResponse(
           },
       .stream_log = std::move(stream_log),
       .defer_stream_headers = !request.chat.return_progress,
+      .keepalive_comment = std::move(keepalive),
   };
 }
 
@@ -996,7 +998,8 @@ HttpResponse CreateCompatibilityResponse(
                   (void)run(writer);
                 },
             .stream_log = std::move(stream_log),
-            .defer_stream_headers = !chat.return_progress};
+            .defer_stream_headers = !chat.return_progress,
+            .keepalive_comment = QueueKeepalive(generation)};
   }
   auto body = run({});
   return {.status = 200,
