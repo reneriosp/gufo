@@ -21,7 +21,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/crypto/sha256.hpp"
+#include "src/platform/crypto/sha256.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/npu_platform.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/npu_xrt_runtime.hpp"
 

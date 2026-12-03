@@ -12,6 +12,7 @@ benchmark/tuning executables; Python tools run from this source tree.
 | `prof/` | rocprofv3 capture, stage summaries, and ISA inspection |
 | `serving/` | HTTP serving benchmarks |
 | `ds4/` | DeepSeek-specific validation and experiments |
+| `expert_stream/` | Offline replay of the experimental expert store's routing traces |
 | `qwen27b/` | Qwen27B/DFlash2 kernels, reference checks, and vision validation |
 | `qwen-flash/` | Flash-Next projection and MoE microbenchmarks |
 | `h3/` | MiniMax inventory and quality-artifact commands |
@@ -87,3 +88,6 @@ post-norm last-layer states for `qwen_text_hidden_states_test`, which checks
 `--device cuda --dtype bfloat16` loads the checkpoint onto the GPU instead of
 host RAM (needs `accelerate`). See
 `docs/internal/models/qwen3.8-27b/BENCHMARKS.md` and its quality report for commands and evidence.
+`models/inkling2/convert_dflash2.py` converts incoai's Inkling 2 Mini DFlash2
+drafter (safetensors) to a BF16 GGUF for `llama-quantize ... Q4_K_M`; see
+`docs/models/inkling-2-mini.md`.

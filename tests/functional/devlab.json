@@ -190,6 +190,82 @@
         "text_encoder/model.safetensors.index.json",
         "vae/diffusion_pytorch_model.safetensors"
       ]
+    },
+    "flash-next-dflash2": {
+      "repo": "incoai/Qwen3.8-Flash-Next-DFlash2-GGUF",
+      "revision": "4f5a39be8f0a9e9a573ac9824251830a8f4096d9",
+      "patterns": [
+        "Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf"
+      ],
+      "required": [
+        "Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf"
+      ]
+    },
+    "inkling2": {
+      "repo": "unsloth/Inkling-2-Mini-GGUF",
+      "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+      "patterns": [
+        "Inkling-2-Mini-UD-Q4_K_XL.gguf",
+        "mmproj-BF16.gguf"
+      ],
+      "required": [
+        "Inkling-2-Mini-UD-Q4_K_XL.gguf",
+        "mmproj-BF16.gguf"
+      ]
+    },
+    "inkling2-dflash2": {
+      "repo": "gufo-org/Inkling-2-Mini-DFlash2-GGUF",
+      "revision": "96e03104870e60b3ac1220ed24150bba9c4eb5a6",
+      "patterns": [
+        "Inkling-2-Mini-DFlash2-Q4_K_M.gguf"
+      ],
+      "required": [
+        "Inkling-2-Mini-DFlash2-Q4_K_M.gguf"
+      ]
+    },
+    "loom-qwen35-2b": {
+      "repo": "loom-fun/unsloth-Qwen3.5-2B-loom",
+      "revision": "0cda97057e7ddadb7e472c665a9b6de5c828b411",
+      "patterns": [
+        "*.json",
+        "*.lock",
+        "*.loom",
+        "program/*",
+        "gen/*"
+      ],
+      "required": [
+        "model.json",
+        "llm_config.json",
+        "tokenizer.json"
+      ]
+    },
+    "loom-qwen35-2b-gguf": {
+      "repo": "unsloth/Qwen3.5-2B-GGUF",
+      "revision": "f6d5376be1edb4d416d56da11e5397a961aca8ae",
+      "patterns": [
+        "Qwen3.5-2B-Q4_K_M.gguf",
+        "mmproj-F16.gguf"
+      ],
+      "required": [
+        "Qwen3.5-2B-Q4_K_M.gguf",
+        "mmproj-F16.gguf"
+      ]
+    },
+    "reranker": {
+      "repo": "Qwen/Qwen3-Reranker-0.6B",
+      "revision": "e61197ed45024b0ed8a2d74b80b4d909f1255473",
+      "patterns": [
+        "*.json",
+        "*.safetensors",
+        "*.txt",
+        "*.jinja"
+      ],
+      "required": [
+        "config.json",
+        "model.safetensors",
+        "tokenizer.json",
+        "chat_template.jinja"
+      ]
     }
   },
   "models": {
@@ -199,10 +275,10 @@
       "asset": "flash-next",
       "target": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
       "projector": "mmproj-BF16.gguf",
-      "draft_asset": "flash-next",
-      "draft": "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
-      "draft_option": "--mtp-model",
-      "mode": "mtp",
+      "draft_asset": "flash-next-dflash2",
+      "draft": "Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf",
+      "draft_option": "--dflash-model",
+      "mode": "dflash2",
       "sampling": "qwen38"
     },
     "qwen27-q4": {
@@ -215,7 +291,31 @@
       "draft": "Qwen3.8-27B-DFlash2-Q4_K_M.gguf",
       "draft_option": "--dflash-model",
       "mode": "dflash2",
-      "sampling": "qwen38"
+      "sampling": "qwen38",
+      "cache_disk_bytes": 25769803776,
+      "suites": [
+        "logprobs",
+        "discovery",
+        "stops",
+        "conversation",
+        "image-inputs",
+        "structured",
+        "tool-streaming",
+        "tools",
+        "sampling-defaults",
+        "batch",
+        "long-context",
+        "state-edges",
+        "prefill-scheduling",
+        "cache-edits",
+        "cache-growth",
+        "cache-depth",
+        "cache-rotation",
+        "cache-concurrency",
+        "cache-shared-prefix",
+        "cache-bridge",
+        "cache"
+      ]
     },
     "deepseek4": {
       "title": "DeepSeek V4 Flash",
@@ -227,24 +327,48 @@
       "draft_option": "--dspark-model",
       "mode": "dspark",
       "sampling": "deepseek4",
+      "ctest": {
+        "labels": [
+          "ds4"
+        ],
+        "rules": [
+          "private-deepseek",
+          "gpu-test-bundles"
+        ],
+        "environment": {
+          "GUFO_DEEPSEEK_V4_FLASH_MODEL": "target",
+          "GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL": "draft"
+        }
+      },
+      "settings": {
+        "cache-pressure": {
+          "cache_ram_bytes": 1073741824
+        }
+      },
       "suites": [
         "logprobs",
-        "responses-logprobs",
         "discovery",
-        "openai-count-tokens",
-        "messages-count-tokens",
+        "messages-image-counts",
         "responses",
         "stops",
         "conversation",
         "structured",
         "tool-streaming",
+        "reasoning-separator",
+        "reasoning-budget",
         "tools",
+        "tool-native-schemas",
         "sampling-defaults",
-        "sampling-ranges",
         "batch",
         "state-edges",
+        "prefill-scheduling",
+        "cache-edits",
+        "cache-depth",
+        "cache-bridge",
+        "system-injection",
         "cache"
-      ]
+      ],
+      "max_jobs": 1
     },
     "embedding-gemma2": {
       "title": "EmbeddingGemma 2",
@@ -312,6 +436,67 @@
       "service": "tts",
       "variant": "custom",
       "npu": true
+    },
+    "inkling-2-mini": {
+      "title": "Inkling 2 Mini",
+      "category": "llm",
+      "asset": "inkling2",
+      "target": "Inkling-2-Mini-UD-Q4_K_XL.gguf",
+      "projector": "mmproj-BF16.gguf",
+      "draft_asset": "inkling2-dflash2",
+      "draft": "Inkling-2-Mini-DFlash2-Q4_K_M.gguf",
+      "draft_option": "--dflash-model",
+      "mode": "dflash2",
+      "sampling": "provider",
+      "thinking_off_reasons": true,
+      "suites": [
+        "logprobs",
+        "discovery",
+        "messages-image-counts",
+        "responses",
+        "stops",
+        "conversation",
+        "structured",
+        "tool-history",
+        "messages-tools",
+        "tool-choice-cache",
+        "tool-type-unions",
+        "tool-schema-edges",
+        "tool-parameter-order",
+        "sampling-defaults",
+        "state-edges",
+        "prefill-scheduling",
+        "long-context",
+        "cache-edits",
+        "cache-depth",
+        "cache-concurrency",
+        "cache-bridge",
+        "system-injection",
+        "cache"
+      ]
+    },
+    "loom-qwen3.5-2b": {
+      "title": "Loom Qwen3.5 2B",
+      "category": "loom",
+      "asset": "loom-qwen35-2b",
+      "checkpoint_asset": "loom-qwen35-2b-gguf"
+    },
+    "qwen3-reranker-0.6b": {
+      "title": "Qwen3-Reranker-0.6B",
+      "category": "rerank",
+      "asset": "reranker",
+      "service": "rerank",
+      "ctest": {
+        "labels": [
+          "qwen3-reranker-gpu"
+        ],
+        "rules": [
+          "rerank"
+        ],
+        "environment": {
+          "GUFO_QWEN3_RERANKER_MODEL": "asset"
+        }
+      }
     }
   },
   "rules": [
@@ -337,7 +522,10 @@
         "tests/models/minimax_h3*",
         "tools/h3/**",
         "tools/gufo/h3*",
-        "tests/cli/video*"
+        "tests/cli/video/**",
+        "tests/serving/api/video_*",
+        "tests/serving/vision/video_*",
+        "src/protocol/video_request/**"
       ],
       "owners": []
     },
@@ -385,7 +573,8 @@
         "tests/models/embedding_gemma2/**",
         "tests/fixtures/embedding_gemma2/**",
         "tools/models/embedding_gemma2/**",
-        "src/cli/serve/embedding*",
+        "src/serving/*/embedding*",
+        "src/protocol/embedding_request/**",
         "src/cli/embedding*",
         "tests/functional/embedding*"
       ],
@@ -399,9 +588,11 @@
       "priority": 20,
       "paths": [
         "src/models/qwen3_asr/**",
-        "src/cli/serve/asr*",
-        "src/cli/serve/audio_asr*",
+        "src/serving/*/asr*",
+        "src/serving/*/audio_asr*",
+        "src/serving/*/voice_*",
         "src/cli/transcribe*",
+        "src/protocol/realtime_voice/**",
         "tests/functional/asr_service.py"
       ],
       "owners": [
@@ -415,8 +606,10 @@
       "paths": [
         "src/models/qwen3_tts/**",
         "tests/models/qwen3_tts/**",
-        "src/cli/serve/tts*",
-        "src/cli/serve/audio_tts*",
+        "src/serving/*/tts*",
+        "src/serving/*/audio_tts*",
+        "src/protocol/speech_request/**",
+        "src/protocol/speech_stream/**",
         "tests/functional/tts_service.py"
       ],
       "owners": [
@@ -431,7 +624,9 @@
         "src/models/qwen_image_21/**",
         "tests/models/qwen_image_21/**",
         "tools/models/qwen_image_21/**",
-        "src/cli/serve/image*",
+        "src/serving/*/image*",
+        "src/serving/*/sdapi*",
+        "src/protocol/image_request/**",
         "tests/functional/image_service.py"
       ],
       "owners": [
@@ -442,9 +637,9 @@
       "id": "shared-audio",
       "priority": 20,
       "paths": [
-        "src/cli/serve/audio_stream*",
-        "src/cli/serve/audio_websocket*",
-        "tests/cli/audio_websocket*",
+        "src/serving/*/audio_stream*",
+        "src/serving/*/audio_websocket*",
+        "tests/serving/audio/audio_websocket*",
         "tests/functional/fixtures/audio/**"
       ],
       "owners": [
@@ -463,12 +658,12 @@
         "qwen3-tts-custom-npu"
       ],
       "paths": [
-        "src/core/npu/**",
+        "src/platform/npu/**",
         "include/gufo/ext/experimental/npu.hpp",
         "cmake/GufoNpuDesigns.cmake",
         ".devops/nix/xrt/**",
         ".devops/nix/iron/**",
-        "tests/core/npu*"
+        "tests/platform/npu/**"
       ]
     },
     {
@@ -494,38 +689,50 @@
       "priority": 30,
       "paths": [
         "src/families/qwen/text/chat_template.*",
-        "src/families/qwen/text/tokenizer.*",
-        "src/families/qwen/control_tokens/control_tokens.hpp",
         "src/families/qwen/vision/**"
       ],
       "owners": [
-        "llm"
+        "flash-next-q4",
+        "qwen27-q4"
+      ]
+    },
+    {
+      "id": "shared-qwen-tokens",
+      "priority": 30,
+      "paths": [
+        "src/families/qwen/text/tokenizer.*",
+        "src/families/qwen/control_tokens/control_tokens.hpp"
+      ],
+      "owners": [
+        "flash-next-q4",
+        "qwen27-q4",
+        "image",
+        "tts"
       ]
     },
     {
       "id": "shared-text",
       "priority": 20,
       "paths": [
-        "src/cache/**",
-        "src/core/sampling*",
-        "src/core/speculative/**",
-        "src/core/json_constraint*",
-        "src/core/json_schema*",
-        "src/core/text_sampling*",
-        "src/cli/serve/text*",
-        "src/cli/serve/component_text*",
-        "src/cli/serve/continuation*",
-        "src/cli/serve/openai*",
-        "src/cli/serve/messages*",
-        "src/cli/serve/response*",
-        "src/cli/serve/stop_sequences*",
-        "src/cli/serve/quote_tracker*",
-        "src/cli/sampling_options.hpp",
-        "src/cli/serve/sampling_request.hpp",
-        "src/cli/serve/chat*",
-        "src/cli/serve/token*",
-        "src/cli/serve/tool*",
-        "src/cli/serve/json*"
+        "src/runtime/cache/**",
+        "src/runtime/sampling/**",
+        "src/runtime/speculative/**",
+        "src/runtime/constraint/**",
+        "src/serving/*/text*",
+        "src/serving/*/component_text*",
+        "src/serving/*/continuation*",
+        "src/serving/*/openai*",
+        "src/serving/*/messages*",
+        "src/serving/*/response*",
+        "src/serving/*/stop_sequences*",
+        "src/serving/*/generation_parse*",
+        "src/serving/text/generation_parse/**",
+        "src/cli/dispatch/src/sampling.rs",
+        "src/serving/text/sampling_request.hpp",
+        "src/serving/*/chat*",
+        "src/serving/*/token*",
+        "src/serving/*/tool*",
+        "src/serving/*/json*"
       ],
       "owners": [
         "llm"
@@ -546,20 +753,19 @@
       "priority": 20,
       "paths": [
         "cmake/Checks.cmake",
-        "tests/cli/arg_parser_test.cpp",
-        "tests/cli/bench_test.cpp",
-        "tests/cli/component_text_cache_test.cpp",
-        "tests/cli/http_server_signals_test.cpp",
-        "tests/cli/http_server_test.cpp",
-        "tests/cli/http_server_test_support.hpp",
-        "tests/cli/logit_sampler_test.cpp",
-        "tests/cli/openai_chat_test.cpp",
-        "tests/cli/prompt_test.cpp",
-        "tests/cli/quote_tracker_test.cpp",
-        "tests/cli/serve_test.py",
-        "tests/cli/text_generation_scheduler_test.cpp",
-        "tests/cli/text_model_runner_test.cpp",
-        "tests/cli/trace_test.cpp"
+        "tests/cli/bench/bench_test.cpp",
+        "tests/serving/text/component_text_cache_test.cpp",
+        "tests/protocol/http_server/http_server_signals_test.cpp",
+        "tests/serving/api/http_server_test.cpp",
+        "tests/serving/api/http_server_test_support.hpp",
+        "tests/runtime/sampling/logit_sampler_test.cpp",
+        "tests/serving/text/generation_parse_*",
+        "tests/serving/api/openai_chat_test.cpp",
+        "tests/cli/prompt/prompt_test.cpp",
+        "tests/cli/serve/serve_test.py",
+        "tests/serving/text/text_generation_scheduler_test.cpp",
+        "tests/serving/text/text_model_runner_test.cpp",
+        "tests/runtime/logging/trace_test.cpp"
       ],
       "owners": []
     },
@@ -567,8 +773,10 @@
       "id": "shared-infrastructure",
       "priority": 10,
       "paths": [
-        "src/core/**",
+        "src/protocol/**",
+        "src/formats/**",
         "src/runtime/**",
+        "src/platform/**",
         "src/cli/**",
         "CMakeLists.txt",
         "CMakePresets.json",
@@ -598,7 +806,8 @@
         "tests/functional/service_phases.py",
         "tests/functional/requirements.txt",
         "tools/ci/linux_artifact.py",
-        "tools/ci/devlab_artifact.py"
+        "tools/ci/devlab_artifact.py",
+        "tools/ci/linux-checked.nix"
       ],
       "owners": [
         "llm",
@@ -609,6 +818,64 @@
         "embedding-gemma2-npu",
         "qwen3-asr-npu",
         "qwen3-tts-custom-npu"
+      ]
+    },
+    {
+      "id": "gpu-test-bundles",
+      "priority": 30,
+      "paths": [
+        "tools/ci/ctest_bundle.py",
+        "tests/support/source_path.hpp",
+        "tests/functional/devlab_run.py"
+      ],
+      "owners": [
+        "deepseek4"
+      ]
+    },
+    {
+      "id": "loom",
+      "priority": 20,
+      "paths": [
+        "src/models/loom/**",
+        ".devops/nix/hrx/loom-runtime.nix"
+      ],
+      "owners": [
+        "loom-qwen3.5-2b"
+      ]
+    },
+    {
+      "id": "private-inkling2",
+      "priority": 20,
+      "paths": [
+        "src/models/inkling2/**"
+      ],
+      "owners": [
+        "inkling-2-mini"
+      ]
+    },
+    {
+      "id": "qwen-npu",
+      "priority": 30,
+      "owners": [
+        "qwen3-asr-npu",
+        "qwen3-tts-custom-npu"
+      ],
+      "paths": [
+        "src/families/qwen/npu/**",
+        "include/gufo/ext/families/qwen/npu/**",
+        "tests/families/qwen/npu*"
+      ]
+    },
+    {
+      "id": "rerank",
+      "priority": 20,
+      "paths": [
+        "src/models/qwen3_reranker/**",
+        "src/cli/serve/rerank*",
+        "tests/functional/rerank_service.py"
+      ],
+      "owners": [
+        "qwen3-reranker-0.6b"
       ]
     }
   ]

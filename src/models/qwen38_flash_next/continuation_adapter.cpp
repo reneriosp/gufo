@@ -4,8 +4,10 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <gufo/ext/experimental/state_memory.hpp>
 #include <gufo/ext/snapshot_copy.hpp>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -89,6 +91,15 @@ hipError_t CopyToDevice(void* device, const void* source, std::size_t bytes,
   const int where = DeviceOf(device);
   if (where < 0 || where == PrimaryDevice())
     return hip::CopySnapshotToDevice(device, source, bytes, stream);
+  DeviceScope scope(where);
+  return hipMemcpy(device, source, bytes, hipMemcpyHostToDevice);
+}
+// The same through a transfer lease (copy engine where it can read the source).
+hipError_t CopyToDevice(void* device, const void* source, std::size_t bytes,
+                        hip::TransferStream& transfer) {
+  const int where = DeviceOf(device);
+  if (where < 0 || where == PrimaryDevice())
+    return hip::CopySnapshotToDevice(device, source, bytes, transfer);
   DeviceScope scope(where);
   return hipMemcpy(device, source, bytes, hipMemcpyHostToDevice);
 }
@@ -180,6 +191,16 @@ public:
   void BeforeWrite(bool draft, std::uint32_t first, std::uint32_t end,
                    std::uint32_t first_block,
                    std::uint32_t end_block) override {
+    Guard(draft, first, end, first_block, end_block, false);
+  }
+  void BeforeRewrite(bool draft, std::uint32_t first, std::uint32_t end,
+                     std::uint32_t first_block,
+                     std::uint32_t end_block) override {
+    Guard(draft, first, end, first_block, end_block, true);
+  }
+  void Guard(bool draft, std::uint32_t first, std::uint32_t end,
+             std::uint32_t first_block, std::uint32_t end_block,
+             bool in_place) {
     // Model execution temporarily disables its public validity flag. The
     // adapter's restore/failure status and outstanding transfers still gate
     // every native write, including graph replay and speculative rollback.
@@ -195,6 +216,15 @@ public:
       if (a < b)
         guard.BeforeOverwrite(component.descriptor.id, a, b);
     }
+    // Pages of these rows that a checkpoint or another session shares become
+    // the session's own before the write: copies where it still needs their
+    // rows (those before an append, or all of them when rewriting in place),
+    // cleared pages elsewhere.
+    std::string error;
+    if (!adapter.model_->executor_->UnshareKv(
+            *session->session_, draft, first, end, in_place ? end : first,
+            first_block, end_block, in_place ? end_block : first_block, &error))
+      throw std::runtime_error("Flash-Next state page copy failed: " + error);
   }
   void BeforeReset() override {
     if (invalidating)
@@ -240,7 +270,13 @@ public:
   const rocm::PrefillCheckpoint* checkpoint{};
   bool at_boundary{false};
   rocm::Session& CaptureState() const {
-    return checkpoint ? *checkpoint->state : *session->session_;
+    if (checkpoint)
+      return *checkpoint->state;
+    // The recurrent state a rollback left for the next decode pass.
+    std::string error;
+    if (!adapter.model_->executor_->MaterializeGdn(*session->session_, &error))
+      throw std::runtime_error("Flash-Next rollback failed: " + error);
+    return *session->session_;
   }
   struct CaptureDuringGuard {
     explicit CaptureDuringGuard(State& state)
@@ -257,6 +293,8 @@ public:
   std::vector<cache::ComponentPosition> expected;
   std::vector<Coverage> coverage;
   std::array<std::byte, kContinuationMetadataBytes> metadata{};
+  /// A restore's drafter window header (kDraftWindow).
+  Dflash2::WindowHeader window{};
 };
 
 struct ContinuationAdapter::Region {
@@ -275,14 +313,20 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
     : model_(std::move(model)),
       mode_(mode),
       context_(context),
-      layout_(model_ ? model_->config() : Config{},
-              mode == core::SessionMode::kSpeculative, context,
-              model_ ? model_->executor_->max_speculative() : 0),
+      layout_(
+          model_ ? model_->config() : Config{},
+          mode == core::SessionMode::kSpeculative && model_ && model_->HasMtp(),
+          context, model_ ? model_->executor_->max_speculative() : 0,
+          mode == core::SessionMode::kSpeculative && model_ &&
+                  model_->HasDflash2()
+              ? Dflash2::kWindowBytes
+              : 0),
       identity_(std::move(identity)) {
   if ((mode != core::SessionMode::kAutoregressive &&
        mode != core::SessionMode::kSpeculative) ||
       identity_.empty() || context > model_->MaxContext() ||
-      (mode == core::SessionMode::kSpeculative && !model_->HasMtp()))
+      (mode == core::SessionMode::kSpeculative && !model_->HasMtp() &&
+       !model_->HasDflash2()))
     throw std::invalid_argument("invalid Flash-Next adapter configuration");
   const auto put = [&](std::uint32_t value) {
     for (unsigned i = 0; i < 4; ++i)
@@ -291,12 +335,18 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
   put(2);  // Private components attest the target checkpoint boundary.
   put(Session::kSnapshotPayloadVersion);
   put(context);
-  put(mode == core::SessionMode::kSpeculative);
+  // (a DFlash2 session's components are the autoregressive ones and its
+  // drafter window)
+  put(mode != core::SessionMode::kSpeculative ? 0 : model_->HasMtp() ? 1 : 2);
   put(model_->executor_->max_speculative());
   put(model_->PrefillCapacity());
   put(model_->DecodeConcurrency());
   for (const auto& component : layout_.Components())
     descriptors_.push_back(component.descriptor);
+  if (int device = 0; hipGetDevice(&device) == hipSuccess)
+    park_ = gufo::mem::PagePark::ForDevice(device);
+  else
+    (void)hipGetLastError();
 }
 ContinuationAdapter::~ContinuationAdapter() = default;
 ContinuationAdapter::State& ContinuationAdapter::As(cache::Slot& slot) const {
@@ -358,12 +408,14 @@ void ContinuationAdapter::PrefillThrough(
 std::optional<cache::CostEstimate> ContinuationAdapter::Cost() const {
   // Fixed least-squares fit of the retained gfx1151 depth sweep; see this
   // model's BENCHMARKS.md. Restore rates are shared measured hardware controls.
-  return mode_ == core::SessionMode::kSpeculative
+  return mode_ == core::SessionMode::kSpeculative && model_->HasMtp()
              ? cache::CostEstimate{0.000591766466, 0.000067029640, 96e9, 3.3e9}
              : cache::CostEstimate{0.000573457239, 0.000058015348, 96e9, 3.3e9};
 }
 cache::Capabilities ContinuationAdapter::GetCapabilities() const {
-  return {.continuation = true, .persistent_encoding = true};
+  return {.continuation = true,
+          .persistent_encoding = true,
+          .shared_restore = park_ != nullptr};
 }
 std::span<const cache::ComponentDescriptor> ContinuationAdapter::Components()
     const {
@@ -397,9 +449,9 @@ std::vector<Rows> ContinuationAdapter::PlanPrefill(const cache::Slot& slot,
   std::vector<Rows> result;
   while (first < end) {
     const auto remaining = end - first;
-    const auto capacity = remaining <= model_->PrefillThroughCapacity()
-                              ? model_->PrefillThroughCapacity()
-                              : model_->PrefillCapacity();
+    const auto capacity = remaining <= model_->PlannedThrough()
+                              ? model_->PlannedThrough()
+                              : model_->PlannedChunk();
     first += std::min<Rows>(remaining, capacity);
     result.push_back(first);
   }
@@ -419,7 +471,9 @@ ContinuationAdapter::PrefillCheckpointPositions(const cache::Slot& slot,
   const auto& native = *state.session->session_;
   const auto& config = model_->config();
   const auto draft =
-      mode_ == core::SessionMode::kSpeculative ? boundary - 1 : 0;
+      mode_ == core::SessionMode::kSpeculative && model_->HasMtp()
+          ? boundary - 1
+          : 0;
   return layout_.Positions(
       boundary, draft,
       boundary > config.indexer_top_k ? boundary / config.compress_ratio
@@ -456,8 +510,45 @@ void* ContinuationAdapter::RowData(
   }
 }
 
+gufo::mem::Region* ContinuationAdapter::KvRegion(
+    State& state, const ContinuationComponent& component) const {
+  auto& native = *state.session->session_;
+  const bool value = component.part == ContinuationPart::kValue ||
+                     component.part == ContinuationPart::kDraftValue;
+  if (component.part == ContinuationPart::kDraftPooledKeys)
+    return native.mtp_pooled_regions_.size() == 1
+               ? native.mtp_pooled_regions_[0].get()
+               : nullptr;
+  if (component.part == ContinuationPart::kDraftKey ||
+      component.part == ContinuationPart::kDraftValue)
+    return native.mtp_kv_regions_.size() == 2
+               ? native.mtp_kv_regions_[value].get()
+               : nullptr;
+  const bool pooled = component.part == ContinuationPart::kPooledKeys;
+  if (component.part != ContinuationPart::kKey && !value && !pooled)
+    return nullptr;
+  // Per attention layer, in layer order: keys and values, and pooled keys.
+  const auto& config = model_->config();
+  std::size_t layers = 0;
+  for (std::uint32_t layer = 0; layer < component.layer; ++layer)
+    layers += !config.IsLinearLayer(layer);
+  if (pooled)
+    return layers < native.pooled_regions_.size()
+               ? native.pooled_regions_[layers].get()
+               : nullptr;
+  const auto index = 2 * layers + value;
+  return index < native.kv_regions_.size() ? native.kv_regions_[index].get()
+                                           : nullptr;
+}
+
 void ContinuationAdapter::BeginRestore(
     cache::Slot& slot, std::span<const cache::ComponentPosition> positions) {
+  (void)BeginSharedRestore(slot, positions, {});
+}
+
+std::vector<cache::RestoredRows> ContinuationAdapter::BeginSharedRestore(
+    cache::Slot& slot, std::span<const cache::ComponentPosition> positions,
+    std::span<const cache::RestoreSource> sources) {
   auto& state = As(slot);
   state.BeforeExecution();
   if (positions.size() != descriptors_.size())
@@ -487,13 +578,6 @@ void ContinuationAdapter::BeginRestore(
                         frontier(ContinuationPart::kDraftPooledKeys));
   if (ordered != expected)
     throw std::invalid_argument("inconsistent Flash-Next component frontiers");
-  {
-    // Demand-paged KV (GUFO_PAGED_KV): back the rows about to be restored
-    // before anything copies into them. A no-op when paging is off.
-    std::string kv_error;
-    if (!state.session->session_->EnsureKv(target, draft, &kv_error))
-      throw std::runtime_error(kv_error);
-  }
   // Allocate host capacity and coverage first; any refusal leaves execution
   // valid. Guard all ranges while the original state is still readable.
   state.session->tokens_.reserve(target);
@@ -502,9 +586,71 @@ void ContinuationAdapter::BeginRestore(
   state.GuardAll();
   Check(hipStreamSynchronize(model_->executor_->stream()));
   state.session->session_->PreserveSnapshots(0, 0);
+  // Pages the checkpoint's rows already live in are mapped into the session
+  // as they are; pages others share that the restore rewrites are released.
+  // Every K/V region goes through this, sources or not: a load must never
+  // write a page a checkpoint still reads.
+  std::vector<cache::RestoredRows> taken;
+  {
+    using gufo::mem::kPageBytes;
+    struct Plan {
+      gufo::mem::Region* region{};
+      cache::ComponentId component;
+      std::size_t row_bytes{};
+      // Rows the restore brings: mapped here or loaded afterwards.
+      std::size_t rows{};
+      gufo::mem::RestorePlan pages;
+    };
+    std::vector<Plan> plans;
+    for (const auto& component : layout_.Components())
+      if (auto* region = KvRegion(state, component);
+          region != nullptr && region->demand_mapped())
+        plans.push_back({region,
+                         component.descriptor.id,
+                         component.descriptor.row_bytes,
+                         static_cast<std::size_t>(
+                             std::ranges::find(ordered, component.descriptor.id,
+                                               &cache::ComponentPosition::id)
+                                 ->valid_rows),
+                         {*region, park_.get()}});
+    for (const auto& source : sources)
+      if (const auto plan =
+              std::ranges::find(plans, source.component, &Plan::component);
+          plan != plans.end() && kPageBytes % plan->row_bytes == 0)
+        plan->pages.Add(source.first * plan->row_bytes, source.bytes);
+    for (auto& plan : plans) {
+      const auto adopted = plan.pages.Apply(plan.rows);
+      const auto rows = kPageBytes / plan.row_bytes;
+      for (std::size_t p = 0; p < adopted.size(); ++p) {
+        if (!adopted[p])
+          continue;
+        if (!taken.empty() && taken.back().component == plan.component &&
+            taken.back().end == p * rows)
+          taken.back().end += rows;
+        else
+          taken.push_back({plan.component, p * rows, (p + 1) * rows});
+        coverage[plan.component.value - 1].emplace_back(p * kPageBytes,
+                                                        (p + 1) * kPageBytes);
+      }
+    }
+    // The pages mapped above reach the device only after the remap barrier:
+    // once for all buffers, before any load or read.
+    if (std::string error;
+        !plans.empty() && !plans.front().region->SettleRemaps(&error))
+      throw std::runtime_error("Flash-Next state page map failed: " + error);
+  }
+  // Restores write K/V rows without a forward pass. A session that gave its
+  // pages to a checkpoint needs new ones for every row a load brings, and
+  // making a page takes 50-80 us: 1,064 pages for a 76K-token disk restore
+  // took 54 ms here. The page pool's thread backs the rows instead while
+  // the loads read their files; each load backs what it writes if the pool
+  // is not there yet (CopyRowsIn), and Validate backs the rest.
+  model_->executor_->MapKvAhead(*state.session->session_, target, draft);
   state.expected = std::move(ordered);
   state.coverage = std::move(coverage);
   state.metadata.fill(std::byte{});
+  state.window = {};
+  state.window.magic = 0;
   state.restoring = true;
   state.session->valid_ = false;
   // The restore rewrites the tokens in place, not through RestoreSnapshot.
@@ -512,6 +658,7 @@ void ContinuationAdapter::BeginRestore(
   state.session->tokens_.resize(target);
   state.session->ForgetDraftVocab();
   state.session->logits_.resize(model_->VocabSize());
+  return taken;
 }
 
 cache::Completion ContinuationAdapter::Transfer(
@@ -577,6 +724,24 @@ ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
       if (loading || native.Draft().mtp_.residual_valid)
         add(native.Draft().mtp_.h, bytes);
       break;
+    case ContinuationPart::kDraftWindow: {
+      const std::size_t header = sizeof(Dflash2::WindowHeader);
+      if (loading) {
+        add(&state.window, header, true);
+        add(session.d2_.restore, bytes - header, false, header);
+      } else if (state.checkpoint) {
+        add(state.checkpoint->dflash_window,
+            std::size_t{state.checkpoint->dflash_rows} *
+                Dflash2::kWindowRowBytes,
+            false, header);
+      } else {
+        const auto w = Dflash2::LiveWindow(session.d2_);
+        add(const_cast<void*>(w.data[0]), w.bytes[0], false, header);
+        add(const_cast<void*>(w.data[1]), w.bytes[1], false,
+            header + w.bytes[0]);
+      }
+      break;
+    }
     case ContinuationPart::kKeptHidden:
       add(native.Draft().mtp_.target_hidden,
           loading ? bytes
@@ -670,6 +835,26 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
   auto region = PrivateRegion(state, component, false);
   if (component.part == ContinuationPart::kMetadata)
     region.pieces = {{host_metadata.data(), 0, host_metadata.size(), true}};
+  Dflash2::WindowHeader window{};
+  if (component.part == ContinuationPart::kDraftWindow) {
+    auto& native = state.CaptureState();
+    if (state.checkpoint) {
+      window.rows = state.checkpoint->dflash_rows;
+      window.end = native.position_;
+    } else {
+      window = Dflash2::LiveWindow(state.session->d2_).header;
+      // a window that does not end at this frontier restores nothing
+      if (window.end != native.position_)
+        window.rows = 0;
+      // The last pass's drafter rows (D2Commit) are still queued on the
+      // execution stream; this capture reads them from its own stream.
+      else if (window.rows != 0)
+        Check(hipStreamSynchronize(model_->executor_->stream()));
+    }
+    if (window.rows == 0)
+      region.pieces.clear();
+    region.pieces.push_back({&window, 0, sizeof(window), true});
+  }
   return Transfer(
       state, false, stream, [&](gufo::hip::TransferStream& transfer) {
         // Pieces overwrite their ranges. Clear only uncovered bytes, which
@@ -758,7 +943,7 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(
               std::memcpy(destination, source, end - first);
             else
               Check(CopyToDevice(destination, source, end - first,
-                                 transfer.Native()));
+                                 transfer));
           }
         });
   } catch (...) {
@@ -912,6 +1097,11 @@ cache::Completion ContinuationAdapter::CopyRowsIn(
         bytes.empty()
             ? nullptr
             : static_cast<std::byte*>(RowData(state, component)) + first * row;
+    // Back the rows this load writes; lock-free once they are.
+    if (auto* region = KvRegion(state, component);
+        region != nullptr && !bytes.empty())
+      if (std::string error; !region->Ensure(end, &error))
+        throw std::bad_alloc();
     {
       const std::lock_guard lock(state.jobs_mutex);
       state.coverage[id.value - 1].emplace_back(first * row, end * row);
@@ -922,7 +1112,7 @@ cache::Completion ContinuationAdapter::CopyRowsIn(
             std::memcpy(destination, bytes.data(), bytes.size());
           else if (!bytes.empty())
             Check(CopyToDevice(destination, bytes.data(), bytes.size(),
-                               transfer.Native()));
+                               transfer));
         });
   } catch (...) {
     state.failed = true;
@@ -971,6 +1161,10 @@ bool ContinuationAdapter::Validate(
     if (layout_.Positions(metadata.target, metadata.draft, metadata.blocks,
                           metadata.draft_blocks) != state.expected)
       return refuse();
+    // Every row and the tile past the frontier that attention reads.
+    if (std::string error; !model_->executor_->EnsureKv(native, metadata.target,
+                                                        metadata.draft, &error))
+      return refuse();
     const auto identity = session.ImageIdentity(metadata.target);
     if (metadata.image_bytes && (identity.size() != 32 ||
                                  !std::ranges::equal(identity, metadata.image)))
@@ -1012,6 +1206,16 @@ bool ContinuationAdapter::Validate(
   // this session to the factor its positions need.
   model_->executor_->AdoptYarnFactor(native, 1.0F);
   session.hidden_base_ = metadata.hidden_base;
+  // The drafter restarts at the frontier, from its cached window when the
+  // restore brought one (rebuilt before its next use).
+  session.d2_.first = session.d2_.valid = metadata.target;
+  session.d2_.pending = 0;
+  if (state.window.magic == Dflash2::kWindowMagic &&
+      state.window.end == metadata.target &&
+      state.window.rows <= Dflash2::kWindow) {
+    session.d2_.pending = state.window.rows;
+    session.d2_.pending_end = metadata.target;
+  }
   session.draft_length_ = policy;
   session.lookup_.Restore(metadata.lookup);
   session.draft_token_ = 0;
@@ -1021,17 +1225,6 @@ bool ContinuationAdapter::Validate(
   state.coverage.clear();
   state.expected.clear();
   return true;
-}
-bool ContinuationAdapter::ReleaseDeviceMemory(cache::Slot& slot) noexcept {
-  try {
-    auto& state = As(slot);
-    if (state.pending || state.checkpoint || state.restoring || state.failed)
-      return false;
-    state.session->ReleaseContextMemory();
-    return true;
-  } catch (...) {
-    return false;
-  }
 }
 bool ContinuationAdapter::Invalidate(cache::Slot& slot) noexcept {
   State* resetting = nullptr;

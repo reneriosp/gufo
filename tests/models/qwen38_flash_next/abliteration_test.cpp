@@ -119,9 +119,11 @@ void CacheIdentity() {
       artifact, draft, true, 4096, 4, 1, "absolute-v1");
   const auto with = qfn::QwenFlashNextCompatibilityIdentity(
       artifact, draft, true, 4096, 4, 1, "absolute-v1",
+      gufo::ext::kGgufIdentityScheme, gufo::ext::kGgufIdentityScheme,
       "abliterate-v1:" + std::string(64, 'c') + ":scale=1.000000");
   const auto other = qfn::QwenFlashNextCompatibilityIdentity(
       artifact, draft, true, 4096, 4, 1, "absolute-v1",
+      gufo::ext::kGgufIdentityScheme, gufo::ext::kGgufIdentityScheme,
       "abliterate-v1:" + std::string(64, 'd') + ":scale=1.000000");
   const std::string p(plain.begin(), plain.end()), w(with.begin(), with.end());
   Require(p.find("adapters=none\n") != std::string::npos,

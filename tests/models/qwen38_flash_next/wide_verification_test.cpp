@@ -25,10 +25,10 @@
 #include <utility>
 #include <vector>
 
-#include "src/core/platform/fs.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
+#include "src/platform/os/fs.hpp"
 #include "tests/support/temporary_directory.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
@@ -296,11 +296,33 @@ struct ExecutorTestAccess {
     if (exec.capturing_ || exec.side_pending_)
       throw std::runtime_error("failed pass left capture or side work pending");
   }
+  static bool HasPendingPle(const Executor& exec) { return exec.ple_pending_; }
   static void PoisonShared(const Executor& exec, std::uint32_t rows) {
     if (hipMemsetAsync(exec.s_.shexp_out, 0xff,
                        std::size_t{rows} * exec.config().hidden_size * 4,
                        exec.stream_) != hipSuccess)
       throw std::runtime_error("shared-expert poison failed");
+  }
+  static void CheckPartialRoutes(const Executor& exec) {
+    constexpr std::uint32_t rows = 128;
+    const std::size_t count = std::size_t{rows} * exec.config().hidden_size;
+    std::vector<float> input(count, 0.0625F);
+    input.back() = std::numeric_limits<float>::quiet_NaN();
+    if (hipMemcpy(exec.s_.mixed, input.data(), count * sizeof(float),
+                  hipMemcpyHostToDevice) != hipSuccess)
+      throw std::runtime_error("partial route fixture upload");
+    exec.DropReadyQ8();
+    exec.q8t_src_ = nullptr;
+    exec.half_src_ = nullptr;
+    std::string error;
+    const bool ok = exec.Moe(exec.model_->layers().front(), exec.s_.mixed,
+                             exec.s_.block_out, rows, &error);
+    if (hipStreamSynchronize(exec.stream_) != hipSuccess)
+      throw std::runtime_error("partial route fixture synchronization");
+    if (ok || error.find("non-finite router logits") == std::string::npos)
+      throw std::runtime_error("partial expert routing was not rejected: " +
+                               error);
+    RequireIdle(exec);
   }
   static void CheckMoeCapture(const Executor& exec, std::uint32_t rows,
                               bool throw_in_capture = false) {
@@ -841,6 +863,50 @@ int SplitChecks(const Executor& whole, const Executor& split,
   return failures == 0 ? 0 : 1;
 }
 
+void InvalidRouterChecks(Executor& exec, const rocm::DeviceModel& model) {
+  const auto& config = model.config();
+  const auto& router = model.layers().front().router;
+  const std::vector<std::int32_t> prompt(128, 7);
+  const auto prefill = [&](std::string* error, std::span<float> logits) {
+    auto session = exec.CreateSession(gufo::core::SessionMode::kAutoregressive,
+                                      256, error);
+    if (!session)
+      Throw("router regression session", *error);
+    const bool ok = exec.Forward(*session, prompt, 1, logits.data(),
+                                 Executor::ForwardMode::kPrefill, error);
+    if (rocm::ExecutorTestAccess::HasPendingPle(exec))
+      throw std::runtime_error("prefill returned with an n-gram read pending");
+    return ok;
+  };
+  std::string error;
+  std::vector<float> expected(config.vocab_size);
+  std::vector<float> actual(config.vocab_size);
+  if (!prefill(&error, expected) || !prefill(&error, actual))
+    Throw("finite router control", error);
+  RequireExact(expected, actual, "finite router controls differ");
+
+  // A single non-finite expert logit poisons the token's softmax.
+  auto* weight = const_cast<void*>(router.data);
+  std::uint16_t original = 0;
+  const std::uint16_t nan = 0x7e00;
+  if (hipMemcpy(&original, weight, sizeof(original), hipMemcpyDeviceToHost) !=
+          hipSuccess ||
+      hipMemcpy(weight, &nan, sizeof(nan), hipMemcpyHostToDevice) != hipSuccess)
+    throw std::runtime_error("router fixture setup");
+  error.clear();
+  const bool succeeded = prefill(&error, actual);
+  if (hipMemcpy(weight, &original, sizeof(original), hipMemcpyHostToDevice) !=
+      hipSuccess)
+    throw std::runtime_error("router fixture restore");
+  if (succeeded || error.find("non-finite router logits") == std::string::npos)
+    Throw("non-finite router was not diagnosed before expert GEMM", error);
+
+  error.clear();
+  if (!prefill(&error, actual))
+    Throw("prefill after router failure", error);
+  RequireExact(expected, actual, "routing failure changed subsequent logits");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -848,18 +914,21 @@ int main(int argc, char** argv) {
       argc == 2 && std::string_view(argv[1]) == "--decode-graph-only";
   const bool split_only = argc == 2 && std::string_view(argv[1]) == "--split";
   const bool expert_only = argc == 2 && std::string_view(argv[1]) == "--expert";
-  if (argc != 1 && !graph_only && !split_only && !expert_only)
+  const bool router_only =
+      argc == 2 && std::string_view(argv[1]) == "--invalid-router-only";
+  const bool focused = graph_only || router_only;
+  if (argc != 1 && !focused && !split_only && !expert_only)
     return 2;
   try {
     auto config = SyntheticConfig();
-    if (graph_only) {
+    if (focused) {
       config.vocab_size = 256;
       config.ple_eos_token = 255;
       config.indexer_top_k = 64;
     }
     auto model = rocm::DeviceModelTestAccess::Build(config);
     std::string error;
-    if (!graph_only && !model->SetDraftVocab(2048, {8000, 8001}, &error))
+    if (!focused && !model->SetDraftVocab(2048, {8000, 8001}, &error))
       Throw("draft vocabulary", error);
     // The n-gram rows come from a BF16 table file, as from the artifact.
     TemporaryDirectory temp("qfn-wide-verification");
@@ -889,7 +958,7 @@ int main(int argc, char** argv) {
     // A whole 2,030-token prompt in one pass needs the wide scratch. The
     // focused graph regression needs only short prompts around a small budget.
     auto exec = Executor::Create(*model, ngram.get(),
-                                 {.max_batch = graph_only ? 128U : 2048U,
+                                 {.max_batch = focused ? 128U : 2048U,
                                   .max_logit_rows = 8,
                                   .max_speculative = 8},
                                  &error);
@@ -974,6 +1043,12 @@ int main(int argc, char** argv) {
       if (helped->expert_helper()->launches() <= launches)
         throw std::runtime_error("the helper did not run after re-ranking");
       return failures;
+    }
+    if (router_only) {
+      InvalidRouterChecks(*exec, *model);
+      rocm::ExecutorTestAccess::CheckPartialRoutes(*exec);
+      std::cout << "invalid expert routing rejected before GEMM\n";
+      return 0;
     }
     if (graph_only) {
       DecodeGraphChecks(*exec);

@@ -108,15 +108,14 @@ static __device__ __forceinline__ int __vsubss4(const int a, const int b) {
 #endif
 }
 
+// Wrapping per-byte subtraction, as CUDA defines __vsub4. Setting each byte's
+// high bit of a and clearing it in b keeps every byte difference from
+// borrowing into its neighbour; the XOR then restores the true high bit.
 static __device__ __forceinline__ int __vsub4(const int a, const int b) {
-    // SWAR: subtract the low 7 bits of each byte with no borrow across bytes,
-    // then flip each byte's high bit where the operands' sign bits differed.
-    // llama.cpp #27962; exact modulo-256 wraparound, unlike __vsubss4.
-    const unsigned int a_large = a | 0x80808080;
-    const unsigned int b_small = b & 0x7f7f7f7f;
-    const unsigned int result_low_7bits = a_large - b_small;
-    const unsigned int should_flip_high_1bit = (a ^ ~b) & 0x80808080;
-    return result_low_7bits ^ should_flip_high_1bit;
+    const unsigned int a_high = (unsigned int) a | 0x80808080u;
+    const unsigned int b_low  = (unsigned int) b & 0x7f7f7f7fu;
+    const unsigned int flip   = ((unsigned int) a ^ ~(unsigned int) b) & 0x80808080u;
+    return (int) ((a_high - b_low) ^ flip);
 }
 
 static __device__ __forceinline__ unsigned int __vcmpeq4(unsigned int a, unsigned int b) {
@@ -131,12 +130,13 @@ static __device__ __forceinline__ unsigned int __vcmpeq4(unsigned int a, unsigne
     return c;
 }
 
+// 0xff in each byte where a and b differ, 0x00 where they match. Adding 0x7f
+// to a byte's low seven bits carries into its high bit exactly when one of
+// them is set, and cannot carry further, so no compare or byte shuffles are
+// needed (llama.cpp #27962).
 static __device__ __forceinline__ unsigned int __vcmpne4(unsigned int a, unsigned int b) {
-    // SWAR byte compare: (x & 0x7f) + 0x7f sets each byte's high bit iff that
-    // byte is non-zero. llama.cpp #27962.
-    const unsigned int x = a ^ b;
-    const unsigned int ne_low_7bits = ((x & 0x7f7f7f7f) + 0x7f7f7f7f) & 0x80808080;
-    const unsigned int ne_high_1bit = x & 0x80808080;
-    const unsigned int ne_any_bit = ne_low_7bits | ne_high_1bit;
-    return (ne_any_bit >> 7) * 0xff;
+    const unsigned int x    = a ^ b;
+    const unsigned int low  = ((x & 0x7f7f7f7fu) + 0x7f7f7f7fu) & 0x80808080u;
+    const unsigned int high = x & 0x80808080u;
+    return ((low | high) >> 7) * 0xffu;
 }

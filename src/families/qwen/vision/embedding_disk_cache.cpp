@@ -10,7 +10,7 @@
 #include <string>
 #include <system_error>
 
-#include "src/core/crypto/sha256.hpp"
+#include "src/platform/crypto/sha256.hpp"
 
 namespace gufo::models::qwen::vision {
 namespace {

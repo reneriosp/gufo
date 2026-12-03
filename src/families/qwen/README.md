@@ -1,7 +1,7 @@
 # Qwen family libraries
 
 Code several Qwen extensions share, split into small acyclic libraries so no
-family library becomes a second core (RFC step 5). `src/core` contains no Qwen
+family library becomes a second core (RFC step 5). `src/runtime` contains no Qwen
 code either: a family library may use `gufo_core`, never the other way round,
 and family code never includes a model header.
 
@@ -14,6 +14,8 @@ and family code never includes a model header.
 | `text` | `gufo_qwen_text` | static (CPU) | Tokenizer and bounded deterministic ChatML template. | Qwen 27B, Flash-Next, Qwen-Image-2.1 |
 | `kernels` | `gufo_qwen_kernels` | static (HIP) | Shared Qwen HIP operators: `ops.hpp`, `ops/` launcher interfaces and the kernel translation units. | Qwen 27B, Flash-Next, Qwen3-TTS |
 | `vision` | `gufo_qwen_vision` | static | Vision encoder, device image input, image prompt expansion and image cache. | Qwen 27B, Flash-Next |
+| `npu` | `gufo_qwen_npu` | static | Qwen3 dense-stack NPU runtimes over `src/platform/npu`: `Qwen3Decoder` (one decode token per dispatch) and `Qwen3Prefill`, with their IRON designs in `npu/kernels/` (`qwen3dec`, `qwen3pre`). Uses no other family library. | Qwen3-ASR, Qwen3-TTS |
+| `bench` | `gufo_kernel_bench_support` | static | Kernel benchmark statistics and JSON report for `gufo-kernel-bench` (`kernel_bench_main.cpp`, built with the tools). Built only for tests and tools. | `gufo-kernel-bench`, `kernel_bench_test` |
 
 Dependency order (each library may use the ones above it):
 
@@ -26,6 +28,21 @@ control_tokens   hip_common
         |
    (Qwen 27B model, src/models/qwen)
 ```
+
+`npu` stands apart: it uses only `gufo_core`'s NPU runtime. `bench` sits on
+`hip_common` and `kernels` and is not part of `gufo::qwen_family`.
+
+## Public extension library
+
+`gufo::qwen_family` (`gufo_qwen_family`) links these libraries for extensions,
+in-tree or outside the tree. Its experimental headers are the forwards under
+[`include/gufo/ext/families/qwen/`](../../../include/gufo/ext/families/qwen/),
+which mirror the paths here and keep the namespaces; their transitive closure
+joins the extension `SURFACE`. Add a forward when an extension needs another
+family header, then run `python3 tools/ci/check-extension-api.py --write`.
+Family forwards never reach `families/qwen/models/` or `src/models/`, and a
+model under `models/<m>/` never reaches another model; the same script enforces
+both.
 
 ## Manifests
 
@@ -48,8 +65,9 @@ python3 tools/ci/check-extension-isolation.py --fail-on-family-graph
 CTest `extension_family_graph_gate` fails when a header under `src/families/`
 is not inside a declared library, when `depends` and the real include edges
 differ in either direction, when the declared graph has a cycle, or when family
-code reaches `src/models/**`. `--fail-on-core-model-includes` keeps `src/core`
-free of model and family headers.
+code reaches `src/models/**`. The `core-excludes-models` rule in
+`tools/ci/layers.json` (`--fail-on-layer-rules`) keeps `src/runtime` free of model
+and family headers.
 
 ## Why these boundaries
 

@@ -1,4 +1,4 @@
-# RFC step 6: nothing below the extension runtime may reach the serving or HTTP
+# Nothing below the extension runtime may reach the serving or HTTP
 # tiers. CMake knows the real dependency edges, so it writes them out and the
 # `extension_link_graph_gate` test fails on a forbidden one.
 #
@@ -17,7 +17,8 @@ set(GUFO_LINK_GRAPH_PROTECTED
   gufo_ext_runtime
   gufo_ext_core
   gufo_ext_cache
-  gufo_ext_hip)
+  gufo_ext_hip
+  gufo_qwen_family)
 set(GUFO_LINK_GRAPH_FORBIDDEN gufo_serving gufo_http)
 
 # Link items that name a system library rather than a project target. The

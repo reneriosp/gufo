@@ -52,15 +52,16 @@ def failure_report(log, group_output):
 
 
 def remove_disk_caches(group_output):
-    # Each group's disk cache can reach 8 GiB; reports and logs stay.
+    # Each group's disk cache can reach its model's budget; reports and logs stay.
     for path in sorted(group_output.rglob("disk"), reverse=True):
         if path.is_dir() and not path.is_symlink():
             shutil.rmtree(path, ignore_errors=True)
 
 
-def command(group, binary, weights, output, tier="full", assets=None):
+def command(group, binary, weights, output, assets=None, order_seed=None):
     profile = group["profile"]
-    if assets is None and profile not in ("flash-next-q4/off", "flash-next-q4/mtp"):
+    if assets is None and profile not in ("flash-next-q4/off", "flash-next-q4/mtp",
+                                          "flash-next-q4/dflash2"):
         raise ValueError("Cluster executor only supports Flash-Next: " + profile)
     if assets is not None:
         from devlab_models import llm_command, registry
@@ -70,9 +71,15 @@ def command(group, binary, weights, output, tier="full", assets=None):
         args = [sys.executable, str(HERE / 'run.py'), '--output', str(output),
                 '--sampling-preset', model['sampling'], '--expected-input-modalities',
                 'text,image' if model.get('projector') else 'text',
-                '--startup-timeout', '600', '--record-baseline', '--tier', tier]
+                '--startup-timeout', '600', '--record-baseline']
         for suite in group['suites']:
             args += ['--suite', suite]
+        if order_seed is not None:
+            args += ['--order-seed', str(order_seed)]
+        if 'cache_disk_bytes' in model:
+            args += ['--cache-disk-bytes', str(model['cache_disk_bytes'])]
+        if model.get('thinking_off_reasons'):
+            args += ['--thinking-off-reasons']
         args += ['--'] + llm_command(key, binary, assets, mode=mode,
                                     context=settings['context'], sessions=settings['sessions'])
         if 'cache_ram_bytes' in settings:
@@ -81,14 +88,18 @@ def command(group, binary, weights, output, tier="full", assets=None):
     settings = group["settings"]
     args = [sys.executable, str(HERE / "run.py"), "--output", str(output),
             "--sampling-preset", "qwen38", "--expected-input-modalities", "text,image",
-            "--startup-timeout", "600", "--record-baseline", "--tier", tier]
+            "--startup-timeout", "600", "--record-baseline"]
     for suite in group["suites"]:
         args += ["--suite", suite]
+    mode = profile.split("/")[1]
+    # The DFlash2 drafter sits in the weights folder (the README quickstart's layout).
+    draft = (["--dflash-model", str(weights / "Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf")]
+             if mode == "dflash2" else
+             ["--mtp-model", str(weights / "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf")])
     args += ["--", str(binary), "serve", "llm", "--model",
              str(weights / "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"),
-             "--mmproj", str(weights / "mmproj-BF16.gguf"),
-             "--mtp-model", str(weights / "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"),
-             "--speculative", profile.split("/")[1],
+             "--mmproj", str(weights / "mmproj-BF16.gguf"), *draft,
+             "--speculative", mode,
              "--context", str(settings["context"]), "--sessions", str(settings["sessions"])]
     if "cache_ram_bytes" in settings:
         args += ["--cache-ram-bytes", str(settings["cache_ram_bytes"])]
@@ -100,7 +111,9 @@ def execute(plan, binary, weights, output, assets=None):
     rows = []
     for group in plan["groups"]:
         name = group["profile"].replace("/", "-") + "-" + group["configuration"]
-        args = command(group, binary, weights, output / name, plan.get("tier", "full"), assets)
+        if group.get("server"):
+            name += "-" + str(group["server"])
+        args = command(group, binary, weights, output / name, assets, plan.get("order_seed"))
         print("Running", name, ":", ", ".join(group["suites"]), flush=True)
         log_path = output / (name + ".log")
         with log_path.open("w") as log:

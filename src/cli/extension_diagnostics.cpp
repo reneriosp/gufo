@@ -8,7 +8,7 @@
 #include "gufo/ext/registry.hpp"
 #include "gufo/ext/text.hpp"
 #include "gufo/ext/version.hpp"
-#include "src/core/json.hpp"
+#include "src/formats/json/cpp/json.hpp"
 
 namespace gufo::cli {
 namespace {
@@ -43,6 +43,8 @@ std::string_view CapabilityName(ext::Capability capability) {
       return "video_generation";
     case ext::Capability::kDecision:
       return "decision";
+    case ext::Capability::kRerank:
+      return "rerank";
   }
   return "unknown";
 }

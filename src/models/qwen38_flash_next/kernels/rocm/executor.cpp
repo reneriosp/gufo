@@ -19,8 +19,11 @@
 #include <unistd.h>
 #endif
 #include <gufo/ext/experimental/admission_query.hpp>
+#include <functional>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/experimental/snapshot_transfer.hpp>
+#include <gufo/ext/experimental/state_memory.hpp>
+#include <gufo/ext/families/qwen/draft_vocab/draft_vocab.hpp>
 #include <gufo/ext/platform/pages.hpp>
 #include <limits>
 #include <memory>
@@ -29,11 +32,13 @@
 #include <thread>
 #include <tuple>
 #include <type_traits>
+#include <typeinfo>
 #include <vector>
 
 #include "qfn_mmq.h"
-#include "src/core/platform/tuning.hpp"
+#include "src/platform/os/tuning.hpp"
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/dflash2.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
@@ -69,6 +74,13 @@ void DebugStep(const char* what, bool capturing, const void* where = nullptr) {
   std::fprintf(stderr, "[step-debug] %s (%p) on device %d: %s / %s\n", what,
                where, dev, hipGetErrorString(drained), hipGetErrorString(last));
 }
+
+// Rows past the frontier that must be backed now: tile-rounded attention
+// reads and the next steps' writes.
+constexpr std::size_t kKvTileRows = 2048;
+// Rows the pool thread maps further ahead, off the scheduler thread: a
+// prefill pass and more, so a writer normally finds its pages mapped.
+constexpr std::size_t kKvAheadRows = 8192;
 
 void AssignError(std::string* error_msg, const std::string& message) {
   if (error_msg != nullptr) {
@@ -186,6 +198,37 @@ std::size_t RoutedTileCapacity(std::size_t slots, const Config& c) {
              kRoutedTileRowsNarrow +
          c.num_experts + 1;
 }
+
+/// Address space reserved per row of the widest pass for its scratch set
+/// (about 0.35 MiB per row today, plus 2 MiB alignment per buffer).
+constexpr std::size_t kArenaRowBytesBound = std::size_t{1} << 20;
+
+// Decode weight prefetch (Executor::Prefetch), ROCm 10.1, Flash-Next UD-Q4:
+// 12 MiB of each attention output projection (16.5 MiB) during the
+// recurrence or attention, with the FFN mixer's down projection (3.5 MiB),
+// and the next attention mixer's down projection after the MoE (tg128
+// 30.5 -> 31.2 tok/s). 24 or 60 blocks, the input projections, and the
+// mixers' up projections with the router measured no better.
+constexpr std::size_t kPrefetchOutputBytes = std::size_t{12} << 20;
+constexpr std::size_t kPrefetchMixerBytes = std::size_t{4} << 20;
+constexpr std::uint32_t kPrefetchBlocks = 16;
+/// Head of the next projection that a fused decode mixer's idle blocks load
+/// into the cache once its down tiles are done (HcFusedMix::next).
+/// 512 KiB and 2 MiB measured the same, 3 MiB slower.
+constexpr std::size_t kMixNextBytes = std::size_t{1} << 20;
+/// Draft head rows whose sketch logit lies within this margin of the
+/// largest get their exact logit (DraftLogits). Over 3,500 real greedy
+/// drafts (code, prose, Italian, JSON, reasoning, depth 4,096) the exact
+/// argmax lay at most 5.9 below the largest sketch logit; a row outside the
+/// margin only changes a draft, never verified text.
+constexpr float kDraftSketchMargin = 10.0F;
+/// Most routed slots HcMixQ8Fused sums as the MoE epilogue (kFusedMoeSlots).
+constexpr std::uint32_t kFusedMoeEpilogueSlots = 16;
+std::size_t WeightBytes(const DeviceTensor& w);
+
+/// Memory a wide pass needs beyond its scratch set: its own K/V, indexer
+/// and checkpoint pages.
+constexpr std::size_t kWidePassSpare = std::size_t{1} << 30;
 
 std::uint32_t IndexerCapacity(const Config& c, std::uint32_t batch,
                               std::uint32_t context) {
@@ -748,12 +791,12 @@ Session::~Session() {
     snapshots_->failure = std::current_exception();
   }
   TrimRollback(0);
+  (void)hipFree(rollback_table_);
+  (void)hipFree(ring_allocation_);
   for (auto& [key, exec] : graphs_) {
     (void)hipGraphExecDestroy(exec);
   }
-  for (void* p : allocations_) {
-    (void)hipFree(p);
-  }
+  state_.reset();
 }
 
 Session& Session::Holder(std::uint32_t layer) {
@@ -840,360 +883,9 @@ bool Session::CheckCancellation(std::string* error) const {
 }
 
 std::size_t Session::AllocatedBytes() const noexcept {
-  // With paged KV this leaves out the on-demand pages on purpose: the
-  // admission claim covers the fixed state plus a bounded KV reserve, and
-  // measured state must not exceed it. PagedKvMappedBytes() has the rest.
+  // This leaves out the demand-mapped pages on purpose: the admission claim
+  // (StateAccount) covers them, and measured state must not exceed it.
   return allocated_bytes_ + rollback_bytes_ + vision_input_.Bytes();
-}
-
-namespace {
-/// GUFO_PAGED_KV_DEBUG=1 prints paged-KV events to stderr.
-bool PagedKvDebug() {
-  static const bool on = std::getenv("GUFO_PAGED_KV_DEBUG") != nullptr;
-  return on;
-}
-std::size_t DeviceFreeMiB() {
-  std::size_t free_bytes = 0, total_bytes = 0;
-  if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
-    (void)hipGetLastError();
-    return 0;
-  }
-  return free_bytes >> 20;
-}
-}  // namespace
-
-void Session::ReleaseKv() {
-  if (back_)
-    back_->ReleaseKv();
-  if (paged_kv_.empty())
-    return;
-  const std::size_t before = PagedKvMappedBytes() >> 20;
-  const std::size_t free_before = PagedKvDebug() ? DeviceFreeMiB() : 0;
-  // Queued kernels may still touch the pages; unmapping does not wait.
-  (void)hipStreamSynchronize(owner_->stream());
-  for (auto& entry : paged_kv_)
-    entry.buffer->Trim(0);
-  kv_ready_ = 0;
-  kv_ready_draft_ = 0;
-  if (PagedKvDebug())
-    std::fprintf(stderr,
-                 "[pagedkv] session=%p released %zu MiB; device free %zu -> "
-                 "%zu MiB\n",
-                 static_cast<void*>(this), before, free_before,
-                 DeviceFreeMiB());
-}
-
-#if !defined(_WIN32)
-namespace {
-constexpr std::uint64_t kKvSwapMagic = 0x4b56535741503031ULL;  // "KVSWAP01"
-constexpr std::size_t kKvSwapPiece = std::size_t{32} << 20;
-constexpr std::size_t kKvSwapSyncBytes = std::size_t{256} << 20;
-
-bool WriteAll(int fd, const void* data, std::size_t bytes) {
-  const auto* p = static_cast<const char*>(data);
-  while (bytes != 0) {
-    const ssize_t n = ::write(fd, p, bytes);
-    if (n < 0) {
-      if (errno == EINTR)
-        continue;
-      return false;
-    }
-    p += n;
-    bytes -= static_cast<std::size_t>(n);
-  }
-  return true;
-}
-
-bool ReadAll(int fd, void* data, std::size_t bytes) {
-  auto* p = static_cast<char*>(data);
-  while (bytes != 0) {
-    const ssize_t n = ::read(fd, p, bytes);
-    if (n < 0) {
-      if (errno == EINTR)
-        continue;
-      return false;
-    }
-    if (n == 0)
-      return false;
-    p += n;
-    bytes -= static_cast<std::size_t>(n);
-  }
-  return true;
-}
-}  // namespace
-#endif
-
-Session::KvSwapOut Session::SwapOutKvTail(std::size_t release_bytes,
-                                          const std::string& file,
-                                          std::string* error) {
-#if defined(_WIN32)
-  (void)release_bytes;
-  (void)file;
-  AssignError(error, "partial KV swap is not supported on this platform");
-  return {};
-#else
-  if (paged_kv_.empty()) {
-    AssignError(error, "paged KV is off");
-    return {};
-  }
-  if (!kv_swap_.empty()) {
-    AssignError(error, "the session is already swapped out");
-    return {};
-  }
-  const std::size_t mapped_total = PagedKvMappedBytes();
-  if (release_bytes == 0 || mapped_total == 0) {
-    AssignError(error, "nothing to release");
-    return {};
-  }
-  // The same share of every buffer's pages goes, from the tail, whole pages.
-  const double keep =
-      1.0 - std::min(1.0, static_cast<double>(release_bytes) /
-                              static_cast<double>(mapped_total));
-  std::vector<KvSwapEntry> plan(paged_kv_.size());
-  std::size_t released = 0;
-  for (std::size_t i = 0; i < paged_kv_.size(); ++i) {
-    const auto& buffer = *paged_kv_[i].buffer;
-    const std::size_t chunk = buffer.chunk_bytes();
-    const std::size_t mapped = buffer.mapped();
-    const std::size_t keep_chunks = static_cast<std::size_t>(
-        std::floor(static_cast<double>(mapped / chunk) * keep));
-    plan[i] = {keep_chunks * chunk, mapped};
-    released += mapped - keep_chunks * chunk;
-  }
-  if (released == 0) {
-    AssignError(error, "nothing to release");
-    return {};
-  }
-  // Queued kernels may still read these pages (as in ReleaseKv).
-  if (hipStreamSynchronize(owner_->stream()) != hipSuccess) {
-    (void)hipGetLastError();
-    AssignError(error, "could not wait for the stream before a KV swap");
-    return {};
-  }
-  const int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-  if (fd < 0) {
-    AssignError(error, "could not create the KV swap file");
-    return {};
-  }
-  bool ok = true;
-  {
-    std::vector<std::uint64_t> header{kKvSwapMagic, plan.size()};
-    for (const auto& e : plan) {
-      header.push_back(e.kept_bytes);
-      header.push_back(e.mapped_bytes);
-    }
-    ok = WriteAll(fd, header.data(), header.size() * sizeof(std::uint64_t));
-  }
-  std::vector<char> staging(kKvSwapPiece);
-  std::size_t since_sync = 0;
-  for (std::size_t i = 0; ok && i < paged_kv_.size(); ++i) {
-    auto* base = static_cast<char*>(paged_kv_[i].buffer->data());
-    for (std::size_t offset = plan[i].kept_bytes;
-         ok && offset < plan[i].mapped_bytes;) {
-      const std::size_t n =
-          std::min(kKvSwapPiece, plan[i].mapped_bytes - offset);
-      if (hipMemcpy(staging.data(), base + offset, n, hipMemcpyDeviceToHost) !=
-          hipSuccess) {
-        (void)hipGetLastError();
-        ok = false;
-        break;
-      }
-      ok = WriteAll(fd, staging.data(), n);
-      offset += n;
-      since_sync += n;
-      if (ok && since_sync >= kKvSwapSyncBytes) {
-        // Bound the dirty pages (host memory shares the unified pool).
-        ok = ::fdatasync(fd) == 0;
-        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-        since_sync = 0;
-      }
-    }
-  }
-  if (ok)
-    ok = ::fdatasync(fd) == 0;
-  (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-  ::close(fd);
-  if (!ok) {
-    (void)::unlink(file.c_str());
-    AssignError(error, "writing the KV swap file failed");
-    return {};
-  }
-  // Written and flushed: only now give the pages back.
-  for (std::size_t i = 0; i < paged_kv_.size(); ++i)
-    paged_kv_[i].buffer->Trim(plan[i].kept_bytes);
-  kv_swap_ = std::move(plan);
-  kv_swap_ready_ = kv_ready_;
-  kv_swap_ready_draft_ = kv_ready_draft_;
-  // Whatever asks for rows meanwhile maps them from scratch rather than
-  // trusting pages that are gone.
-  kv_ready_ = 0;
-  kv_ready_draft_ = 0;
-  if (PagedKvDebug())
-    std::fprintf(stderr,
-                 "[pagedkv] session=%p swapped out %zu of %zu MiB; device free "
-                 "%zu MiB\n",
-                 static_cast<void*>(this), released >> 20, mapped_total >> 20,
-                 DeviceFreeMiB());
-  return {released, mapped_total};
-#endif
-}
-
-Session::KvSwapIn Session::SwapInKv(const std::string& file,
-                                    std::string* error) {
-#if defined(_WIN32)
-  (void)file;
-  AssignError(error, "partial KV swap is not supported on this platform");
-  return KvSwapIn::kFailed;
-#else
-  if (kv_swap_.empty()) {
-    AssignError(error, "the session is not swapped out");
-    return KvSwapIn::kFailed;
-  }
-  const auto stream = owner_->stream();
-  // Map every page first. A shortage leaves the session as it was, swapped
-  // out, so the caller can try again when memory frees up.
-  for (std::size_t i = 0; i < paged_kv_.size(); ++i) {
-    if (!paged_kv_[i].buffer->EnsureMapped(kv_swap_[i].mapped_bytes, stream,
-                                           error)) {
-      (void)hipStreamSynchronize(stream);
-      for (std::size_t j = 0; j < paged_kv_.size(); ++j)
-        paged_kv_[j].buffer->Trim(kv_swap_[j].kept_bytes);
-      return KvSwapIn::kNoMemory;
-    }
-  }
-  const auto finish = [&](KvSwapIn result) {
-    // Either way the pages are back, so the session is no longer "swapped".
-    kv_ready_ = kv_swap_ready_;
-    kv_ready_draft_ = kv_swap_ready_draft_;
-    kv_swap_.clear();
-    (void)::unlink(file.c_str());
-    return result;
-  };
-  const int fd = ::open(file.c_str(), O_RDONLY);
-  if (fd < 0) {
-    AssignError(error, "could not open the KV swap file");
-    return finish(KvSwapIn::kFailed);
-  }
-  bool ok = true;
-  std::vector<std::uint64_t> header(2 + 2 * kv_swap_.size());
-  ok = ReadAll(fd, header.data(), header.size() * sizeof(std::uint64_t)) &&
-       header[0] == kKvSwapMagic && header[1] == kv_swap_.size();
-  for (std::size_t i = 0; ok && i < kv_swap_.size(); ++i)
-    ok = header[2 + 2 * i] == kv_swap_[i].kept_bytes &&
-         header[3 + 2 * i] == kv_swap_[i].mapped_bytes;
-  std::vector<char> staging(kKvSwapPiece);
-  for (std::size_t i = 0; ok && i < paged_kv_.size(); ++i) {
-    auto* base = static_cast<char*>(paged_kv_[i].buffer->data());
-    for (std::size_t offset = kv_swap_[i].kept_bytes;
-         ok && offset < kv_swap_[i].mapped_bytes;) {
-      const std::size_t n =
-          std::min(kKvSwapPiece, kv_swap_[i].mapped_bytes - offset);
-      ok = ReadAll(fd, staging.data(), n);
-      if (!ok)
-        break;
-      // Ordered after the pages' own clearing on this stream.
-      if (hipMemcpyAsync(base + offset, staging.data(), n,
-                         hipMemcpyHostToDevice, stream) != hipSuccess ||
-          hipStreamSynchronize(stream) != hipSuccess) {
-        (void)hipGetLastError();
-        ok = false;
-        break;
-      }
-      offset += n;
-    }
-  }
-  (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-  ::close(fd);
-  if (!ok) {
-    AssignError(error, "reading the KV swap file failed");
-    return finish(KvSwapIn::kFailed);
-  }
-  if (PagedKvDebug())
-    std::fprintf(stderr,
-                 "[pagedkv] session=%p swapped in; device free %zu MiB\n",
-                 static_cast<void*>(this), DeviceFreeMiB());
-  return finish(KvSwapIn::kRestored);
-#endif
-}
-
-std::size_t Session::PagedKvMappedBytes() const noexcept {
-  std::size_t bytes = 0;
-  for (const auto& entry : paged_kv_)
-    bytes += entry.buffer->mapped();
-  return bytes;
-}
-
-bool Session::EnsureKv(std::uint32_t rows, std::uint32_t draft_rows,
-                       std::string* error) {
-  if (back_ && !back_->EnsureKv(rows, draft_rows, error))
-    return false;
-  if (back_)
-    draft_rows = 0;
-  if (paged_kv_.empty())
-    return true;
-  // Kernels read whole tiles past the last row and gather in blocks, so back
-  // some rows beyond the request. A page is thousands of rows, so this is
-  // almost always free.
-  constexpr std::uint32_t kSlackRows = 1024;
-  // Rounded up to the slack unit, so a decode loop that asks for one more
-  // row each step stays on the cheap path for 1024 steps at a time.
-  const auto target = [&](std::uint32_t wanted) {
-    if (wanted == 0)
-      return 0U;
-    const std::uint64_t rounded =
-        (std::uint64_t{wanted} + 2 * kSlackRows - 1) / kSlackRows * kSlackRows;
-    return static_cast<std::uint32_t>(
-        std::min<std::uint64_t>(max_context_, rounded));
-  };
-  const std::uint32_t trunk = target(rows);
-  const std::uint32_t draft = target(draft_rows);
-  if (trunk <= kv_ready_ && draft <= kv_ready_draft_)
-    return true;
-  const auto stream = owner_->stream();
-  for (auto& entry : paged_kv_) {
-    const std::uint32_t wanted = entry.draft ? draft : trunk;
-    if (wanted == 0)
-      continue;
-    const std::size_t entry_rows =
-        (std::size_t{wanted} + entry.positions_per_row - 1) /
-            entry.positions_per_row +
-        entry.extra_rows;
-    if (!entry.buffer->EnsureMapped(entry_rows * entry.row_bytes, stream,
-                                    error)) {
-      if (error != nullptr)
-        *error = "out of device memory for the KV cache at " +
-                 std::to_string(wanted) + " tokens (" + *error + ")";
-      if (PagedKvDebug())
-        std::fprintf(
-            stderr,
-            "[pagedkv] session=%p refused rows=%u (trunk %u draft %u); "
-            "mapped %zu MiB; device free %zu MiB\n",
-            static_cast<void*>(this), wanted, rows, draft_rows,
-            PagedKvMappedBytes() >> 20, DeviceFreeMiB());
-      // Buffers before this one already grew. A refused request must not keep
-      // part of what it asked for, so take them back to the last backed extent.
-      (void)hipStreamSynchronize(stream);
-      for (auto& other : paged_kv_) {
-        const std::uint32_t ready = other.draft ? kv_ready_draft_ : kv_ready_;
-        const std::size_t ready_rows =
-            ready == 0 ? 0
-                       : (std::size_t{ready} + other.positions_per_row - 1) /
-                                 other.positions_per_row +
-                             other.extra_rows;
-        other.buffer->Trim(ready_rows * other.row_bytes);
-      }
-      return false;
-    }
-  }
-  kv_ready_ = std::max(kv_ready_, trunk);
-  kv_ready_draft_ = std::max(kv_ready_draft_, draft);
-  if (PagedKvDebug())
-    std::fprintf(stderr,
-                 "[pagedkv] session=%p backed trunk %u draft %u rows; mapped "
-                 "%zu MiB; device free %zu MiB\n",
-                 static_cast<void*>(this), kv_ready_, kv_ready_draft_,
-                 PagedKvMappedBytes() >> 20, DeviceFreeMiB());
-  return true;
 }
 
 PrefillCheckpoint::~PrefillCheckpoint() {
@@ -1218,6 +910,8 @@ std::size_t Executor::CheckpointSlotBytes(const Session& session) const {
           std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
   if (c.ple_layer >= 0)
     floats += std::size_t{c.PleConvHistory()} * c.HcDim();
+  if (dflash2())  // the drafter's window (PrefillCheckpoint::dflash_window)
+    floats += std::size_t{kDflashPrefillRows} * c.hidden_size / 2;
   return floats * sizeof(float);
 }
 
@@ -1246,6 +940,8 @@ void Executor::ReleasePassCheckpointStorage() const noexcept {
 std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
     Session& source, std::span<const std::int32_t> tokens, std::uint32_t prefix,
     std::string* error_msg, std::uint32_t slot, std::uint32_t previous) const {
+  if (!MaterializeGdn(source, error_msg))
+    return nullptr;
   // Any prefix of a text pass: the recurrences store their state when they
   // reach its last row, convolution and PLE histories copy the rows before
   // it, attention splits its query groups there (as a pass ending there
@@ -1335,27 +1031,29 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
     view.ple_history_ = storage;
     storage += std::size_t{c.PleConvHistory()} * c.HcDim();
   }
-  if (source.mtp_enabled_)
+  if (source.mtp_enabled_) {
     view.mtp_.target_hidden = storage;
+    storage += std::size_t{options_.max_speculative} * c.HcDim();
+  }
+  if (dflash2())
+    checkpoint->dflash_window = storage;
   return checkpoint;
 }
 
-/// Graph key of a recorded speculative rollback; the low bits hold the kept
-/// token count.
-constexpr std::uint64_t kRollbackKey = std::uint64_t{1} << 48;
-
 void Session::TrimRollback(std::uint32_t depth) noexcept {
+  // Every caller discards or overwrites the recurrent state.
+  gdn_pending_ = 0;
+  chain_rows_ = 0;
+  gdn_conv_pending_ = 0;
+  chain_spec_ = false;
   if (depth >= rollback_depth_)
     return;
   // Keep graphs whose rows still exist. Deeper verifier graphs capture
-  // discarded pointers, as do rollbacks keeping more than `depth` tokens
-  // (they read rows 0..keep-1); ordinary decode and MTP graphs do not.
+  // discarded pointers; ordinary decode and MTP graphs do not.
   for (auto it = graphs_.begin(); it != graphs_.end();) {
-    const bool rollback = (it->first & kRollbackKey) != 0;
-    if ((rollback && (it->first & 0xFFFFU) > depth) ||
-        (!rollback && (it->first & (std::uint64_t{1} << 32)) != 0 &&
-         (it->first & (std::uint64_t{1} << 40)) == 0 &&
-         (it->first & 0xFFFFU) > depth + 1)) {
+    if ((it->first & (std::uint64_t{1} << 32)) != 0 &&
+        (it->first & (std::uint64_t{1} << 40)) == 0 &&
+        (it->first & 0xFFFFU) > depth + 1) {
       (void)hipGraphExecDestroy(it->second);
       it = graphs_.erase(it);
     } else {
@@ -1372,10 +1070,7 @@ void Session::TrimRollback(std::uint32_t depth) noexcept {
   }
   rollback_allocations_.resize(depth);
   rollback_depth_ = depth;
-  rollback_bytes_ =
-      owner_->SessionBytes(core::SessionMode::kAutoregressive, max_context_,
-                           depth) -
-      owner_->SessionBytes(core::SessionMode::kAutoregressive, max_context_, 0);
+  rollback_bytes_ = owner_->RollbackBytes(depth);
   ngram_snapshots_.resize(depth);
 }
 
@@ -1389,6 +1084,10 @@ void Session::Reset(bool reuse_mtp) {
   // addresses also retains the graphs; freeing it at every cache reassignment
   // makes later MTP requests allocate and record those shapes again. Its full
   // bound is already included in speculative SessionBytes and AllocatedBytes.
+  gdn_pending_ = 0;
+  chain_rows_ = 0;
+  gdn_conv_pending_ = 0;
+  chain_spec_ = false;
   if (!reuse_mtp || !mtp_enabled_)
     TrimRollback(0);
   snapshot_lineage_.reset();
@@ -1438,6 +1137,8 @@ Executor::~Executor() {
   for (float* p : wide_allocations_)
     (void)hipFree(p);
   (void)hipFree(verification_penalties_);
+  (void)hipFree(dflash_small_);
+  (void)hipFree(dflash_wide_);
   for (void* p : allocations_) {
     (void)hipFree(p);
   }
@@ -1448,12 +1149,15 @@ Executor::~Executor() {
   if (counts_ready_ != nullptr) {
     (void)hipEventDestroy(counts_ready_);
   }
-  for (hipEvent_t event : {side_start_, side_done_}) {
+  for (hipEvent_t event :
+       {side_start_, side_done_, prefetch_fork_, prefetch_done_}) {
     if (event != nullptr)
       (void)hipEventDestroy(event);
   }
   if (side_stream_ != nullptr)
     (void)hipStreamDestroy(side_stream_);
+  if (prefetch_stream_ != nullptr)
+    (void)hipStreamDestroy(prefetch_stream_);
   if (stream_ != nullptr) {
     qfn_mmq_release_stream(stream_);
     (void)hipStreamDestroy(stream_);
@@ -1462,176 +1166,14 @@ Executor::~Executor() {
 
 bool Executor::AllocateScratch(std::size_t T, Scratch* out,
                                std::string* error_msg) {
-  const Config& c = model_->config();
-  const DeviceModel& model = *model_;
-  const std::size_t hc_dim = c.HcDim();
-  const std::size_t hidden = c.hidden_size;
-  const std::size_t slots = T * c.num_experts_used;
+  // The second bank of the two-bank NPU prefill: a copy of the narrow set
+  // (the per-layer scratch that is not indexed by row is shared, since layers
+  // run one at a time on the stream) with buffers of its own for every row.
+  *out = narrow_s_;
   auto& a = allocations_;
-  Scratch& s = *out;
-  auto f32 = [&](std::size_t n) { return Alloc<float>(a, n, error_msg); };
-  s.tokens = Alloc<std::int32_t>(a, T, error_msg);
-  s.x_half = Alloc<std::uint16_t>(a, T * model.max_half_cols(), error_msg);
-  for (void*& slot : s.x_q8) {
-    slot = Alloc<std::uint8_t>(
-        a,
-        qfn_mmq_q8_1_bytes(static_cast<int>(kVecBatch),
-                           static_cast<int>(model.max_q8_cols())),
-        error_msg);
-  }
-  const auto q8_1 = [&](std::size_t k) {
-    return Alloc<std::uint8_t>(
-        a, qfn_mmq_q8_1_bytes(static_cast<int>(kVecBatch), static_cast<int>(k)),
-        error_msg);
-  };
-  s.xn_q8_1 = q8_1(hc_dim);
-  s.lo_q8_1 = q8_1(c.hc_low_rank);
-  s.mixed_q8_1 = q8_1(hidden);
-  s.gdn_q8_1 = q8_1(c.SsmValueDim());
-  s.ctx_q8_1 = q8_1(c.AttentionQDim());
-  s.x_q8t =
-      Alloc<std::uint8_t>(a, Q8TiledBytes(T, model.max_q8_cols()), error_msg);
-  s.res = f32(T * hc_dim);
-  s.xn = f32(T * hc_dim);
-  s.xn_half = Alloc<__half>(a, T * hc_dim, error_msg);
-  s.xn_q8t = Alloc<std::uint8_t>(a, Q8TiledBytes(T, hc_dim), error_msg);
-  s.lo = f32(T * c.hc_low_rank);
-  s.mixed = f32(T * hidden);
-  s.inject = f32(T * c.hc_count * HcInjectParts(hidden));
-  s.block_out = f32(T * hidden);
-  s.hc_defer_w = f32(T * c.hc_count);
-  // HcMixQ8Fused's counters serve only the few-token decode path, never the
-  // wide prefill chunks of bank B, so the primary scratch set owns them.
-  if (out == &s_) {
-    hc_fused_state_ =
-        Alloc<std::uint8_t>(a, HcMixQ8FusedStateBytes(), error_msg);
-  }
-  mask_words_ = c.SparseMaskWords(context_capacity_);
-  const std::size_t linear_projection = std::max<std::size_t>(
-      c.SsmConvChannels() + c.SsmValueDim(), c.ple_layer >= 0 ? hc_dim : 0);
-  const std::size_t linear_floats =
-      T * (linear_projection + 2 * c.ssm_num_v_heads + 2 * c.SsmKeyDim() +
-           2 * c.SsmValueDim()) +
-      (T + c.ssm_conv_kernel) * c.SsmConvChannels();
-  const std::size_t attention_floats =
-      T *
-      (5 * c.AttentionQDim() + 4 * c.AttentionKvDim() +
-       c.indexer_heads * c.indexer_head_dim + c.indexer_head_dim + mask_words_);
-  const std::size_t expert_floats = slots * (2 * c.expert_ff + hidden);
-  // Linear/full attention and routed experts run sequentially on stream_.
-  // Their intermediates die before the next stage, including batched rows,
-  // MTP catch-up and the deferred MoE epilogue consumed by Combine. Keep
-  // stable addresses for graph replay without reserving all three stages.
-  float* const stage =
-      f32(std::max({linear_floats, attention_floats, expert_floats,
-                    T * (linear_projection + hc_dim)}));
-  if (stage == nullptr) {
-    return false;
-  }
-  // Mixer gates die before attention/experts start. PLE also uses this
-  // buffer as its key, so keep it beyond PLE's gated output at stage.
-  s.hc_gate = stage + T * linear_projection;
-  float* cursor = stage;
-  const auto take = [&](std::size_t count) {
-    float* result = cursor;
-    cursor += count;
-    return result;
-  };
-  // Stacked and separate SSM projections are mutually exclusive. MTP's
-  // projected embedding is consumed before attention and reuses this space.
-  s.qkvz = take(T * linear_projection);
-  s.qkv = s.qkvz;
-  s.z = s.qkvz != nullptr ? s.qkvz + T * c.SsmConvChannels() : nullptr;
-  s.alpha_beta = take(T * 2 * c.ssm_num_v_heads);
-  s.conv_scratch = take((T + c.ssm_conv_kernel) * c.SsmConvChannels());
-  s.qn = take(T * c.SsmKeyDim());
-  s.kn = take(T * c.SsmKeyDim());
-  s.gdn_raw = take(T * c.SsmValueDim());
-  s.gdn_out = take(T * c.SsmValueDim());
-  cursor = stage;
-  s.qg = take(T * (2 * c.AttentionQDim() + 2 * c.AttentionKvDim()));
-  s.q = take(T * c.AttentionQDim());
-  s.attn_gate = take(T * c.AttentionQDim());
-  s.k = take(T * c.AttentionKvDim());
-  s.v = take(T * c.AttentionKvDim());
-  s.iq = take(T * c.indexer_heads * c.indexer_head_dim);
-  s.ik = take(T * c.indexer_head_dim);
-  s.mask = reinterpret_cast<std::uint32_t*>(take(T * mask_words_));
-  s.ctx = take(T * c.AttentionQDim());
-  // Keep score/selection traffic near the device cache size. Captured
-  // verification still needs all its rows at the maximum context.
-  const std::size_t score_stride = std::size_t{mask_words_} * 32;
-  if (out == &s_)
-    select_score_floats_ =
-        std::max(kVecBatch * score_stride,
-                 std::min(std::size_t{5 * 1024 * 1024}, 512 * score_stride));
-  s.scores = f32(select_score_floats_);
-  s.attn_partials = f32(static_cast<std::size_t>(kVecBatch) * c.num_heads *
-                        kAttnSplits * (c.head_dim + 2));
-  s.attn_lists = Alloc<std::uint32_t>(
-      a, std::size_t{kVecBatch} * (c.indexer_top_k / c.compress_ratio),
-      error_msg);
-  s.attn_counts = Alloc<std::uint32_t>(a, kVecBatch, error_msg);
-  if (c.ple_layer >= 0) {
-    // PLE finishes before this layer's mixer/SSM. Its gate consumes key
-    // and query before normalization/convolution reuse those two buffers.
-    // The gated input stays separate until PleInject consumes both outputs.
-    s.ple_key = s.hc_gate;
-    s.ple_value = s.block_out;
-    s.ple_query = s.xn;
-    s.ple_gated = s.qkvz;
-    s.ple_norm = s.hc_gate;
-    s.ple_conv = s.xn;
-    s.ple_history_scratch =
-        f32(static_cast<std::size_t>(c.PleConvHistory()) * hc_dim);
-    // The quantizer reads each n-gram row once. On this UMA target it can
-    // consume the coherent reader buffer directly, without another device
-    // allocation or upload. Its address stays fixed for graph replay; the
-    // next-chunk prefetch uses separate storage until this forward finishes.
-    if (out == &s_ && OwnsPle()) {
-      void* pinned = nullptr;
-      if (!Check(host_allocations_.Allocate(
-                     &pinned, T * c.PleEmbeddingDim() * sizeof(float),
-                     hipHostMallocMapped | hipHostMallocCoherent),
-                 "pinned n-gram buffer", error_msg)) {
-        return false;
-      }
-      host_emb_ = static_cast<float*>(pinned);
-      if (!Check(hipHostGetDevicePointer(reinterpret_cast<void**>(&s.ple_emb),
-                                         pinned, 0),
-                 "mapped n-gram buffer", error_msg)) {
-        return false;
-      }
-      host_rows_.resize(T * c.ple_heads);
-      if (ngram_)
-        ngram_->ReserveGather(T * c.ple_heads);
-    }
-  }
-  s.router = f32(T * (c.num_experts + 1));
-  s.ids = Alloc<std::int32_t>(a, slots, error_msg);
-  s.ids_cold = Alloc<std::int32_t>(a, slots, error_msg);
-  s.expert_counts = Alloc<std::uint32_t>(a, c.num_experts, error_msg);
-  {
-    const std::size_t compact = RoutedCompactRows(slots, c.num_experts);
-    s.routed_bounds = Alloc<std::int32_t>(a, c.num_experts + 1, error_msg);
-    s.routed_cursors = Alloc<std::int32_t>(a, c.num_experts, error_msg);
-    s.rows_token = Alloc<std::int32_t>(a, compact, error_msg);
-    s.rows_slot = Alloc<std::int32_t>(a, compact, error_msg);
-    s.routed_tiles =
-        Alloc<std::int32_t>(a, 3 * RoutedTileCapacity(slots, c), error_msg);
-  }
-  s.weights = f32(slots);
-  cursor = stage;
-  s.gate_e = take(slots * c.expert_ff);
-  s.up_e = take(slots * c.expert_ff);
-  s.down_e = take(slots * hidden);
-  s.shexp_gate = f32(T * c.shared_expert_ff);
-  s.shexp_up = f32(T * c.shared_expert_ff);
-  s.shexp_out = f32(T * hidden);
-  s.shexp_half = Alloc<__half>(a, T * c.shared_expert_ff, error_msg);
-  s.logits =
-      f32(static_cast<std::size_t>(options_.max_logit_rows) * c.vocab_size);
-  return true;
+  return CarveRowScratch(*out, T, [&](std::size_t bytes) -> void* {
+    return Alloc<std::uint8_t>(a, bytes, error_msg);
+  });
 }
 
 std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
@@ -1644,6 +1186,18 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->options_ = options;
   e->options_.max_batch = std::max<std::uint32_t>(1, options.max_batch);
   e->pipeline_rows_ = options.pipeline_rows;
+  e->narrow_batch_ =
+      options.narrow_batch == 0
+          ? e->options_.max_batch
+          : std::min(options.narrow_batch, e->options_.max_batch);
+  if (e->narrow_batch_ < e->options_.max_batch) {
+    // Wide passes run on their own scratch, mapped only while they run
+    // (#952). Without demand mapping, every pass is narrow.
+    e->scratch_arena_ = gufo::mem::ScratchArena::Reserve(
+        std::size_t{e->options_.max_batch} * kArenaRowBytesBound, error_msg);
+    if (!e->scratch_arena_)
+      e->options_.max_batch = e->narrow_batch_;
+  }
   e->options_.max_logit_rows = std::clamp<std::uint32_t>(
       options.max_logit_rows, 1, e->options_.max_batch);
   e->options_.max_speculative = std::clamp<std::uint32_t>(
@@ -1658,9 +1212,19 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     return nullptr;
   // The first greedy verification otherwise resolves the shared argmax
   // module on the decode path. Preparation launches no trial kernels.
-  if (e->has_mtp() && !Check(gufo::hip::PrepareBatchedGPUArgmax(),
-                             "MTP argmax preparation", error_msg))
+  if (e->speculative() && !Check(gufo::hip::PrepareBatchedGPUArgmax(),
+                                 "MTP argmax preparation", error_msg))
     return nullptr;
+  if (e->dflash2()) {
+    const std::size_t row = std::size_t{d2::kFeat} * sizeof(_Float16);
+    if (!Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_small_),
+                         kWideRows * row),
+               "DFlash2 features", error_msg) ||
+        !Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_wide_),
+                         (kMaxPassCheckpoints + 1) * kDflashPrefillRows * row),
+               "DFlash2 features", error_msg))
+      return nullptr;
+  }
   if (!Check(hipStreamCreate(&e->stream_), "hipStreamCreate", error_msg)) {
     return nullptr;
   }
@@ -1670,7 +1234,13 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       !Check(hipEventCreateWithFlags(&e->side_start_, hipEventDisableTiming),
              "side stream fork event", error_msg) ||
       !Check(hipEventCreateWithFlags(&e->side_done_, hipEventDisableTiming),
-             "side stream join event", error_msg)) {
+             "side stream join event", error_msg) ||
+      !Check(hipStreamCreate(&e->prefetch_stream_), "prefetch stream",
+             error_msg) ||
+      !Check(hipEventCreateWithFlags(&e->prefetch_fork_, hipEventDisableTiming),
+             "prefetch fork event", error_msg) ||
+      !Check(hipEventCreateWithFlags(&e->prefetch_done_, hipEventDisableTiming),
+             "prefetch join event", error_msg)) {
     return nullptr;
   }
   if (hipblasCreate(&e->blas_) != HIPBLAS_STATUS_SUCCESS ||
@@ -1693,12 +1263,14 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     e->yarn_max_ = c.rope_scaling;
     e->yarn_ = YarnRope{};  // every session starts unscaled
   }
+  // Pinned host staging serves both scratch sets: T is the widest pass.
   const std::size_t T = e->options_.max_batch;
+  const std::size_t Tn = e->narrow_batch_;
   e->blaslt_ = BlasLt::Create(e->stream_, error_msg);
   if (e->blaslt_ == nullptr) {
     return nullptr;
   }
-  if (MatrixRows(T)) {
+  if (MatrixRows(Tn)) {
     // The first indexer heuristic query also loads the library's code object.
     // Do that before readiness instead of leaving a ~100 ms GPU idle gap in
     // the first prefill. Exact geometry still determines every plan; no trial
@@ -1710,7 +1282,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
              tensor->type == GgmlType::kF16) &&
             !e->blaslt_->Prepare(
                 tensor->type == GgmlType::kBF16 ? HIP_R_16BF : HIP_R_16F,
-                tensor->rows, T, tensor->cols, error_msg)) {
+                tensor->rows, Tn, tensor->cols, error_msg)) {
           return nullptr;
         }
       }
@@ -1720,9 +1292,81 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   const std::size_t hidden = c.hidden_size;
   const std::size_t slots = T * c.num_experts_used;
   auto& a = e->allocations_;
-  if (!e->AllocateScratch(T, &e->s_, error_msg))
-    return nullptr;
   Scratch& s = e->s_;
+  auto f32 = [&](std::size_t n) { return Alloc<float>(a, n, error_msg); };
+  for (void*& slot : s.x_q8) {
+    slot = Alloc<std::uint8_t>(
+        a,
+        qfn_mmq_q8_1_bytes(static_cast<int>(kVecBatch),
+                           static_cast<int>(model.max_q8_cols())),
+        error_msg);
+  }
+  const auto q8_1 = [&](std::size_t k) {
+    return Alloc<std::uint8_t>(
+        a, qfn_mmq_q8_1_bytes(static_cast<int>(kVecBatch), static_cast<int>(k)),
+        error_msg);
+  };
+  s.xn_q8_1 = q8_1(hc_dim);
+  s.lo_q8_1 = q8_1(c.hc_low_rank);
+  s.mixed_q8_1 = q8_1(hidden);
+  s.gdn_q8_1 = q8_1(c.SsmValueDim());
+  s.ctx_q8_1 = q8_1(c.AttentionQDim());
+  e->hc_fused_state_ =
+      Alloc<std::uint8_t>(a, HcMixQ8FusedStateBytes(), error_msg);
+  e->gdn_fused_state_ = Alloc<std::uint8_t>(a, GdnFusedStateBytes(), error_msg);
+  e->router_fused_state_ =
+      Alloc<std::uint8_t>(a, RouterFusedStateBytes(), error_msg);
+  e->indexer_fused_state_ =
+      Alloc<std::uint8_t>(a, IndexerFusedStateBytes(), error_msg);
+  e->mask_words_ = c.SparseMaskWords(e->context_capacity_);
+  // Keep score/selection traffic near the device cache size. Captured
+  // verification still needs all its rows at the maximum context.
+  const std::size_t score_stride = std::size_t{e->mask_words_} * 32;
+  e->select_score_floats_ =
+      std::max(kVecBatch * score_stride,
+               std::min(std::size_t{5 * 1024 * 1024}, 512 * score_stride));
+  s.scores = f32(e->select_score_floats_);
+  s.attn_partials = f32(static_cast<std::size_t>(kVecBatch) * c.num_heads *
+                        kAttnSplits * (c.head_dim + 2));
+  s.attn_lists = Alloc<std::uint32_t>(
+      a, std::size_t{kVecBatch} * (c.indexer_top_k / c.compress_ratio),
+      error_msg);
+  s.attn_counts = Alloc<std::uint32_t>(a, kVecBatch, error_msg);
+  if (c.ple_layer >= 0) {
+    s.ple_history_scratch =
+        f32(static_cast<std::size_t>(c.PleConvHistory()) * hc_dim);
+    // The quantizer reads each n-gram row once. On this UMA target it can
+    // consume the coherent reader buffer directly, without another device
+    // allocation or upload. Its address stays fixed for graph replay; the
+    // next-chunk prefetch uses separate storage until this forward finishes.
+    // Both scratch sets share it, so it holds the widest pass.
+    void* pinned = nullptr;
+    if (!Check(e->host_allocations_.Allocate(
+                   &pinned, T * c.PleEmbeddingDim() * sizeof(float),
+                   hipHostMallocMapped | hipHostMallocCoherent),
+               "pinned n-gram buffer", error_msg)) {
+      return nullptr;
+    }
+    e->host_emb_ = static_cast<float*>(pinned);
+    if (!Check(hipHostGetDevicePointer(reinterpret_cast<void**>(&s.ple_emb),
+                                       pinned, 0),
+               "mapped n-gram buffer", error_msg)) {
+      return nullptr;
+    }
+    e->host_rows_.resize(T * c.ple_heads);
+    if (ngram)
+      ngram->ReserveGather(T * c.ple_heads);
+  }
+  s.expert_counts = Alloc<std::uint32_t>(a, c.num_experts, error_msg);
+  s.routed_bounds = Alloc<std::int32_t>(a, c.num_experts + 1, error_msg);
+  s.routed_cursors = Alloc<std::int32_t>(a, c.num_experts, error_msg);
+  // Buffers with a row per pass token, whole at the narrow width.
+  if (!e->CarveRowScratch(s, Tn, [&](std::size_t bytes) -> void* {
+        return Alloc<std::uint8_t>(a, bytes, error_msg);
+      }))
+    return nullptr;
+  s.logits =
+      f32(static_cast<std::size_t>(e->options_.max_logit_rows) * c.vocab_size);
   {
     void* control = nullptr;
     void* tokens = nullptr;
@@ -1754,6 +1398,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       return nullptr;
     }
     e->tiles_host_ = static_cast<std::int32_t*>(tiles);
+    e->tiles_host_capacity_ = 3 * RoutedTileCapacity(slots, c);
     e->control_host_ = static_cast<Session::Control*>(control);
     e->tokens_host_ = static_cast<std::int32_t*>(tokens);
     e->logits_host_ = static_cast<float*>(logits);
@@ -1858,14 +1503,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       }
     }
   }
-  if (model.has_mtp()) {
-    // The trunk's kept rows are session-owned. Its transient residual and
-    // mixer buffers are free while MTP constructs its input. The split
-    // projections consume h/embd before the first mixer rewrites xn/mixed.
-    s.mtp_h = s.xn;
-    s.mtp_embd = s.mixed;
-    s.mtp_eproj = s.qkvz;
-    s.mtp_res = s.res;
+  if (model.has_mtp() || e->dflash2()) {
     s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg);
     // The draft token and its confidence (float bits), one host transfer.
     s.mtp_token = Alloc<std::int32_t>(a, 2, error_msg);
@@ -1896,10 +1534,17 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
           a, rows * MtpCandidateWorkspaceSize(c.vocab_size), error_msg);
       e->verification_scratch_ids_ = Alloc<std::uint32_t>(
           a, rows * MtpCandidateWorkspaceSize(c.vocab_size), error_msg);
+      const auto mask_words = (c.vocab_size + 31U) / 32U;
+      e->verification_allowed_masks_ =
+          Alloc<std::uint32_t>(a, rows * mask_words, error_msg);
       const auto candidates = rows * (kMtpCandidates + kCompactPenaltyLimit);
       e->verification_candidates_ =
           Alloc<sampling::LogitCandidate>(a, candidates, error_msg);
       if (!Check(e->host_allocations_.Allocate(
+                     &e->verification_allowed_masks_host_,
+                     rows * mask_words * sizeof(std::uint32_t)),
+                 "pinned verification constraint masks", error_msg) ||
+          !Check(e->host_allocations_.Allocate(
                      &e->verification_candidates_host_,
                      candidates * sizeof(sampling::LogitCandidate)),
                  "pinned verification candidates", error_msg) ||
@@ -1917,9 +1562,270 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       return nullptr;
     }
   }
+  e->narrow_s_ = s;
+  e->scratch_rows_ = e->narrow_batch_;
+  if (e->scratch_arena_) {
+    // Wide passes run on a second set of the row buffers, whose pages are
+    // mapped only while such passes run; every other buffer is shared.
+    e->wide_s_ = s;
+    if (!e->CarveRowScratch(e->wide_s_, T, [&](std::size_t bytes) {
+          return e->scratch_arena_->Take(bytes, 0, error_msg);
+        }))
+      return nullptr;
+  }
+  // Stages attach once the executor's scratch exists, before the first
+  // pass (CalibrateDecodeOverlap runs MoE layers).
+  {
+    namespace fn = ext::qwen::flash_next;
+    static fn::Stages gguf_stages;
+    e->stages_ = options.stages != nullptr ? options.stages : &gguf_stages;
+    // An extension's stages may read the recurrent state themselves.
+    e->lazy_rollback_ = options.stages == nullptr ||
+                        typeid(*options.stages) == typeid(fn::Stages);
+    e->stage_impl_.executor = e.get();
+    const auto& layers = model.layers();
+    e->stage_layers_.reserve(layers.size());
+    for (std::size_t il = 0; il < layers.size(); ++il)
+      e->stage_layers_.push_back(
+          fn::LayerAccess::Make(&layers[il], static_cast<std::uint32_t>(il)));
+    const fn::Limits limits{
+        e->options_.max_batch,
+        e->narrow_batch_,
+        e->options_.max_context,
+        e->stage_layers_,
+        ToTensor(model.output()),
+        model.has_mtp() ? fn::LayerAccess::Make(&model.mtp(), fn::Layer::kMtp)
+                        : fn::Layer{}};
+    const std::size_t bytes = e->stages_->ScratchBytes(limits);
+    if (bytes != 0) {
+      if (!Check(hipMalloc(&e->stage_scratch_, bytes), "stage scratch",
+                 error_msg))
+        return nullptr;
+      e->allocations_.push_back(e->stage_scratch_);
+    }
+    if (!e->stages_->Attach({e->stage_scratch_, bytes, e->stream_, limits},
+                            error_msg))
+      return nullptr;
+    e->prompt_layer_hook_ = (e->stages_->Hooks() & fn::kPromptLayers) != 0;
+    if (e->prompt_layer_hook_)
+      e->prompt_layers_ = layers;
+  }
   if (!e->CalibrateDecodeOverlap(error_msg))
     return nullptr;
+  // The weight prefetch adds cross-stream dependencies of the same kind as
+  // the shared-expert overlap; where those cost more than the overlap saves
+  // (issue #1107), the prefetch would too.
+  e->decode_prefetch_ = e->decode_overlap_;
   return e;
+}
+
+ext::qwen::flash_next::Layer Executor::LayerHandle(
+    const DeviceLayer& l) const noexcept {
+  namespace fn = ext::qwen::flash_next;
+  const auto& layers = model_->layers();
+  if (&l >= layers.data() && &l < layers.data() + layers.size())
+    return fn::LayerAccess::Make(
+        &l, static_cast<std::uint32_t>(&l - layers.data()));
+  if (!prompt_layers_.empty() && &l >= prompt_layers_.data() &&
+      &l < prompt_layers_.data() + prompt_layers_.size())
+    return fn::LayerAccess::Make(
+        &l, static_cast<std::uint32_t>(&l - prompt_layers_.data()));
+  return fn::LayerAccess::Make(&l, fn::Layer::kMtp);
+}
+
+ext::qwen::flash_next::StageContext Executor::StageCtx(
+    const DeviceLayer* l, std::uint32_t n_tokens,
+    std::string* error_msg) const noexcept {
+  namespace fn = ext::qwen::flash_next;
+  return {
+      stream_,         prefill_phase ? fn::Phase::kPrompt : fn::Phase::kDecode,
+      n_tokens,        l != nullptr ? LayerHandle(*l) : fn::Layer{},
+      stage_defaults_, stage_scratch_,
+      error_msg};
+}
+
+bool Executor::StageLinear(const DeviceTensor& w,
+                           const ext::qwen::flash_next::LinearInput& in,
+                           float* out, std::uint32_t n_tokens,
+                           std::string* error_msg) const {
+  return stages_->Linear(StageCtx(nullptr, n_tokens, error_msg), ToTensor(w),
+                         in, out);
+}
+
+bool Executor::StageGroup(
+    std::span<const ext::qwen::flash_next::LinearJob> jobs,
+    const ext::qwen::flash_next::LinearInput& in, std::uint32_t n_tokens,
+    std::string* error_msg) const {
+  return stages_->LinearGroup(StageCtx(nullptr, n_tokens, error_msg), jobs, in);
+}
+
+bool Executor::PromptLayer(std::uint32_t il, std::uint32_t n_tokens,
+                           const DeviceLayer** layer,
+                           std::string* error_msg) const {
+  namespace fn = ext::qwen::flash_next;
+  fn::LayerEdit edit = fn::LayerAccess::MakeEdit(&prompt_layers_[il], il);
+  fn::StageContext ctx = StageCtx(&prompt_layers_[il], n_tokens, error_msg);
+  bool use = false;
+  if (!stages_->PromptLayer(ctx, edit, &use))
+    return false;
+  if (use)
+    *layer = &prompt_layers_[il];
+  return true;
+}
+
+bool Executor::CarveRowScratch(
+    Scratch& s, std::size_t T,
+    const std::function<void*(std::size_t)>& allocate) const {
+  const Config& c = config();
+  const DeviceModel& model = *model_;
+  const std::size_t hc_dim = c.HcDim();
+  const std::size_t hidden = c.hidden_size;
+  const std::size_t slots = T * c.num_experts_used;
+  bool ok = true;
+  const auto bytes = [&](std::size_t count) {
+    void* p = allocate(count);
+    ok = ok && p != nullptr;
+    return p;
+  };
+  const auto f32 = [&](std::size_t n) {
+    return static_cast<float*>(bytes(n * sizeof(float)));
+  };
+  const auto i32 = [&](std::size_t n) {
+    return static_cast<std::int32_t*>(bytes(n * sizeof(std::int32_t)));
+  };
+  s.tokens = i32(T);
+  s.x_half = bytes(T * model.max_half_cols() * sizeof(std::uint16_t));
+  s.x_q8t = bytes(Q8TiledBytes(T, model.max_q8_cols()));
+  s.res = f32(T * hc_dim);
+  s.xn = f32(T * hc_dim);
+  s.xn_half = static_cast<__half*>(bytes(T * hc_dim * sizeof(__half)));
+  s.xn_q8t = bytes(Q8TiledBytes(T, hc_dim));
+  s.lo = f32(T * c.hc_low_rank);
+  s.mixed = f32(T * hidden);
+  s.inject = f32(T * c.hc_count * HcInjectParts(hidden));
+  s.block_out = f32(T * hidden);
+  s.hc_defer_w = f32(T * c.hc_count);
+  const std::size_t linear_projection = std::max<std::size_t>(
+      c.SsmConvChannels() + c.SsmValueDim(), c.ple_layer >= 0 ? hc_dim : 0);
+  const std::size_t linear_floats =
+      T * (linear_projection + 2 * c.ssm_num_v_heads + 2 * c.SsmKeyDim() +
+           2 * c.SsmValueDim()) +
+      (T + c.ssm_conv_kernel) * c.SsmConvChannels();
+  const std::size_t attention_floats =
+      T *
+      (5 * c.AttentionQDim() + 4 * c.AttentionKvDim() +
+       c.indexer_heads * c.indexer_head_dim + c.indexer_head_dim + mask_words_);
+  const std::size_t expert_floats = slots * (2 * c.expert_ff + hidden);
+  // Linear/full attention and routed experts run sequentially on stream_.
+  // Their intermediates die before the next stage, including batched rows,
+  // MTP catch-up and the deferred MoE epilogue consumed by Combine. Keep
+  // stable addresses for graph replay without reserving all three stages.
+  float* const stage =
+      f32(std::max({linear_floats, attention_floats, expert_floats,
+                    T * (linear_projection + hc_dim)}));
+  if (stage == nullptr) {
+    return false;
+  }
+  // Mixer gates die before attention/experts start. PLE also uses this
+  // buffer as its key, so keep it beyond PLE's gated output at stage.
+  s.hc_gate = stage + T * linear_projection;
+  float* cursor = stage;
+  const auto take = [&](std::size_t count) {
+    float* result = cursor;
+    cursor += count;
+    return result;
+  };
+  // Stacked and separate SSM projections are mutually exclusive. MTP's
+  // projected embedding is consumed before attention and reuses this space.
+  s.qkvz = take(T * linear_projection);
+  s.qkv = s.qkvz;
+  s.z = s.qkvz + T * c.SsmConvChannels();
+  s.alpha_beta = take(T * 2 * c.ssm_num_v_heads);
+  s.conv_scratch = take((T + c.ssm_conv_kernel) * c.SsmConvChannels());
+  s.qn = take(T * c.SsmKeyDim());
+  s.kn = take(T * c.SsmKeyDim());
+  s.gdn_raw = take(T * c.SsmValueDim());
+  s.gdn_out = take(T * c.SsmValueDim());
+  cursor = stage;
+  s.qg = take(T * (2 * c.AttentionQDim() + 2 * c.AttentionKvDim()));
+  s.q = take(T * c.AttentionQDim());
+  s.attn_gate = take(T * c.AttentionQDim());
+  s.k = take(T * c.AttentionKvDim());
+  s.v = take(T * c.AttentionKvDim());
+  s.iq = take(T * c.indexer_heads * c.indexer_head_dim);
+  s.ik = take(T * c.indexer_head_dim);
+  s.mask = reinterpret_cast<std::uint32_t*>(take(T * mask_words_));
+  s.ctx = take(T * c.AttentionQDim());
+  if (c.ple_layer >= 0) {
+    // PLE finishes before this layer's mixer/SSM. Its gate consumes key
+    // and query before normalization/convolution reuse those two buffers.
+    // The gated input stays separate until PleInject consumes both outputs.
+    s.ple_key = s.hc_gate;
+    s.ple_value = s.block_out;
+    s.ple_query = s.xn;
+    s.ple_gated = s.qkvz;
+    s.ple_norm = s.hc_gate;
+    s.ple_conv = s.xn;
+  }
+  s.router = f32(T * (c.num_experts + 1));
+  s.ids = i32(slots);
+  const std::size_t compact = RoutedCompactRows(slots, c.num_experts);
+  s.rows_token = i32(compact);
+  s.rows_slot = i32(compact);
+  s.routed_tiles = i32(3 * RoutedTileCapacity(slots, c));
+  s.weights = f32(slots);
+  cursor = stage;
+  s.gate_e = take(slots * c.expert_ff);
+  s.up_e = take(slots * c.expert_ff);
+  s.down_e = take(slots * hidden);
+  s.shexp_gate = f32(T * c.shared_expert_ff);
+  s.shexp_up = f32(T * c.shared_expert_ff);
+  s.shexp_out = f32(T * hidden);
+  s.shexp_half =
+      static_cast<__half*>(bytes(T * c.shared_expert_ff * sizeof(__half)));
+  if (model.has_mtp()) {
+    // The trunk's kept rows are session-owned. Its transient residual and
+    // mixer buffers are free while MTP constructs its input. The split
+    // projections consume h/embd before the first mixer rewrites xn/mixed.
+    s.mtp_h = s.xn;
+    s.mtp_embd = s.mixed;
+    s.mtp_eproj = s.qkvz;
+    s.mtp_res = s.res;
+  }
+  return ok;
+}
+
+bool Executor::AcquireWidePasses() const {
+  if (!scratch_arena_)
+    return false;
+  if (scratch_arena_->transient_mapped())
+    return true;
+  // The wide set plus room for what the pass maps itself (its K/V and
+  // checkpoint pages) must fit the device heap after the state promised to
+  // sessions, and leave the host its free floor. Mapping may reclaim clean
+  // page cache: 55-91 ms for the 4.6 GiB set with no compaction stalls,
+  // while only prefills run. The RAM cache's pages are pinned and stay.
+  const std::size_t bytes = scratch_arena_->transient_bytes() + kWidePassSpare;
+  std::size_t free_bytes = 0;
+  std::size_t total_bytes = 0;
+  if (gufo::mem::MemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
+    (void)hipGetLastError();
+    return false;
+  }
+  if (free_bytes < bytes ||
+      gufo::mem::HostAvailableBytes() < gufo::mem::HostFreeFloorBytes() + bytes)
+    return false;
+  return scratch_arena_->MapTransient(nullptr);
+}
+
+void Executor::ReleaseWidePasses() const {
+  // Nothing reads the wide set once the pass that used it returned: only
+  // the shared pinned n-gram buffer outlives it, for the next prefetch.
+  // Unmapping waits for in-flight GPU work (10-15 ms measured).
+  if (!scratch_arena_ || !scratch_arena_->transient_mapped() ||
+      wide_pass_running_)
+    return;
+  scratch_arena_->ReleaseTransient();
 }
 
 bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
@@ -2085,8 +1991,9 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   // With a split the draft block, and so MTP state, lives on the back.
   s->mtp_enabled_ =
       mode == core::SessionMode::kSpeculative && model_->has_mtp();
-  if (mode == core::SessionMode::kSpeculative && !has_mtp()) {
-    AssignError(error_msg, "MTP session requires a loaded predictor");
+  if (mode == core::SessionMode::kSpeculative && !speculative()) {
+    AssignError(error_msg,
+                "speculative session requires a loaded MTP or DFlash2 drafter");
     return nullptr;
   }
   const Config& c = config();
@@ -2101,122 +2008,52 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   s->index_capacity_ = IndexerCapacity(c, options_.max_batch, max_context);
   s->linear_.resize(c.num_layers);
   s->attention_.resize(c.num_layers);
-  auto& a = s->allocations_;
-  const std::size_t kv_row = c.AttentionKvDim();
-  const std::size_t conv_elems =
-      static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
-  const std::size_t state_elems = static_cast<std::size_t>(c.ssm_num_v_heads) *
-                                  c.ssm_head_dim * c.ssm_head_dim;
-  // GUFO_PAGED_KV: K, V and the pooled indexer keys reserve address space
-  // for the whole context but get physical pages only as positions are used
-  // (Session::EnsureKv). Kernels see ordinary contiguous pointers.
-  const auto& paged = hip::LazyBufferSettings::Active();
-  auto paged_alloc = [&](std::size_t rows, std::size_t row_bytes,
-                         std::uint32_t positions_per_row,
-                         std::uint32_t extra_rows, bool draft) -> __half* {
-    std::string error;
-    auto buffer =
-        hip::LazyBuffer::Create(rows * row_bytes, paged.chunk_bytes, &error);
-    if (!buffer) {
-      AssignError(error_msg, "paged KV reservation failed: " + error);
-      a.push_back(nullptr);  // trips the allocation check below
-      return nullptr;
-    }
-    auto* pointer = static_cast<__half*>(buffer->data());
-    s->paged_kv_.push_back(
-        {std::move(buffer), row_bytes, positions_per_row, extra_rows, draft});
-    return pointer;
-  };
-  const std::size_t kv_row_bytes = kv_row * sizeof(__half);
-  const std::size_t pooled_row_bytes = c.indexer_head_dim * sizeof(__half);
-  const std::size_t pooled_rows = max_context / c.compress_ratio + 1;
+  // K/V keeps a fixed address for the whole context, backed by pages as
+  // positions are written (EnsureKv); the account charges them to the
+  // shared state budget (#715), and its margin covers the tile EnsureKv
+  // backs past the frontier. Pooled keys are regions backed whole, so
+  // checkpoints share their pages like the K/V's.
+  const SessionStateLayout layout = DeclareSessionState(mode, max_context);
+  s->state_ = gufo::mem::SessionState::Create(layout.state, error_msg);
+  if (!s->state_)
+    return nullptr;
+  const auto& state = *s->state_;
+  s->account_ = state.account();
+  s->allocated_bytes_ = state.allocated_bytes();
   for (std::uint32_t il = layer_begin(); il < layer_end(); ++il) {
+    const auto& ids = layout.layers[il];
     if (c.IsLinearLayer(il)) {
       auto& l = s->linear_[il];
-      l.conv_state =
-          Alloc<float>(a, conv_elems, error_msg, &s->allocated_bytes_);
-      l.state = Alloc<float>(a, state_elems, error_msg, &s->allocated_bytes_);
+      l.conv_state = state.data<float>(ids.conv);
+      l.state = state.data<float>(ids.state);
     } else {
       auto& at = s->attention_[il];
-      if (paged.enabled) {
-        at.k_cache = paged_alloc(max_context, kv_row_bytes, 1, 0, false);
-        at.v_cache = paged_alloc(max_context, kv_row_bytes, 1, 0, false);
-      } else {
-        at.k_cache =
-            Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
-                          error_msg, &s->allocated_bytes_);
-        at.v_cache =
-            Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
-                          error_msg, &s->allocated_bytes_);
-      }
-      at.index_k = Alloc<float>(
-          a, static_cast<std::size_t>(s->index_capacity_) * c.indexer_head_dim,
-          error_msg, &s->allocated_bytes_);
-      if (paged.enabled) {
-        at.block_k = paged_alloc(pooled_rows, pooled_row_bytes,
-                                 c.compress_ratio, 1, false);
-      } else {
-        at.block_k = Alloc<__half>(
-            a,
-            static_cast<std::size_t>(max_context / c.compress_ratio + 1) *
-                c.indexer_head_dim,
-            error_msg, &s->allocated_bytes_);
-      }
+      at.k_cache = state.data<__half>(ids.k);
+      at.v_cache = state.data<__half>(ids.v);
+      at.index_k = state.data<float>(ids.index_k);
+      at.block_k = state.data<__half>(ids.block_k);
+      s->kv_regions_.push_back(state.region(ids.k));
+      s->kv_regions_.push_back(state.region(ids.v));
+      s->pooled_regions_.push_back(state.region(ids.block_k));
     }
   }
-  if (HasPle()) {
-    const std::size_t hist =
-        static_cast<std::size_t>(c.PleConvHistory()) * c.HcDim();
-    s->ple_history_ = Alloc<float>(a, hist, error_msg, &s->allocated_bytes_);
-  }
-  s->control_ = Alloc<Session::Control>(a, 1, error_msg, &s->allocated_bytes_);
-  if (s->mtp_enabled_) {
-    // Wide copy verification keeps every row for the draft catch-up.
-    s->mtp_.target_hidden =
-        Alloc<float>(a,
-                     static_cast<std::size_t>(
-                         std::max(options_.max_speculative, max_copy_rows())) *
-                         c.HcDim(),
-                     error_msg, &s->allocated_bytes_);
-    if (paged.enabled) {
-      s->mtp_.k_cache = paged_alloc(max_context, kv_row_bytes, 1, 0, true);
-      s->mtp_.v_cache = paged_alloc(max_context, kv_row_bytes, 1, 0, true);
-    } else {
-      s->mtp_.k_cache =
-          Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
-                        error_msg, &s->allocated_bytes_);
-      s->mtp_.v_cache =
-          Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
-                        error_msg, &s->allocated_bytes_);
-    }
-    s->mtp_.index_k =
-        Alloc<float>(a, std::size_t{s->index_capacity_} * c.indexer_head_dim,
-                     error_msg, &s->allocated_bytes_);
-    if (paged.enabled) {
-      s->mtp_.block_k =
-          paged_alloc(pooled_rows, pooled_row_bytes, c.compress_ratio, 1, true);
-    } else {
-      s->mtp_.block_k = Alloc<__half>(
-          a,
-          std::size_t{max_context / c.compress_ratio + 1} * c.indexer_head_dim,
-          error_msg, &s->allocated_bytes_);
-    }
-    s->mtp_.h = Alloc<float>(a, c.HcDim(), error_msg, &s->allocated_bytes_);
-    if (!model_->draft_output().empty()) {
-      s->mtp_.draft_rows =
-          Alloc<std::uint8_t>(a,
-                              std::size_t{speculative::kDraftVocabExtraRows} *
-                                      model_->output_row_bytes() +
-                                  4096,
-                              error_msg, &s->allocated_bytes_);
-      s->mtp_.draft_ids =
-          Alloc<std::int32_t>(a, speculative::kDraftVocabExtraRows, error_msg,
-                              &s->allocated_bytes_);
-    }
-  }
-  for (void* p : a) {
-    if (p == nullptr) {
-      return nullptr;
+  if (layout.ple_history)
+    s->ple_history_ = state.data<float>(*layout.ple_history);
+  s->control_ = state.data<Session::Control>(layout.control);
+  if (layout.mtp) {
+    const auto& ids = *layout.mtp;
+    s->mtp_.target_hidden = state.data<float>(layout.mtp_target_hidden);
+    s->mtp_.k_cache = state.data<__half>(ids.k);
+    s->mtp_.v_cache = state.data<__half>(ids.v);
+    s->mtp_.index_k = state.data<float>(ids.index_k);
+    s->mtp_.block_k = state.data<__half>(ids.block_k);
+    s->mtp_.h = state.data<float>(layout.mtp_h);
+    s->mtp_kv_regions_.push_back(state.region(ids.k));
+    s->mtp_kv_regions_.push_back(state.region(ids.v));
+    s->mtp_pooled_regions_.push_back(state.region(ids.block_k));
+    if (layout.mtp_draft_rows) {
+      s->mtp_.draft_rows = state.data<std::uint8_t>(*layout.mtp_draft_rows);
+      s->mtp_.draft_ids = state.data<std::int32_t>(layout.mtp_draft_ids);
     }
   }
   // The zero fills above run on the null stream; nothing may read the new
@@ -2254,7 +2091,7 @@ bool Executor::AppendDraftRows(Session& session, std::uint32_t first,
     AssignError(error_msg, "invalid draft table append");
     return false;
   }
-  const auto& output = model_->output();
+  const auto& output = model_->draft_source();
   const std::size_t row_bytes = model_->output_row_bytes();
   for (std::size_t i = 0; i < ids.size(); ++i) {
     if (ids[i] < 0 || static_cast<std::uint32_t>(ids[i]) >= output.rows) {
@@ -2297,17 +2134,37 @@ bool Executor::ClearDraftRows(Session& session, std::uint32_t first,
 }
 
 DeviceTensor Executor::DraftTable(const Session& session) const noexcept {
-  DeviceTensor table = model_->output();
+  DeviceTensor table = model_->draft_source();
   table.data = session.mtp_.draft_rows;
   table.rows = speculative::kDraftVocabExtraRows;
   return table;
 }
 
 bool Executor::DraftLogits(const Session& session, const float* x,
-                           float* logits, std::string* error_msg) const {
+                           float* logits, bool use_sketch,
+                           std::string* error_msg) const {
   const auto& prefix = model_->draft_output();
-  if (!Dense(prefix, x, logits, 1, error_msg) ||
-      !Dense(DraftTable(session), x, logits + prefix.rows, 1, error_msg))
+  const auto& sketch = model_->draft_sketch();
+  if (use_sketch && sketch.codes != nullptr && prefix.type == GgmlType::kQ4_K &&
+      prefix.format_state == nullptr) {
+    // Exact logits for the rows that can hold the argmax, sketch logits for
+    // the rest (DeviceModel::SetDraftVocab): the argmax is the dense head's,
+    // and the confidence gate sums sketch terms for the tail (0.2% of
+    // measured gate decisions differed from the dense head's).
+    Q8Input q;
+    if (!Quantize(x, 1, prefix.cols, &q, error_msg))
+      return false;
+    if (qfn_mmq_q4_K_sketch_vec_preq(
+            sketch.codes, sketch.scales, sketch.row_scales, prefix.data, q.data,
+            logits, sketch.counters, static_cast<int>(prefix.rows),
+            static_cast<int>(prefix.cols), kDraftSketchMargin, stream_) != 0) {
+      AssignError(error_msg, "Q4_K draft head sketch failed");
+      return false;
+    }
+  } else if (!Dense(prefix, x, logits, 1, error_msg)) {
+    return false;
+  }
+  if (!Dense(DraftTable(session), x, logits + prefix.rows, 1, error_msg))
     return false;
   MaskDraftLogits(logits + prefix.rows, session.mtp_.draft_ids,
                   speculative::kDraftVocabExtraRows, stream_);
@@ -2363,7 +2220,52 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
     }
     session.rollback_depth_ = row + 1;
   }
+  return UploadRollbackTable(session, error_msg);
+}
+
+bool Executor::AllocateGdnRing(Session& session, std::string* error_msg) const {
+  const auto& c = config();
+  const std::size_t ring =
+      kGdnChainSlots * GdnRollbackRowFloats(1, c.ssm_num_k_heads,
+                                            c.ssm_num_v_heads, c.ssm_head_dim);
+  std::size_t layers = 0;
+  for (const auto& l : session.linear_)
+    layers += l.state != nullptr ? 1 : 0;
+  float* allocation = nullptr;
+  if (!Check(hip::AllocateDevice(&allocation, layers * ring * sizeof(float)),
+             "recurrent chain allocation", error_msg))
+    return false;
+  session.ring_allocation_ = allocation;
+  for (auto& l : session.linear_) {
+    if (l.state == nullptr)
+      continue;
+    l.ring = allocation;
+    allocation += ring;
+  }
   return true;
+}
+
+bool Executor::UploadRollbackTable(Session& session,
+                                   std::string* error_msg) const {
+  // The rows' addresses for GdnPending, which captured graphs read at run
+  // time: a graph recorded before these rows existed still finds them.
+  const auto& c = config();
+  if (session.rollback_table_ == nullptr &&
+      !Check(hip::AllocateDevice(
+                 &session.rollback_table_,
+                 2 * std::size_t{c.num_layers} * sizeof(RollbackRows)),
+             "rollback table", error_msg))
+    return false;
+  std::vector<RollbackRows> table(2 * std::size_t{c.num_layers});
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    table[il] = session.linear_[il].state_snapshots;
+    table[c.num_layers + il] = session.linear_[il].conv_snapshots;
+  }
+  return Check(hipMemcpyAsync(session.rollback_table_, table.data(),
+                              table.size() * sizeof(RollbackRows),
+                              hipMemcpyHostToDevice, stream_),
+               "rollback table", error_msg) &&
+         Check(hipStreamSynchronize(stream_), "rollback table", error_msg);
 }
 
 std::size_t Executor::WideSegmentFloats() const {
@@ -2445,9 +2347,120 @@ bool Executor::EnsureWideSegments(std::uint32_t segments,
   return true;
 }
 
-std::size_t Executor::SessionBytes(
-    core::SessionMode mode, std::uint32_t max_context,
-    std::uint32_t rollback_depth) const noexcept {
+bool Executor::EnsureKv(Session& session, std::uint32_t trunk_end,
+                        std::uint32_t mtp_end, std::string* error) const {
+  const auto ensure = [&](const auto& regions, std::size_t end) {
+    for (const auto& region : regions) {
+      if (!region->Ensure(end + kKvTileRows, error))
+        return false;
+      region->MapAhead(end + kKvAheadRows);
+    }
+    return true;
+  };
+  // Pooled keys stay backed whole; a restore can leave pages to map again.
+  const auto whole = [&](const auto& regions) {
+    return std::ranges::all_of(regions, [&](const auto& region) {
+      return region->Ensure(region->shape().rows, error);
+    });
+  };
+  return ensure(session.kv_regions_, trunk_end) &&
+         ensure(session.mtp_kv_regions_, mtp_end) &&
+         whole(session.pooled_regions_) && whole(session.mtp_pooled_regions_);
+}
+
+void Executor::MapKvAhead(Session& session, std::uint32_t trunk_end,
+                          std::uint32_t mtp_end) const {
+  for (const auto& region : session.kv_regions_)
+    region->MapAhead(trunk_end + kKvAheadRows);
+  for (const auto& region : session.mtp_kv_regions_)
+    region->MapAhead(mtp_end + kKvAheadRows);
+}
+
+bool Executor::UnshareKv(Session& session, bool draft, std::uint32_t first,
+                         std::uint32_t end, std::uint32_t kept,
+                         std::uint32_t first_block, std::uint32_t end_block,
+                         std::uint32_t kept_block, std::string* error) const {
+  for (const auto& region :
+       draft ? session.mtp_kv_regions_ : session.kv_regions_)
+    if (!region->PrepareWrite(first, end, kept, error))
+      return false;
+  for (const auto& region :
+       draft ? session.mtp_pooled_regions_ : session.pooled_regions_)
+    if (!region->PrepareWrite(first_block, end_block, kept_block, error))
+      return false;
+  // Replaced pages reach the device, and get their copies, only now: one
+  // barrier for every buffer. Two atomic reads when nothing was replaced.
+  const auto& regions = draft ? session.mtp_kv_regions_ : session.kv_regions_;
+  return regions.empty() || regions.front()->SettleRemaps(error);
+}
+
+Executor::SessionStateLayout Executor::DeclareSessionState(
+    core::SessionMode mode, std::uint32_t max_context) const {
+  const Config& c = config();
+  SessionStateLayout layout(kKvTileRows);
+  auto& state = layout.state;
+  const std::size_t kv_row = c.AttentionKvDim() * sizeof(__half);
+  const std::size_t index_bytes =
+      std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
+      c.indexer_head_dim * sizeof(float);
+  // Before sparse attention starts, pooling can lag by indexer_top_k rows
+  // (the raw ring, index_k). Afterwards only an incomplete block precedes
+  // the current batch; completed block keys stay in block_k, one row per
+  // compressed block.
+  const gufo::mem::RegionShape pooled{
+      .row_bytes = c.indexer_head_dim * sizeof(__half),
+      .rows = std::size_t{max_context} / c.compress_ratio + 1};
+  const auto attention = [&] {
+    SessionStateLayout::Layer ids;
+    ids.k = state.Context({.row_bytes = kv_row, .rows = max_context});
+    ids.v = state.Context({.row_bytes = kv_row, .rows = max_context});
+    ids.index_k = state.Fixed(index_bytes);
+    ids.block_k = state.Whole(pooled);
+    return ids;
+  };
+  // A layer split declares only the layers this executor owns.
+  layout.layers.resize(c.num_layers);
+  for (std::uint32_t il = layer_begin(); il < layer_end(); ++il) {
+    auto& ids = layout.layers[il];
+    if (c.IsLinearLayer(il)) {
+      ids.conv = state.Fixed(std::size_t{c.ssm_conv_kernel - 1} *
+                             c.SsmConvChannels() * sizeof(float));
+      ids.state = state.Fixed(std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim *
+                              c.ssm_head_dim * sizeof(float));
+    } else {
+      ids = attention();
+    }
+  }
+  if (HasPle())
+    layout.ple_history = state.Fixed(std::size_t{c.PleConvHistory()} *
+                                     c.HcDim() * sizeof(float));
+  layout.control = state.Fixed(sizeof(Session::Control));
+  // With a split the draft block, and so MTP state, lives on the back.
+  if (mode == core::SessionMode::kSpeculative &&
+      (model_->has_mtp() || dflash2())) {
+    // Wide copy verification keeps every verified trunk hidden row for the
+    // draft catch-up (target_hidden); h is the draft block's own row.
+    layout.mtp_target_hidden = state.Fixed(
+        std::size_t{std::max(options_.max_speculative, max_copy_rows())} *
+        c.HcDim() * sizeof(float));
+    layout.mtp = attention();
+    layout.mtp_h = state.Fixed(std::size_t{c.HcDim()} * sizeof(float));
+    if (!model_->draft_output().empty()) {
+      layout.mtp_draft_rows =
+          state.Fixed(std::size_t{speculative::kDraftVocabExtraRows} *
+                          model_->output_row_bytes() +
+                      4096);
+      layout.mtp_draft_ids =
+          state.Fixed(std::size_t{speculative::kDraftVocabExtraRows} *
+                      sizeof(std::int32_t));
+    }
+  }
+  return layout;
+}
+
+std::size_t Executor::RollbackBytes(std::uint32_t depth) const noexcept {
+  if (depth == 0)
+    return 0;
   const auto& c = config();
   const std::size_t linear = OwnedLinearLayers();
   const std::size_t attention = (layer_end() - layer_begin()) - linear;
@@ -2456,42 +2469,29 @@ std::size_t Executor::SessionBytes(
   const std::size_t state =
       std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
   const std::size_t ple =
-      HasPle() ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
-  // With paged KV the claim covers the reserve, not the whole context: the
-  // pages are mapped as sessions grow (see LazyBufferSettings).
-  const auto& paged = hip::LazyBufferSettings::Active();
-  const std::uint32_t kv_context =
-      paged.enabled ? std::min(max_context, paged.reserve_rows) : max_context;
-  const std::size_t kv =
-      2 * std::size_t{kv_context} * c.AttentionKvDim() * sizeof(__half);
-  const std::size_t index =
-      std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
-          c.indexer_head_dim * sizeof(float) +
-      std::size_t{kv_context / c.compress_ratio + 1} * c.indexer_head_dim *
-          sizeof(__half);
-  const auto rollback_state =
-      rollback_depth == 0
-          ? 0
-          : state + (rollback_depth - 1) *
-                        GdnRollbackRowFloats(1, c.ssm_num_k_heads,
-                                             c.ssm_num_v_heads, c.ssm_head_dim);
-  // MTP keeps every verified trunk hidden row (target_hidden: the verifier
-  // width, or a wide copy's) plus the draft block's own row (h).
-  const std::size_t hidden_rows =
-      std::size_t{std::max(options_.max_speculative, max_copy_rows())} + 1;
-  return ((linear * conv + ple) * (rollback_depth + 1) +
-          linear * (state + rollback_state)) *
-             sizeof(float) +
-         attention * (kv + index) + sizeof(Session::Control) +
-         (mode == core::SessionMode::kSpeculative && model_->has_mtp()
-              ? kv + index + hidden_rows * c.HcDim() * sizeof(float) +
-                    (model_->draft_output().empty()
-                         ? 0
-                         : std::size_t{speculative::kDraftVocabExtraRows} *
-                                   (model_->output_row_bytes() +
-                                    sizeof(std::int32_t)) +
-                               4096)
-              : 0);
+      c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
+  const std::size_t rollback_state =
+      state + (depth - 1) * GdnRollbackRowFloats(1, c.ssm_num_k_heads,
+                                                 c.ssm_num_v_heads,
+                                                 c.ssm_head_dim);
+  return ((linear * conv + ple) * depth + linear * rollback_state) *
+         sizeof(float);
+}
+
+std::size_t Executor::DemandMappedBytes(core::SessionMode mode,
+                                        std::uint32_t max_context) const {
+  if (!gufo::mem::DemandMapped())
+    return 0;
+  return DeclareSessionState(mode, max_context)
+      .state.ContextBytes(gufo::mem::StateBytes::kSize);
+}
+
+std::size_t Executor::SessionBytes(core::SessionMode mode,
+                                   std::uint32_t max_context,
+                                   std::uint32_t rollback_depth) const {
+  return DeclareSessionState(mode, max_context)
+             .state.Bytes(gufo::mem::StateBytes::kSize) +
+         RollbackBytes(rollback_depth);
 }
 
 std::size_t Executor::DeferredScratchBytes() const {
@@ -2613,9 +2613,9 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
   // and the rows the cache borrowed or is copying out.
   s.PreserveSnapshots(0, 0);
   if (s.continuation_hooks_) {
-    s.continuation_hooks_->BeforeWrite(false, 0, s.position_, 0, s.blocks_);
-    s.continuation_hooks_->BeforeWrite(true, 0, s.mtp_.position, 0,
-                                       s.mtp_.blocks);
+    s.continuation_hooks_->BeforeRewrite(false, 0, s.position_, 0, s.blocks_);
+    s.continuation_hooks_->BeforeRewrite(true, 0, s.mtp_.position, 0,
+                                         s.mtp_.blocks);
   }
   // A prefill checkpoint over these rows is consumed before the next
   // forward, which this precedes.
@@ -2782,9 +2782,25 @@ bool Executor::DenseF16Route(const DeviceTensor& w,
 
 bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
                      std::uint32_t n_tokens, std::string* error_msg) const {
+  if (w.format_state != nullptr) [[unlikely]] {
+    return StageLinear(w, {x, n_tokens, 1, nullptr}, out, n_tokens, error_msg);
+  }
   if (w.type == GgmlType::kQ4_K) {
-    // The draft head (DeviceModel::SetDraftVocab) as one routed expert:
-    // every row's logits are the same at any batch width.
+    // The draft head (DeviceModel::SetDraftVocab): use the dense Q4_K decode
+    // kernel at decode widths.
+    if (n_tokens <= kVecBatch && w.cols % 256 == 0) {
+      Q8Input q;
+      if (!Quantize(x, n_tokens, w.cols, &q, error_msg))
+        return false;
+      if (qfn_mmq_q4_K_dense_vec_preq(w.data, q.data, out,
+                                      static_cast<int>(w.rows),
+                                      static_cast<int>(n_tokens),
+                                      static_cast<int>(w.cols), stream_) != 0) {
+        AssignError(error_msg, "Q4_K draft head projection failed");
+        return false;
+      }
+      return true;
+    }
     if (n_tokens > kDraftHeadRows || s_.draft_head_ids == nullptr ||
         qfn_mmq_moe_vec(static_cast<int>(GgmlType::kQ4_K), w.data, x,
                         s_.draft_head_ids, out, static_cast<int>(w.rows),
@@ -2807,7 +2823,7 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     // GEMM. Both staging buffers hold max_batch rows; a wider call (the
     // draft block folds its streams into rows) runs in pieces.
     const bool f16 = DenseF16Route(w, n_tokens);
-    const std::uint32_t piece = static_cast<std::uint32_t>(options_.max_batch);
+    const std::uint32_t piece = scratch_rows_;
     for (std::uint32_t r0 = 0; r0 < n_tokens; r0 += piece) {
       const std::uint32_t rows = std::min(piece, n_tokens - r0);
       // The staging buffer may already hold this input (a producer wrote
@@ -2888,6 +2904,12 @@ void Executor::RoutedHints(const DeviceTensor& w,
       RoutedTileCols(n_tokens, config().num_experts_used, w.experts));
 }
 
+bool Executor::WaitCounts(std::uint32_t n_tokens,
+                          std::string* error_msg) const {
+  return !ExpertMatrixRows(n_tokens) ||
+         Check(hipEventSynchronize(counts_ready_), "expert counts", error_msg);
+}
+
 bool Executor::RouteHints(std::uint32_t n_tokens,
                           std::string* error_msg) const {
   // Every column tile past an expert's bucket still costs a dispatch and a
@@ -2920,8 +2942,24 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
   std::uint32_t n_tiles = 0;
   routed_tile_rows_ = RoutedTileRows(
       static_cast<std::size_t>(n_tokens) * c.num_experts_used, c);
+  std::uint64_t routed = 0;
   for (std::uint32_t e = 0; e < c.num_experts; ++e) {
     max_rows = std::max(max_rows, counts_host_[e]);
+    routed += counts_host_[e];
+  }
+  // Top-k over softmax probabilities picks an expert for every slot unless
+  // a token's router logits are not finite: then it picks none, and the
+  // expert GEMMs would run without that token (or, for a whole pass, with
+  // no tiles at all). Name the cause rather than a GEMM failure. A last-row
+  // catch-up reads the counts of the whole batch it follows.
+  const std::uint64_t slots =
+      static_cast<std::uint64_t>(n_tokens) * c.num_experts_used;
+  if (counts_tokens_ == n_tokens && routed != slots) {
+    AssignError(error_msg, "router selected no expert for " +
+                               std::to_string(slots - routed) + " of " +
+                               std::to_string(slots) +
+                               " token slots: non-finite router logits");
+    return false;
   }
   routed_max_rows_ = std::max<std::uint32_t>(1, max_rows);
   const auto append = [&](std::uint32_t tile_rows) {
@@ -2953,6 +2991,9 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
                        const std::int32_t* ids, float* out,
                        std::uint32_t n_rows, std::uint32_t n_used,
                        std::uint32_t n_tokens, std::string* error_msg) const {
+  if (w.format_state != nullptr) [[unlikely]] {
+    return StageLinear(w, {x, n_rows, n_used, ids}, out, n_tokens, error_msg);
+  }
   const int M = static_cast<int>(w.rows);
   const int K = static_cast<int>(w.cols);
   const int E = static_cast<int>(w.experts);
@@ -3000,6 +3041,15 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
                             const float* x, const std::int32_t* ids, float* out,
                             std::uint32_t n_tokens, std::uint32_t n_used,
                             std::string* error_msg) const {
+  if (a.format_state != nullptr || b.format_state != nullptr) [[unlikely]] {
+    const ext::qwen::flash_next::LinearJob jobs[] = {{ToTensor(a), out},
+                                                     {ToTensor(b), s_.up_e}};
+    if (!StageGroup(jobs, {x, n_tokens, n_used, ids}, n_tokens, error_msg))
+      return false;
+    Swiglu(out, s_.up_e, static_cast<std::size_t>(n_tokens) * n_used * a.rows,
+           stream_);
+    return true;
+  }
   const bool same_shape = a.type == b.type && a.rows == b.rows &&
                           a.cols == b.cols && a.experts == b.experts;
   if (!MatrixRows(n_tokens) && n_used <= 32 && same_shape &&
@@ -3109,6 +3159,11 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                        const float* inject_w, const DeviceMixer* next) const {
   const Config& c = config();
   inject_fused_ = nullptr;
+  const bool moe_vec = std::exchange(moe_vec_pending_, false);
+  const bool fuse_next = next != nullptr && gamma != nullptr &&
+                         !MatrixRows(n_tokens) && FusedMixer(*next, n_tokens);
+  if (moe_vec && !fuse_next)
+    PendingMoeEpilogue(n_tokens);
   // Wide batches hand the next mixer an F16 norm for its epilogue and the
   // same norm quantized into the tiled Q8 layout for its W8A8 down
   // projection: half the bytes for the combine and the epilogue, and no
@@ -3168,10 +3223,10 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   }
   // A decode batch's next mixer quantizes xn for its down projection: the
   // combine writes those rows as well, or joins that mixer's single launch.
-  if (next != nullptr && gamma != nullptr && FusedMixer(*next, n_tokens)) {
-    pending_combine_ = {next,         res,        gamma,
-                        s_.block_out, s_.inject,  inject_parts_,
-                        s_.xn,        s_.xn_q8_1, n_tokens};
+  if (fuse_next) {
+    pending_combine_ = {next,      res,           gamma, s_.block_out,
+                        s_.inject, inject_parts_, s_.xn, s_.xn_q8_1,
+                        n_tokens,  moe_vec};
     xn_q8_ready_ = {s_.xn, s_.xn_q8_1, n_tokens, c.HcDim()};
     return;
   }
@@ -3201,7 +3256,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
         !half_only && !no_f32) {
       // The combine, both projections, SiLU and the epilogue in one launch,
       // with the outputs and producer-written Q8_1 rows of the kernels below.
-      const HcFusedMix mix{
+      HcFusedMix mix{
           m.down.data,
           m.up.data,
           p.res,
@@ -3224,6 +3279,20 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
           c.hc_low_rank,
           c.rms_eps,
           1.0F / static_cast<float>(c.hc_count)};
+      if (mix_next_ != nullptr && !mix_next_->empty()) {
+        mix.next = mix_next_->data;
+        mix.next_bytes =
+            std::min(kMixNextBytes, WeightBytes(*mix_next_)) / 16 * 16;
+      }
+      if (p.moe) {
+        mix.moe_out = s_.down_e;
+        mix.moe_weights = s_.weights;
+        mix.moe_shared = s_.shexp_out;
+        mix.moe_gate = s_.router + c.num_experts;
+        mix.moe_gate_stride = c.num_experts + 1;
+        mix.moe_k = c.num_experts_used;
+        mix.moe_block_out = s_.block_out;
+      }
       if (!HcMixQ8Fused(hc_fused_state_, mix, n_tokens, stream_)) {
         AssignError(error_msg, "fused HC mixer failed");
         return false;
@@ -3237,6 +3306,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
              Dense(m.inject, s_.xn, inject, n_tokens, error_msg);
     }
     // Another mixer follows after all: run the combine Combine left.
+    if (p.moe)
+      PendingMoeEpilogue(p.n);
     HcCombineQ8_1(p.res, p.block_out, p.inject, p.inject_parts, p.gamma, p.xn,
                   p.xn_q8, p.n, c.hidden_size, c.hc_count, c.rms_eps, stream_);
   }
@@ -3667,6 +3738,19 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                                std::string* error_msg, bool projections_ready,
                                bool project_output,
                                GdnCheckpoint checkpoint) const {
+  const ext::qwen::flash_next::LinearAttentionArgs args{
+      s, n_tokens, speculative, projections_ready, project_output, checkpoint};
+  return stages_->LinearAttention(StageCtx(&l, n_tokens, error_msg), args, x,
+                                  out);
+}
+
+bool Executor::DefaultLinearAttention(const DeviceLayer& l,
+                                      Session::LinearState& s, const float* x,
+                                      float* out, std::uint32_t n_tokens,
+                                      bool speculative, std::string* error_msg,
+                                      bool projections_ready,
+                                      bool project_output,
+                                      GdnCheckpoint checkpoint) const {
   const Config& c = config();
   // A prepared NPU projection already wrote s_.qkvz (two-bank prefill).
   const bool npu_ssm = npu_ssm_ready_;
@@ -3811,16 +3895,37 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     z = s_.qkvz + channels;
     qkv_stride = z_stride = l.ssm_in.rows;
   } else if (!projections_ready) {
-    Q8Input xq;
-    if (!Quantize(x, n_tokens, c.hidden_size, &xq, error_msg) ||
-        !Dense(l.ssm_qkv, xq, s_.qkv, error_msg) ||
-        !Dense(l.ssm_gate, xq, s_.z, error_msg)) {
-      return false;
+    if (l.ssm_qkv.format_state != nullptr || l.ssm_gate.format_state != nullptr)
+        [[unlikely]] {
+      const ext::qwen::flash_next::LinearJob jobs[] = {
+          {ToTensor(l.ssm_qkv), s_.qkv}, {ToTensor(l.ssm_gate), s_.z}};
+      if (!StageGroup(jobs, {x, n_tokens, 1, nullptr}, n_tokens, error_msg))
+        return false;
+    } else {
+      Q8Input xq;
+      if (!Quantize(x, n_tokens, c.hidden_size, &xq, error_msg) ||
+          !Dense(l.ssm_qkv, xq, s_.qkv, error_msg) ||
+          !Dense(l.ssm_gate, xq, s_.z, error_msg)) {
+        return false;
+      }
     }
   }
-  if (!projections_ready &&
-      !Dense(l.ssm_alpha_beta, x, s_.alpha_beta, n_tokens, error_msg)) {
-    return false;
+  if (project_output)
+    Prefetch(n_tokens, &l.hc_ffn.down, kPrefetchMixerBytes, &l.ssm_out,
+             kPrefetchOutputBytes);
+  // GatedDeltaNet runs a decode pass's alpha/beta projection itself, inside
+  // its fused launch where it has one.
+  GdnAlphaBeta alpha_beta;
+  if (!projections_ready) {
+    const auto& w = l.ssm_alpha_beta;
+    if (w.format_state == nullptr && !MatrixRows(n_tokens) &&
+        w.rows == 2 * c.ssm_num_v_heads &&
+        (w.type == GgmlType::kF32 || w.type == GgmlType::kF16 ||
+         w.type == GgmlType::kBF16)) {
+      alpha_beta = {w.data, SmallType(w.type), x, s_.alpha_beta, w.cols};
+    } else if (!Dense(w, x, s_.alpha_beta, n_tokens, error_msg)) {
+      return false;
+    }
   }
   // Keep the same activation precision across prefill chunk boundaries.
   // The F16 epilogue reuses the F32 output allocation. Switching this
@@ -3852,7 +3957,9 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                      c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim,
                      c.ssm_conv_kernel, MatrixRows(n_tokens) && !speculative,
                      convolved, c.rms_eps, stream_, out_half, checkpoint,
-                     half_stride, out_q8_1 ? s_.gdn_q8_1 : nullptr, z_ready)) {
+                     half_stride, out_q8_1 ? s_.gdn_q8_1 : nullptr, z_ready,
+                     n_tokens <= kVecBatch ? gdn_fused_state_ : nullptr,
+                     alpha_beta, PendingFor(s))) {
     AssignError(error_msg, "DeltaNet launch failed");
     return false;
   }
@@ -3894,6 +4001,28 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                          std::string* error_msg, bool last_only,
                          bool projections_ready, bool project_output,
                          PassCheckpoints checkpoints) const {
+  const ext::qwen::flash_next::AttentionArgs args{s,
+                                                  n_tokens,
+                                                  pos,
+                                                  first_block,
+                                                  start_pos,
+                                                  pool_grid,
+                                                  max_context,
+                                                  sparse,
+                                                  last_only,
+                                                  projections_ready,
+                                                  project_output,
+                                                  checkpoints};
+  return stages_->Attention(StageCtx(&l, n_tokens, error_msg), args, x, out);
+}
+
+bool Executor::DefaultAttention(
+    const DeviceLayer& l, Session::AttentionState& s, const float* x,
+    float* out, std::uint32_t n_tokens, const std::uint32_t* pos,
+    const std::uint32_t* first_block, std::uint32_t start_pos,
+    std::uint32_t pool_grid, std::uint32_t max_context, bool sparse,
+    std::string* error_msg, bool last_only, bool projections_ready,
+    bool project_output, PassCheckpoints checkpoints) const {
   const Config& c = config();
   const std::uint32_t kv_row = c.AttentionKvDim();
   const std::uint32_t index_capacity =
@@ -3935,6 +4064,18 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                     n_tokens, c.num_heads, c.head_dim, kv_row, stream_);
       }
     }
+  } else if (!projections_ready && (l.attn_q.format_state != nullptr ||
+                                    l.attn_k.format_state != nullptr ||
+                                    l.attn_v.format_state != nullptr))
+      [[unlikely]] {
+    const ext::qwen::flash_next::LinearJob jobs[] = {
+        {ToTensor(l.attn_q), s_.qg},
+        {ToTensor(l.attn_k), s_.k},
+        {ToTensor(l.attn_v), s_.v}};
+    if (!StageGroup(jobs, {x, n_tokens, 1, nullptr}, n_tokens, error_msg))
+      return false;
+    UnpackQGate(s_.qg, 2 * c.AttentionQDim(), s_.q, s_.attn_gate, nullptr,
+                nullptr, n_tokens, c.num_heads, c.head_dim, 0, stream_);
   } else {
     Q8Input xq;
     if (!projections_ready &&
@@ -3947,6 +4088,9 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     UnpackQGate(s_.qg, 2 * c.AttentionQDim(), s_.q, s_.attn_gate, nullptr,
                 nullptr, n_tokens, c.num_heads, c.head_dim, 0, stream_);
   }
+  if (project_output && !sparse)
+    Prefetch(n_tokens, &l.hc_ffn.down, kPrefetchMixerBytes, &l.attn_out,
+             kPrefetchOutputBytes);
   if (!prepared) {
     RmsNormRows(s_.q, l.attn_q_norm.f32(), s_.q, n_tokens * c.num_heads,
                 c.head_dim, 1, c.rms_eps, stream_);
@@ -3960,9 +4104,49 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     StoreKv(s_.v, s.v_cache, n_tokens, kv_row, pos, stream_);
   }
 
+  // A sparse decode pass runs its whole indexer in one launch (see
+  // IndexerDecodeFusedKernel); other passes take the separate launches.
+  const auto small = [](const DeviceTensor& w) {
+    return w.format_state == nullptr &&
+           (w.type == GgmlType::kF32 || w.type == GgmlType::kF16 ||
+            w.type == GgmlType::kBF16);
+  };
+  const bool indexed =
+      sparse && s.index_k != nullptr && !projections_ready &&
+      !MatrixRows(n_tokens) && small(l.indexer_k) && small(l.indexer_q) &&
+      l.indexer_k.type == l.indexer_q.type &&
+      l.indexer_k.rows == c.indexer_head_dim &&
+      l.indexer_q.rows == c.indexer_heads * c.indexer_head_dim &&
+      l.indexer_k.cols == l.indexer_q.cols &&
+      IndexerDecodeFused({.wk = l.indexer_k.data,
+                          .wq = l.indexer_q.data,
+                          .type = SmallType(l.indexer_k.type),
+                          .x = x,
+                          .k = l.indexer_k.cols,
+                          .ik = s_.ik,
+                          .iq = s_.iq,
+                          .ring = s.index_k,
+                          .q_gamma = l.indexer_q_norm.f32(),
+                          .k_gamma = l.indexer_k_norm.f32(),
+                          .blocks = s.block_k,
+                          .first_block = first_block,
+                          .start_pos = pos,
+                          .n_tokens = n_tokens,
+                          .heads = c.indexer_heads,
+                          .dim = c.indexer_head_dim,
+                          .ratio = c.compress_ratio,
+                          .rotary_dim = c.rotary_dim,
+                          .theta = c.rope_theta,
+                          .eps = c.rms_eps,
+                          .capacity = index_capacity,
+                          .pool_blocks = pool_grid,
+                          .rope = s.rope,
+                          .yarn = yarn_,
+                          .state = indexer_fused_state_},
+                         stream_);
   // Raw keys survive only until pooling. The ring holds the initial
   // pre-budget backlog and a batch, independently for trunk and predictor.
-  if (s.index_k != nullptr) {
+  if (s.index_k != nullptr && !indexed) {
     if (!(projections_ready
               ? DenseBatch(l.indexer_k, x, s_.ik, n_tokens, error_msg)
               : Dense(l.indexer_k, x, s_.ik, n_tokens, error_msg))) {
@@ -3973,18 +4157,20 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   }
   const std::uint32_t* mask = nullptr;
   if (sparse) {
-    if (!Dense(l.indexer_q, x, s_.iq, n_tokens, error_msg)) {
-      return false;
+    if (!indexed) {
+      if (!Dense(l.indexer_q, x, s_.iq, n_tokens, error_msg)) {
+        return false;
+      }
+      RmsNormRows(s_.iq, l.indexer_q_norm.f32(), s_.iq,
+                  n_tokens * c.indexer_heads, c.indexer_head_dim, 1, c.rms_eps,
+                  stream_);
+      Rope(s_.iq, n_tokens, c.indexer_heads, c.indexer_head_dim, c.rotary_dim,
+           pos, c.rope_theta, stream_, s.rope, yarn_);
+      PoolIndexerBlocks(s.index_k, l.indexer_k_norm.f32(), s.block_k,
+                        first_block, pos, n_tokens, pool_grid, c.compress_ratio,
+                        c.indexer_head_dim, c.rotary_dim, c.rope_theta,
+                        c.rms_eps, index_capacity, stream_, s.rope, yarn_);
     }
-    RmsNormRows(s_.iq, l.indexer_q_norm.f32(), s_.iq,
-                n_tokens * c.indexer_heads, c.indexer_head_dim, 1, c.rms_eps,
-                stream_);
-    Rope(s_.iq, n_tokens, c.indexer_heads, c.indexer_head_dim, c.rotary_dim,
-         pos, c.rope_theta, stream_, s.rope, yarn_);
-    PoolIndexerBlocks(s.index_k, l.indexer_k_norm.f32(), s.block_k, first_block,
-                      pos, n_tokens, pool_grid, c.compress_ratio,
-                      c.indexer_head_dim, c.rotary_dim, c.rope_theta, c.rms_eps,
-                      index_capacity, stream_, s.rope, yarn_);
     // Align score rows to full cache lines. The selector still considers
     // only complete causal blocks, so padding cannot change the ranking.
     // Wide prefill is never captured: compact score rows to the populated
@@ -4157,8 +4343,21 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   if (!last_only)
     ProfMark(0, n_tokens);
   // Router logits and the shared-expert gate come out of one GEMM.
-  if (!Dense(l.router, x, s_.router, n_tokens, error_msg)) {
-    return false;
+  // A decode pass projects and selects in one launch (see RouterFusedKernel).
+  const bool fused =
+      l.router.format_state == nullptr && !MatrixRows(n_tokens) &&
+      l.router.rows == c.num_experts + 1 &&
+      (l.router.type == GgmlType::kF32 || l.router.type == GgmlType::kF16 ||
+       l.router.type == GgmlType::kBF16) &&
+      RouterFused(l.router.data, SmallType(l.router.type), x, s_.router, s_.ids,
+                  s_.weights, n_tokens, l.router.rows, l.router.cols,
+                  c.num_experts, used, router_fused_state_, stream_);
+  if (!fused) {
+    if (!Dense(l.router, x, s_.router, n_tokens, error_msg)) {
+      return false;
+    }
+    RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
+               c.num_experts, used, stream_);
   }
   RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
              c.num_experts, used, stream_);
@@ -4191,6 +4390,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   if (ExpertMatrixRows(n_tokens)) {
     ExpertCounts(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
                  stream_);
+    counts_tokens_ = n_tokens;
     if (!Check(hipMemcpyAsync(counts_host_, s_.expert_counts,
                               c.num_experts * sizeof(std::uint32_t),
                               hipMemcpyDeviceToHost, stream_),
@@ -4200,6 +4400,62 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
       return false;
     }
   }
+  // Only the Q8_0 shared expert overlaps (see DefaultMoeFfn).
+  const bool overlap = (ExpertMatrixRows(n_tokens) ||
+                        (decode_overlap_ && n_tokens <= kVecBatch)) &&
+                       !last_only && l.shexp_gate.type == GgmlType::kQ8_0 &&
+                       l.shexp_up.type == GgmlType::kQ8_0 &&
+                       l.shexp_down.type == GgmlType::kQ8_0;
+  const ext::qwen::flash_next::MoeRouting routing{
+      s_.ids,
+      s_.weights,
+      s_.router,
+      c.num_experts + 1,
+      c.num_experts,
+      used,
+      counts_host_,
+      tiles_host_,
+      tiles_host_capacity_,
+      last_only,
+      overlap,
+      {s_.gate_e, s_.up_e, s_.down_e, s_.shexp_up, s_.shexp_gate, s_.shexp_out,
+       s_.expert_counts, s_.routed_bounds, s_.routed_cursors, s_.rows_token,
+       s_.rows_slot, s_.routed_tiles}};
+  // An override that forked the shared expert and failed still leaves the
+  // main stream joined (the default joins before it returns).
+  struct JoinGuard {
+    const Executor* executor;
+    ~JoinGuard() { (void)executor->JoinSide(nullptr); }
+  } join_guard{this};
+  return stages_->MoeFfn(StageCtx(&l, n_tokens, error_msg), routing, x, out);
+}
+
+bool Executor::SharedExpertRows(const DeviceLayer& l, const float* x,
+                                std::uint32_t n_tokens,
+                                std::string* error_msg) const {
+  shexp_half_ready_ = false;
+  if (!GatedDense(l.shexp_up, l.shexp_gate, x, s_.shexp_up, n_tokens,
+                  &l.shexp_down, error_msg)) {
+    return false;
+  }
+  if (shexp_half_ready_) {
+    shexp_half_ready_ = false;
+    if (!DenseF16Gemm(l.shexp_down.data, s_.shexp_half, s_.shexp_out, n_tokens,
+                      l.shexp_down.rows, l.shexp_down.cols, stream_)) {
+      AssignError(error_msg, "shared expert F16 GEMM failed");
+      return false;
+    }
+    return true;
+  }
+  return Dense(l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens, error_msg);
+}
+
+bool Executor::DefaultMoeFfn(const DeviceLayer& l,
+                             const ext::qwen::flash_next::MoeRouting& routing,
+                             const float* x, float* out, std::uint32_t n_tokens,
+                             std::string* error_msg) const {
+  const Config& c = config();
+  const bool last_only = routing.last_only;
   // The shared expert (gated by the last router row) does not depend on
   // routing. Queue its GEMMs after the count download, then prepare the
   // routed dispatch on the CPU without waiting for these GEMMs to finish.
@@ -4260,12 +4516,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   // Create measured it to pay for its joins (decode_overlap_). The
   // intermediate 9-32-row route keeps its previous serial dispatch until it
   // is separately qualified. Rows are the total token rows, not sessions.
-  const bool overlap = npu_shexp_groups != 0 ||
-                       ((ExpertMatrixRows(n_tokens) ||
-                         (decode_overlap_ && n_tokens <= kVecBatch)) &&
-                        !last_only && l.shexp_gate.type == GgmlType::kQ8_0 &&
-                        l.shexp_up.type == GgmlType::kQ8_0 &&
-                        l.shexp_down.type == GgmlType::kQ8_0);
+  const bool overlap = routing.overlap || npu_shexp_groups != 0;
   const hipStream_t main = stream_;
   if (overlap) {
     if (!Check(hipEventRecord(side_start_, main), "side stream fork",
@@ -4371,21 +4622,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
       }
       return true;
     }
-    if (!GatedDense(l.shexp_up, l.shexp_gate, x, s_.shexp_up, n_tokens,
-                    &l.shexp_down, error_msg)) {
-      return false;
-    }
-    if (shexp_half_ready_) {
-      shexp_half_ready_ = false;
-      if (!DenseF16Gemm(l.shexp_down.data, s_.shexp_half, s_.shexp_out,
-                        n_tokens, l.shexp_down.rows, l.shexp_down.cols,
-                        stream_)) {
-        AssignError(error_msg, "shared expert F16 GEMM failed");
-        return false;
-      }
-      return true;
-    }
-    return Dense(l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens, error_msg);
+    return SharedExpertRows(l, x, n_tokens, error_msg);
   };
   const bool shared_ok = shared_expert();
   if (!Check(shared_scope.Finish(), "side stream join", error_msg))
@@ -4416,6 +4653,60 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   return MoeExperts(l, x, out, n_tokens, error_msg) && JoinSide(error_msg);
 }
 
+namespace {
+
+/// Bytes of a weight in its stored layout (0 for an unhandled type).
+std::size_t WeightBytes(const DeviceTensor& w) {
+  const std::size_t n = std::size_t{w.rows} * w.cols * w.experts;
+  switch (w.type) {
+    case GgmlType::kQ8_0:
+      return n / 32 * 34;
+    case GgmlType::kF16:
+    case GgmlType::kBF16:
+      return n * 2;
+    case GgmlType::kF32:
+      return n * 4;
+    default:
+      return 0;
+  }
+}
+
+}  // namespace
+
+void Executor::Prefetch(std::uint32_t n_tokens, const DeviceTensor* a,
+                        std::size_t a_bytes, const DeviceTensor* b,
+                        std::size_t b_bytes) const {
+  if (!decode_prefetch_ || prefill_phase || n_tokens > kVecBatch)
+    return;
+  PrefetchRanges ranges;
+  for (auto [w, bytes] : {std::pair{a, a_bytes}, std::pair{b, b_bytes}}) {
+    if (w == nullptr || w->empty() || bytes == 0)
+      continue;
+    const std::size_t total = WeightBytes(*w);
+    bytes = std::min(bytes, total) / 16 * 16;
+    if (bytes == 0)
+      continue;
+    ranges.data[ranges.count] = w->data;
+    ranges.bytes[ranges.count++] = bytes;
+  }
+  if (ranges.count == 0)
+    return;
+  if (hipEventRecord(prefetch_fork_, stream_) != hipSuccess ||
+      hipStreamWaitEvent(prefetch_stream_, prefetch_fork_, 0) != hipSuccess)
+    return;
+  PrefetchRangesKernelLaunch(ranges, kPrefetchBlocks, prefetch_stream_);
+  prefetch_pending_ = true;
+}
+
+void Executor::JoinPrefetch() const {
+  if (!prefetch_pending_)
+    return;
+  prefetch_pending_ = false;
+  if (hipEventRecord(prefetch_done_, prefetch_stream_) != hipSuccess ||
+      hipStreamWaitEvent(stream_, prefetch_done_, 0) != hipSuccess)
+    (void)hipStreamSynchronize(prefetch_stream_);
+}
+
 bool Executor::JoinSide(std::string* error_msg) const {
   if (!side_pending_)
     return true;
@@ -4444,6 +4735,11 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   const std::uint32_t used = c.num_experts_used;
   const std::uint32_t slots = n_tokens * used;
   if (!RouteHints(n_tokens, error_msg)) {
+    const auto index = LayerHandle(l).index();
+    if (error_msg)
+      *error_msg += index == ext::qwen::flash_next::Layer::kMtp
+                        ? " (MTP layer)"
+                        : " (layer " + std::to_string(index) + ")";
     return false;
   }
   // GUFO_EXPERT_STATS=<file>: how often each layer's routed experts are chosen
@@ -4553,24 +4849,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   // The epilogue reads the shared expert's output.
   if (!JoinSide(error_msg))
     return false;
-  if (wmma_experts) {
-    // The combine that follows folds this epilogue into its own pass when
-    // it takes the F16 route (Combine); otherwise it runs here.
-    moe_pending_ = out == s_.block_out && !Projecting() && helper_layer_ < 0;
-    if (!moe_pending_) {
-      MoeEpilogueVec4F16(reinterpret_cast<const __half*>(s_.down_e), s_.weights,
-                         s_.shexp_out, s_.router + c.num_experts,
-                         c.num_experts + 1, out, n_tokens, used, c.hidden_size,
-                         stream_);
-    }
-  } else if (MatrixRows(n_tokens)) {
-    MoeEpilogueVec4(s_.down_e, s_.weights, s_.shexp_out,
-                    s_.router + c.num_experts, c.num_experts + 1, out, n_tokens,
-                    used, c.hidden_size, stream_);
-  } else {
-    MoeEpilogue(s_.down_e, s_.weights, s_.shexp_out, s_.router + c.num_experts,
-                c.num_experts + 1, out, n_tokens, used, c.hidden_size, stream_);
-  }
+  MoeEpilogueRows(out, n_tokens, wmma_experts);
   if (helper_layer_ >= 0) {
     // The helper's weighted sums for the experts masked above.
     if (helper_layer_wide_)
@@ -4584,6 +4863,42 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   if (wmma_experts)
     ProfMark(2, n_tokens);
   return true;
+}
+
+void Executor::MoeEpilogueRows(float* out, std::uint32_t n_tokens,
+                               bool half_down) const {
+  const Config& c = config();
+  const std::uint32_t used = c.num_experts_used;
+  if (half_down) {
+    // The combine that follows folds this epilogue into its own pass when
+    // it takes the F16 route (Combine); otherwise it runs here.
+    moe_pending_ = out == s_.block_out && !Projecting() && helper_layer_ < 0;
+    if (!moe_pending_) {
+      MoeEpilogueVec4F16(reinterpret_cast<const __half*>(s_.down_e), s_.weights,
+                         s_.shexp_out, s_.router + c.num_experts,
+                         c.num_experts + 1, out, n_tokens, used, c.hidden_size,
+                         stream_);
+    }
+  } else if (MatrixRows(n_tokens)) {
+    MoeEpilogueVec4(s_.down_e, s_.weights, s_.shexp_out,
+                    s_.router + c.num_experts, c.num_experts + 1, out, n_tokens,
+                    used, c.hidden_size, stream_);
+  } else if (moe_defer_ok_ && out == s_.block_out &&
+             used <= kFusedMoeEpilogueSlots) {
+    // The combine that follows computes it inside the next fused mixer
+    // (Combine), or launches it there.
+    moe_vec_pending_ = true;
+  } else {
+    MoeEpilogue(s_.down_e, s_.weights, s_.shexp_out, s_.router + c.num_experts,
+                c.num_experts + 1, out, n_tokens, used, c.hidden_size, stream_);
+  }
+}
+
+void Executor::PendingMoeEpilogue(std::uint32_t n_tokens) const {
+  const Config& c = config();
+  MoeEpilogue(s_.down_e, s_.weights, s_.shexp_out, s_.router + c.num_experts,
+              c.num_experts + 1, s_.block_out, n_tokens, c.num_experts_used,
+              c.hidden_size, stream_);
 }
 
 bool Executor::KeepHiddenRow(Session& session, std::uint32_t row,
@@ -4631,13 +4946,22 @@ bool Executor::CopyTrunkHidden(const Session& session, std::span<float> hidden,
 bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
                        bool candidates, const Session* draft,
                        std::string* error_msg) const {
+  const ext::qwen::flash_next::MtpHeadArgs args{head, res, token, candidates,
+                                                draft};
+  return stages_->MtpHead(StageCtx(nullptr, 1, error_msg), args);
+}
+
+bool Executor::DefaultMtpHead(const DeviceMixer& head, const float* res,
+                              bool token, bool candidates, const Session* draft,
+                              std::string* error_msg) const {
   const std::uint32_t prefix = model_->draft_output().rows;
   const std::uint32_t rows = draft != nullptr
                                  ? prefix + speculative::kDraftVocabExtraRows
                                  : model_->output().rows;
   if (!HcMix(head, res, false, s_.mixed, nullptr, 1, error_msg) ||
       !(draft != nullptr
-            ? DraftLogits(*draft, s_.mixed, s_.logits, error_msg)
+            ? DraftLogits(*draft, s_.mixed, s_.logits, token && !candidates,
+                          error_msg)
             : Dense(model_->output(), s_.mixed, s_.logits, 1, error_msg))) {
     return false;
   }
@@ -4677,8 +5001,16 @@ bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
 }
 
 bool Executor::Run(Session& session, std::uint64_t key, bool graph,
-                   const std::function<bool()>& body, std::string* error_msg,
+                   const std::function<bool()>& pass, std::string* error_msg,
                    bool synchronize) const {
+  // Every pass (and so every capture) ends with its weight prefetches joined.
+  const auto body = [&] {
+    struct Join {
+      const Executor* executor;
+      ~Join() { executor->JoinPrefetch(); }
+    } join{this};
+    return pass();
+  };
   if (helper_pass_.rows == 0 || !helper_)
     return RunImpl(session, key, graph, body, error_msg, synchronize);
   static const bool trace = std::getenv("GUFO_EXPERT_TRACE") != nullptr;
@@ -5071,10 +5403,28 @@ bool Executor::ForwardStage(Session& session,
       return false;
     }
   }
-  if (n == 0 || n > options_.max_batch ||
+  if (n == 0 || n > pass_rows() ||
       (speculative && n > options_.max_speculative)) {
     AssignError(error_msg, "token batch is empty or exceeds the batch limit");
     return false;
+  }
+  // A wide pass runs on the wide scratch set; ReleaseWidePasses() leaves it
+  // mapped until the pass is done.
+  struct WidePassScope {
+    const Executor* executor;
+    bool wide;
+    ~WidePassScope() {
+      if (wide) {
+        executor->UseScratch(executor->narrow_s_);
+        executor->scratch_rows_ = executor->narrow_batch_;
+        executor->wide_pass_running_ = false;
+      }
+    }
+  } wide_scope{this, n > narrow_batch_};
+  if (wide_scope.wide) {
+    wide_pass_running_ = true;
+    scratch_rows_ = options_.max_batch;
+    UseScratch(wide_s_);
   }
   if (n_logits > n || n_logits > options_.max_logit_rows) {
     AssignError(error_msg, "requested logit rows exceed the batch or limit");
@@ -5084,8 +5434,9 @@ bool Executor::ForwardStage(Session& session,
     AssignError(error_msg, "session context is full");
     return false;
   }
-  if (!session.EnsureKv(session.position_ + static_cast<std::uint32_t>(n), 0,
-                        error_msg))
+  if (!EnsureKv(session, session.position_ + n,
+                session.mtp_enabled_ ? session.mtp_.position + n : 0,
+                error_msg))
     return false;
   for (auto t : tokens) {
     if (t < 0 || static_cast<std::uint32_t>(t) >= c.vocab_size) {
@@ -5104,21 +5455,31 @@ bool Executor::ForwardStage(Session& session,
   }
   if (speculative && !EnsureRollback(session, n - 1, error_msg))
     return false;
-  // Failed eager/captured work can still be reading pinned inputs. Drain it
-  // before another request reuses those buffers; successful forwards already
-  // synchronize below and need no additional wait.
+  // Failed eager/captured work can still be reading pinned inputs, and the
+  // n-gram reader can still be writing pinned rows. Drain both before another
+  // request reuses those buffers, and drop the pass's deferred residual, MoE
+  // and Q8 state so the next pass does not consume it. Successful forwards
+  // already synchronize below and need no additional wait.
   struct PinnedInputGuard {
+    const Executor* executor;
     hipStream_t stream;
     NpuGemm* npu;
     bool completed{false};
     ~PinnedInputGuard() {
       if (!completed) {
+        if (executor->ple_pending_)
+          (void)executor->WaitPle(nullptr);
         if (npu != nullptr)
           (void)npu->Wait(stream);
         (void)hipStreamSynchronize(stream);
+        // The next forward must not reuse this pass's deferred scratch.
+        executor->defer_residual_ = false;
+        executor->res_deferred_ = false;
+        executor->moe_pending_ = false;
+        executor->DropReadyQ8();
       }
     }
-  } pinned_inputs{stream_, model_->npu()};
+  } pinned_inputs{this, stream_, model_->npu()};
   npu_ssm_ready_ = false;
   npu_qkv_ready_ = false;
   const bool npu_ok_at_start =
@@ -5159,11 +5520,47 @@ bool Executor::ForwardStage(Session& session,
   // buffers the graph nodes point at: tokens, the control block (positions
   // the kernels read on the device) and the n-gram rows.
   std::copy(tokens.begin(), tokens.end(), tokens_host_);
+  // A decode pass rebuilds a pending rollback's recurrent state itself;
+  // every decode-sized pass passes the word, so captured graphs read it.
+  const bool lazy_gdn = lazy_rollback_ && n <= kVecBatch;
+  if ((!lazy_gdn || prefill_phase || !checkpoints.empty()) &&
+      !MaterializeGdn(session, error_msg))
+    return false;
+  if (lazy_gdn && session.rollback_table_ == nullptr &&
+      !UploadRollbackTable(session, error_msg))
+    return false;
   control_host_->position = start_pos;
   control_host_->blocks = session.blocks_;
   control_host_->mtp_position = session.mtp_.position;
   control_host_->mtp_blocks = session.mtp_.blocks;
   control_host_->hidden_row = -1;
+  control_host_->gdn_keep = session.gdn_pending_.exchange(0);
+  // A decode pass leaves its recurrent state as update rows for the next one
+  // (GdnChainWords) and stores it only when the chain is full, or when it
+  // rebuilt a wide verification's rollback.
+  const bool chain = lazy_gdn && !prefill_phase && checkpoints.empty();
+  if (chain && session.ring_allocation_ == nullptr &&
+      !AllocateGdnRing(session, error_msg))
+    return false;
+  const bool flush = chain && (session.chain_rows_ + n > kGdnChainRows ||
+                               control_host_->gdn_keep != 0);
+  control_host_->gdn_chain = {chain ? session.gdn_conv_pending_ : 0,
+                              session.chain_start_,
+                              chain ? session.chain_rows_ : 0, flush};
+  if (chain)
+    session.gdn_conv_pending_ = 0;
+  struct GdnKeepScope {
+    const std::uint32_t*& word;
+    const GdnChainWords*& chain;
+    ~GdnKeepScope() {
+      word = nullptr;
+      chain = nullptr;
+    }
+  } gdn_keep_scope{gdn_keep_, gdn_chain_};
+  gdn_keep_ = lazy_gdn ? &session.control_->gdn_keep : nullptr;
+  gdn_chain_ = chain ? &session.control_->gdn_chain : nullptr;
+  gdn_table_ = session.rollback_table_;
+  gdn_layers_ = session.linear_.data();
   // Sparse selection only changes the result once a query can see more
   // than the token budget; every layer of this model shares one ratio.
   const bool sparse = c.compress_ratio > 0 && start_pos + n > c.indexer_top_k;
@@ -5181,7 +5578,8 @@ bool Executor::ForwardStage(Session& session,
                             (static_cast<std::uint64_t>(n_logits) << 16) |
                             (static_cast<std::uint64_t>(speculative) << 32) |
                             (static_cast<std::uint64_t>(sparse) << 33) |
-                            (std::uint64_t{logits != nullptr} << 34);
+                            (std::uint64_t{logits != nullptr} << 34) |
+                            (std::uint64_t{chain} << 36);
   // Expert split: decode-sized passes only; the guard clears it on any exit.
   const bool helper_wide =
       helper_ && prefill_phase && n > kVecBatch && n <= helper_->wide_rows();
@@ -5244,6 +5642,15 @@ bool Executor::ForwardStage(Session& session,
   if (npu_ok_at_start && NpuPassFailed(error_msg)) {
     return false;
   }
+  if (chain) {
+    if (flush) {
+      session.chain_start_ =
+          (session.chain_start_ + session.chain_rows_) % kGdnChainSlots;
+      session.chain_rows_ = 0;
+    }
+    session.chain_rows_ += n;
+  }
+  session.chain_spec_ = chain && speculative;
   if (n_logits > 0 && logits != nullptr) {
     std::copy_n(logits_host_, static_cast<std::size_t>(n_logits) * c.vocab_size,
                 logits);
@@ -5413,6 +5820,55 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   return true;
 }
 
+void Executor::CaptureDflash(
+    std::uint32_t il, const float* res, std::uint32_t n, bool wide,
+    std::span<PrefillCheckpoint* const> checkpoints) const {
+  const auto& layers = options_.dflash2_layers;
+  const auto it = std::find(layers.begin(), layers.end(), il);
+  if (it == layers.end() || n == 0)
+    return;
+  DflashFeatures f;
+  if (!wide) {
+    f = LastDflashFeatures(false);
+    f.ranges[0].rows = std::min(n, kWideRows);
+  } else {
+    // windows ending at each checkpoint and at the pass end, merged
+    f.data = dflash_wide_;
+    std::array<std::pair<std::uint32_t, std::uint32_t>, kMaxPassCheckpoints + 1>
+        w{};
+    std::size_t nw = 0;
+    for (const auto* c : checkpoints)
+      if (nw < kMaxPassCheckpoints && c->tokens <= n)
+        w[nw++] = {c->tokens > kDflashPrefillRows
+                       ? c->tokens - kDflashPrefillRows
+                       : 0U,
+                   c->tokens};
+    w[nw++] = {n > kDflashPrefillRows ? n - kDflashPrefillRows : 0U, n};
+    std::sort(w.begin(), w.begin() + nw);
+    std::uint32_t row = 0;
+    for (std::size_t i = 0; i < nw; ++i) {
+      auto [lo, hi] = w[i];
+      if (f.count &&
+          lo < f.ranges[f.count - 1].first + f.ranges[f.count - 1].rows) {
+        auto& last = f.ranges[f.count - 1];
+        const auto end = std::max(last.first + last.rows, hi);
+        row += end - (last.first + last.rows);
+        last.rows = end - last.first;
+        continue;
+      }
+      f.ranges[f.count++] = {lo, hi - lo, row};
+      row += hi - lo;
+    }
+  }
+  for (std::uint32_t i = 0; i < f.count; ++i)
+    d2::HcMean(stream_, res, static_cast<int>(f.ranges[i].first),
+               static_cast<int>(f.ranges[i].rows),
+               (wide ? dflash_wide_ : dflash_small_) +
+                   std::size_t{f.ranges[i].row} * d2::kFeat,
+               d2::kFeat, static_cast<int>(it - layers.begin()));
+  dflash_last_[wide ? 1 : 0] = f;
+}
+
 bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            std::uint32_t n_logits, bool download_logits,
                            bool speculative, bool sparse,
@@ -5475,7 +5931,11 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
   for (std::uint32_t il = first_layer; il < end_layer; ++il) {
     if (!session.CheckCancellation(error_msg))
       return false;
-    const DeviceLayer& l = layers[il];
+    const DeviceLayer* view = &layers[il];
+    if (prompt_layer_hook_ && prefill_phase &&
+        !PromptLayer(il, n, &view, error_msg))
+      return false;
+    const DeviceLayer& l = *view;
     if (c.IsPleLayer(il) && !Ple(l, session, n, s_.res, speculative, error_msg,
                                  embeddings_ready, checkpoints)) {
       return false;
@@ -5489,13 +5949,19 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     // A prepared layer's mixer input was produced (and sent to the NPU) ahead.
     const bool prepared_layer =
         prepared_npu_.valid && prepared_npu_.layer == il;
-    if (!prepared_layer && !HcMix(l.hc_attn, s_.res, normed, s_.mixed,
-                                  s_.inject, n, error_msg, half_only)) {
+    mix_next_ = l.linear ? &l.ssm_in : &l.attn_qkv;
+    const bool mixed_ok =
+        prepared_layer || HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject,
+                                n, error_msg, half_only);
+    mix_next_ = nullptr;
+    if (!mixed_ok)
       return false;
-    }
-    if (prepared_layer && !FinishPreparedNpu(l, n, error_msg)) {
+    if (prepared_layer && !FinishPreparedNpu(l, n, error_msg))
       return false;
-    }
+    // The mixer settled the residual (a decode pass's last combine runs in
+    // it): the drafter's features of this layer's input.
+    if (dflash2())
+      CaptureDflash(il, s_.res, n, prefill_phase, checkpoints);
     check_step("mixer input", il);
     // The last target layer's query outputs have no later cache consumer.
     // Preserve all K/V/indexer rows and the final query's original tile.
@@ -5539,8 +6005,9 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                              ? (n - needed) / 128 * 128
                              : 0U;
     const auto finish = [&](std::uint32_t rows) {
-      defer_residual_ = !Projecting() && WmmaExperts(l, rows) &&
-                        HelperWideLayer(l, rows, false) < 0;
+      defer_residual_ =
+          !Projecting() && HelperWideLayer(l, rows, false) < 0 &&
+          stages_->MoeDefersEpilogue(StageCtx(&l, rows, error_msg));
       // The wide FFN reads the mix only through its F16 rows (router, routed
       // experts) and tiled Q8 rows (shared expert).
       const bool no_f32 = prefill_phase && defer_residual_ &&
@@ -5551,11 +6018,26 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       ProjectMixerOutput(il, s_.block_out, rows);
       Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn),
               &l.hc_ffn);
-      if (!HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, rows, error_msg,
-                 false, no_f32) ||
-          !Moe(l, s_.mixed, s_.block_out, rows, error_msg))
+      mix_next_ = &l.router;
+      const bool mixed_ok = HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject,
+                                  rows, error_msg, false, no_f32);
+      mix_next_ = nullptr;
+      // A decode pass's MoE epilogue runs in the next layer's fused mixer
+      // when the combine below joins it.
+      moe_defer_ok_ = !prefill_phase && next_norm != nullptr &&
+                      il + 1 < end_layer &&
+                      FusedMixer(layers[il + 1].hc_attn, rows);
+      const bool moe_ok =
+          mixed_ok && Moe(l, s_.mixed, s_.block_out, rows, error_msg);
+      moe_defer_ok_ = false;
+      if (!moe_ok) {
+        moe_vec_pending_ = false;
         return false;
+      }
       ProjectFfnOutput(il, s_.block_out, rows);
+      // The next layer's attention mixer follows the MoE epilogue.
+      if (il + 1 < end_layer)
+        Prefetch(rows, &layers[il + 1].hc_attn.down, kPrefetchMixerBytes);
       // The next layer's mixer follows in this pass (without a PLE step:
       // next_norm is null before a PLE layer).
       check_step("moe", il);
@@ -6034,10 +6516,13 @@ bool Executor::ForwardPair(Session& session,
     AssignError(error_msg, "two-bank prefill is not available for this chunk");
     return false;
   }
-  if (!session.EnsureKv(
-          session.position_ + static_cast<std::uint32_t>(tokens.size()), 0,
-          error_msg))
-    return false;
+  {
+    const auto rows = static_cast<std::uint32_t>(tokens.size());
+    if (!EnsureKv(session, session.position_ + rows,
+                  session.mtp_enabled_ ? session.mtp_.position + rows : 0,
+                  error_msg))
+      return false;
+  }
   const Config& c = config();
   const auto n = static_cast<std::uint32_t>(tokens.size());
   if (PairDebug())
@@ -6293,6 +6778,82 @@ bool Executor::ForwardPair(Session& session,
   return true;
 }
 
+bool Executor::MaterializeGdn(const Session& session, std::string* error_msg,
+                              bool chain) const {
+  const Config& c = config();
+  if (chain && (session.chain_rows_ != 0 || session.gdn_conv_pending_ != 0)) {
+    GdnChainLayers layers;
+    for (const auto& l : session.linear_) {
+      if (l.state == nullptr)
+        continue;
+      if (layers.count == GdnChainLayers::kMax) {
+        AssignError(error_msg, "too many recurrent layers to chain");
+        return false;
+      }
+      layers.state[layers.count] = l.state;
+      layers.ring[layers.count++] = l.ring;
+    }
+    ApplyGdnChains(layers, session.chain_start_, session.chain_rows_,
+                   c.ssm_num_k_heads, c.ssm_num_v_heads, stream_);
+    session.chain_start_ =
+        (session.chain_start_ + session.chain_rows_) % kGdnChainSlots;
+    session.chain_rows_ = 0;
+    if (const auto conv = std::exchange(session.gdn_conv_pending_, 0)) {
+      const std::size_t conv_elems =
+          static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
+      for (const auto& l : session.linear_) {
+        if (l.state != nullptr &&
+            !Check(hipMemcpyAsync(l.conv_state, l.conv_snapshots.rows[conv - 1],
+                                  conv_elems * sizeof(float),
+                                  hipMemcpyDeviceToDevice, stream_),
+                   "conv rollback", error_msg))
+          return false;
+      }
+    }
+    if (!Check(hipGetLastError(), "recurrent chain", error_msg) ||
+        !Check(hipStreamSynchronize(stream_), "recurrent chain", error_msg))
+      return false;
+  }
+  const std::uint32_t keep = session.gdn_pending_.exchange(0);
+  if (keep == 0)
+    return true;
+  const std::size_t conv_elems =
+      static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
+  GdnRestoreLayers batch;
+  bool fits = conv_elems <= UINT32_MAX;
+  for (const auto& l : session.linear_) {
+    if (l.state == nullptr)
+      continue;
+    if (batch.count == GdnRestoreLayers::kMax) {
+      fits = false;
+      break;
+    }
+    batch.state[batch.count] = l.state;
+    batch.rows[batch.count] = l.state_snapshots;
+    batch.conv[batch.count] = l.conv_state;
+    batch.conv_src[batch.count++] = l.conv_snapshots.rows[keep - 1];
+  }
+  const bool batched =
+      fits &&
+      RestoreGdnLayers(batch, keep, c.ssm_num_k_heads, c.ssm_num_v_heads,
+                       static_cast<std::uint32_t>(conv_elems), stream_);
+  for (std::size_t il = 0; il < session.linear_.size() && !batched; ++il) {
+    const auto& l = session.linear_[il];
+    if (l.state == nullptr)
+      continue;
+    RestoreGdnState(l.state, l.state_snapshots, keep, c.ssm_num_k_heads,
+                    c.ssm_num_v_heads, stream_);
+    if (!Check(hipGetLastError(), "state rollback", error_msg) ||
+        !Check(hipMemcpyAsync(l.conv_state, l.conv_snapshots.rows[keep - 1],
+                              conv_elems * sizeof(float),
+                              hipMemcpyDeviceToDevice, stream_),
+               "conv rollback", error_msg))
+      return false;
+  }
+  return Check(hipGetLastError(), "state rollback", error_msg) &&
+         Check(hipStreamSynchronize(stream_), "state rollback", error_msg);
+}
+
 bool Executor::Rollback(Session& session, std::uint32_t keep,
                         std::string* error_msg, float* logits) const {
   if (back_ != nullptr) {
@@ -6314,6 +6875,11 @@ bool Executor::RollbackStage(Session& session, std::uint32_t keep,
     AssignError(error_msg, "rollback outside the pending speculative batch");
     return false;
   }
+  // A chained verification's state rows stay pending: the chain drops the
+  // rejected ones below.
+  if (!MaterializeGdn(session, error_msg, false))
+    return false;
+  const bool chained = std::exchange(session.chain_spec_, false);
   if (session.continuation_hooks_ && keep < n) {
     const auto end = session.spec_base_ + keep;
     session.continuation_hooks_->BeforeWrite(
@@ -6357,55 +6923,91 @@ bool Executor::RollbackStage(Session& session, std::uint32_t keep,
     const WideSegment* rows =
         !whole && segment != 0 ? &wide_segments_[segment - 1] : nullptr;
     const std::size_t slot = local - 1;
-    const auto restore = [&] {
-      for (std::size_t il = 0; il < session.linear_.size(); ++il) {
+    // Within the first segment, the next decode pass rebuilds the state and
+    // history from these rows itself (GdnPending); other readers apply the
+    // rollback first (MaterializeGdn).
+    bool batched = false;
+    if (chained) {
+      if (start != nullptr || rows != nullptr ||
+          session.chain_rows_ < n - keep) {
+        AssignError(error_msg, "chained rollback outside its pass");
+        return false;
+      }
+      session.chain_rows_ -= n - keep;
+      session.gdn_conv_pending_ = keep;
+      batched = true;
+    }
+    if (!batched && start == nullptr && rows == nullptr && lazy_rollback_ &&
+        session.rollback_table_ != nullptr && local < kSegment) {
+      session.gdn_pending_ = local;
+      batched = true;
+    }
+    // One launch restores every layer's state and history when it can.
+    if (start == nullptr && !batched) {
+      GdnRestoreLayers batch;
+      bool fits = true;
+      for (std::size_t il = 0; il < session.linear_.size() && fits; ++il) {
         auto& l = session.linear_[il];
-        if (l.state == nullptr) {
+        if (l.state == nullptr)
           continue;
+        if (batch.count == GdnRestoreLayers::kMax) {
+          fits = false;
+          break;
         }
-        if (start != nullptr) {
-          if (!CopyFloats(start->state_start[il], l.state, state_elems, stream_,
-                          "state rollback", error_msg) ||
-              !CopyFloats(start->conv_start[il], l.conv_state, conv_elems,
-                          stream_, "conv rollback", error_msg))
-            return false;
-          continue;
-        }
-        const auto& state_rows = rows ? rows->state[il] : l.state_snapshots;
         const auto& conv_rows = rows ? rows->conv[il] : l.conv_snapshots;
-        RestoreGdnState(l.state, state_rows, local, c.ssm_num_k_heads,
-                        c.ssm_num_v_heads, stream_);
-        if (!Check(hipGetLastError(), "state rollback", error_msg) ||
-            !CopyFloats(conv_rows.rows[slot], l.conv_state, conv_elems, stream_,
-                        "conv rollback", error_msg)) {
+        batch.state[batch.count] = l.state;
+        batch.rows[batch.count] = rows ? rows->state[il] : l.state_snapshots;
+        batch.conv[batch.count] = l.conv_state;
+        batch.conv_src[batch.count++] = conv_rows.rows[slot];
+      }
+      batched =
+          fits && conv_elems <= UINT32_MAX &&
+          RestoreGdnLayers(batch, local, c.ssm_num_k_heads, c.ssm_num_v_heads,
+                           static_cast<std::uint32_t>(conv_elems), stream_);
+      if (batched && !Check(hipGetLastError(), "state rollback", error_msg))
+        return false;
+    }
+    for (std::size_t il = 0; il < session.linear_.size() && !batched; ++il) {
+      auto& l = session.linear_[il];
+      if (l.state == nullptr) {
+        continue;
+      }
+      if (start != nullptr) {
+        if (!Check(hipMemcpyAsync(l.state, start->state_start[il],
+                                  state_elems * sizeof(float),
+                                  hipMemcpyDeviceToDevice, stream_),
+                   "state rollback", error_msg) ||
+            !Check(hipMemcpyAsync(l.conv_state, start->conv_start[il],
+                                  conv_elems * sizeof(float),
+                                  hipMemcpyDeviceToDevice, stream_),
+                   "conv rollback", error_msg))
           return false;
-        }
+        continue;
       }
-      if (session.ple_history_ == nullptr) {
-        return true;
+      const auto& state_rows = rows ? rows->state[il] : l.state_snapshots;
+      const auto& conv_rows = rows ? rows->conv[il] : l.conv_snapshots;
+      RestoreGdnState(l.state, state_rows, local, c.ssm_num_k_heads,
+                      c.ssm_num_v_heads, stream_);
+      if (!Check(hipGetLastError(), "state rollback", error_msg) ||
+          !Check(hipMemcpyAsync(l.conv_state, conv_rows.rows[slot],
+                                conv_elems * sizeof(float),
+                                hipMemcpyDeviceToDevice, stream_),
+                 "conv rollback", error_msg)) {
+        return false;
       }
+    }
+    if (session.ple_history_ != nullptr) {
       const std::size_t hist =
           static_cast<std::size_t>(c.PleConvHistory()) * c.HcDim();
       const float* source = start  ? start->ple_start
                             : rows ? rows->ple.rows[slot]
                                    : session.ple_snapshots_.rows[slot];
-      return CopyFloats(source, session.ple_history_, hist, stream_,
-                        "PLE rollback", error_msg);
-    };
-    // Tuning::recorded_rollback: ~2 operations per recurrent layer issued
-    // one by one cost ~9 ms on Windows (jaacMusic/gufo-win), so they replay
-    // as one graph per kept length. The snapshot rows they read keep their
-    // addresses until TrimRollback frees them, which also drops the graphs.
-    // A wide verification reads per-segment rows that TrimRollback does not
-    // own, so only the plain single-segment rollback is recorded.
-    const bool recordable = start == nullptr && rows == nullptr;
-    if (platform::PlatformTuning().recorded_rollback && recordable
-            ? !Run(session, kRollbackKey | keep, true, restore, error_msg,
-                   false)
-            : !restore()) {
-      return false;
-    }
-    if (session.ple_history_ != nullptr) {
+      if (!Check(
+              hipMemcpyAsync(session.ple_history_, source, hist * sizeof(float),
+                             hipMemcpyDeviceToDevice, stream_),
+              "PLE rollback", error_msg)) {
+        return false;
+      }
       session.ngram_ = session.ngram_snapshots_[keep - 1];
     }
     session.position_ = session.spec_base_ + keep;
@@ -6662,6 +7264,8 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
     AssignError(error_msg, "session belongs to another executor");
     return false;
   }
+  if (!MaterializeGdn(session, error_msg))
+    return false;
   if (session.spec_tokens_ != 0) {
     AssignError(error_msg,
                 "snapshot with a pending speculative batch; roll back first");
@@ -6840,6 +7444,8 @@ bool Executor::RestoreSnapshot(Session& session,
     AssignError(error_msg, "session belongs to another executor");
     return false;
   }
+  if (!MaterializeGdn(session, error_msg))
+    return false;
   if (payload.size() < sizeof(SnapshotHeader)) {
     AssignError(error_msg, "snapshot payload is truncated");
     return false;
@@ -6868,13 +7474,17 @@ bool Executor::RestoreSnapshot(Session& session,
     AssignError(error_msg, "snapshot positions do not fit this session");
     return false;
   }
+  if (!EnsureKv(session, h.position, h.mtp_position, error_msg))
+    return false;
+  // The payload overwrites these rows: never in a page a checkpoint shares.
+  if (!UnshareKv(session, false, 0, h.position, 0, 0, h.blocks, 0, error_msg) ||
+      !UnshareKv(session, true, 0, h.mtp_position, 0, 0, h.mtp_blocks, 0,
+                 error_msg))
+    return false;
   if (h.position - h.blocks * h.compress_ratio > session.index_capacity_) {
     AssignError(error_msg, "unpooled indexer rows exceed the ring capacity");
     return false;
   }
-  if (!session.EnsureKv(h.position, h.has_mtp != 0 ? h.mtp_position : 0,
-                        error_msg))
-    return false;
   if (h.payload_bytes != payload.size() ||
       WalkSnapshot(h, nullptr,
                    [](void*, std::uint64_t, std::uint64_t, const char*,
@@ -7266,7 +7876,7 @@ bool Executor::CanCompactMtpVerification(
          std::size_t(config.top_k) <= kMtpCandidates &&
          config.min_keep <= kMtpCandidates &&
          sampler.penalties().size() + 8 <= kCompactPenaltyLimit &&
-         !sampler.NeedsHostLogits();
+         !sampler.ForcedToken() && !sampler.HasLogitTransform();
 }
 
 bool Executor::SampledMtpCandidates(
@@ -7312,13 +7922,66 @@ bool Executor::SampledMtpCandidates(
   auto& penalties = verification_penalty_host_;
   penalties.clear();
   GreedyPenaltyRows batch{};
-  auto tentative = sampler.WithoutConstraint();
-  for (std::size_t row = 0; row < rows; ++row) {
-    const auto counts = tentative.penalties();
-    penalties.insert(penalties.end(), counts.begin(), counts.end());
-    batch.offsets[row + 1] = penalties.size();
-    if (row + 1 < rows)
-      tentative.Accept(static_cast<sampling::TokenId>(drafts[row]));
+  std::uint32_t mask_stride = 0;
+  std::uint32_t mask_active = 0;
+  if (sampler.HasConstraint() && verification_allowed_masks_ != nullptr &&
+      verification_allowed_masks_host_ != nullptr) {
+    mask_stride = (config().vocab_size + 31U) / 32U;
+    auto tentative = sampler;
+    bool constraint_alive = true;
+    std::uint32_t active_rows = 0;
+    for (std::size_t row = 0; row < rows; ++row) {
+      const auto counts = tentative.penalties();
+      penalties.insert(penalties.end(), counts.begin(), counts.end());
+      batch.offsets[row + 1] = penalties.size();
+      if (constraint_alive && !tentative.ForcedToken()) {
+        if (const auto bm = tentative.CachedConstraintBitmask();
+            bm && bm->restricts) {
+          auto* dst = verification_allowed_masks_host_ + row * mask_stride;
+          const auto copy_words =
+              std::min<std::size_t>(bm->words.size(), mask_stride);
+          std::memcpy(dst, bm->words.data(),
+                      copy_words * sizeof(std::uint32_t));
+          if (copy_words < mask_stride) {
+            std::memset(dst + copy_words, 0,
+                        (mask_stride - copy_words) * sizeof(std::uint32_t));
+          }
+          mask_active |= (std::uint32_t{1} << row);
+          active_rows = static_cast<std::uint32_t>(row + 1);
+        }
+      }
+      if (row + 1 < rows) {
+        const auto draft = static_cast<sampling::TokenId>(drafts[row]);
+        if (constraint_alive) {
+          if (tentative.AllowsToken(draft)) {
+            tentative.Accept(draft);
+          } else {
+            constraint_alive = false;
+            tentative = tentative.WithoutConstraint();
+            tentative.Accept(draft);
+          }
+        } else {
+          tentative.Accept(draft);
+        }
+      }
+    }
+    if (mask_active != 0 &&
+        !Check(
+            hipMemcpyAsync(
+                verification_allowed_masks_, verification_allowed_masks_host_,
+                std::size_t{active_rows} * mask_stride * sizeof(std::uint32_t),
+                hipMemcpyHostToDevice, stream_),
+            "verification constraint bitmask", error_msg))
+      return false;
+  } else {
+    auto tentative = sampler.WithoutConstraint();
+    for (std::size_t row = 0; row < rows; ++row) {
+      const auto counts = tentative.penalties();
+      penalties.insert(penalties.end(), counts.begin(), counts.end());
+      batch.offsets[row + 1] = penalties.size();
+      if (row + 1 < rows)
+        tentative.Accept(static_cast<sampling::TokenId>(drafts[row]));
+    }
   }
   batch.penalties = verification_penalties_;
   if (!penalties.empty() &&
@@ -7329,7 +7992,9 @@ bool Executor::SampledMtpCandidates(
     return false;
   VerificationCandidates(VerificationLogits(), batch, verification_ids_,
                          verification_scratch_ids_, verification_candidates_,
-                         rows, config().vocab_size, stream_);
+                         rows, config().vocab_size, stream_,
+                         mask_active ? verification_allowed_masks_ : nullptr,
+                         mask_stride, mask_active);
   const auto count = rows * kMtpCandidates + penalties.size();
   const bool copied = Check(
       hipMemcpyAsync(verification_candidates_host_, verification_candidates_,
@@ -7390,11 +8055,11 @@ bool Executor::MtpForward(Session& session,
     return false;
   }
 
-  if (n == 0 || n > options_.max_batch || (hidden_row < 0 && n != 1) ||
+  if (n == 0 || n > scratch_rows_ || (hidden_row < 0 && n != 1) ||
       (hidden_row >= 0 &&
        static_cast<std::uint32_t>(hidden_row) + n >
            (hidden_source
-                ? options_.max_batch
+                ? scratch_rows_
                 : std::max(options_.max_speculative, max_copy_rows())))) {
     AssignError(error_msg, "MTP batch outside the kept hidden rows");
     return false;
@@ -7416,7 +8081,7 @@ bool Executor::MtpForward(Session& session,
     AssignError(error_msg, "MTP context is full");
     return false;
   }
-  if (!session.EnsureKv(0, pos + static_cast<std::uint32_t>(n), error_msg))
+  if (!EnsureKv(session, session.position_, pos + n, error_msg))
     return false;
   if (session.continuation_hooks_)
     session.continuation_hooks_->BeforeWrite(
@@ -7431,6 +8096,7 @@ bool Executor::MtpForward(Session& session,
   control_host_->blocks = session.blocks_;
   control_host_->mtp_position = pos;
   control_host_->hidden_row = hidden_row;
+  control_host_->gdn_keep = 0;
   control_host_->mtp_blocks = session.mtp_.blocks;
   const auto& c = config();
   const bool sparse = pos + n > c.indexer_top_k;

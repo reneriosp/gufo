@@ -12,7 +12,7 @@
 #include <random>
 #include <thread>
 
-#include "src/core/embedding_cache_settings.hpp"
+#include "src/runtime/embedding_cache_settings.hpp"
 #include "src/families/qwen/vision/embedding_disk_cache.hpp"
 namespace fs = std::filesystem;
 using gufo::models::qwen::vision::EmbeddingDiskCache;

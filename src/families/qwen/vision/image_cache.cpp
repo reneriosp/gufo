@@ -4,7 +4,7 @@
 #include <functional>
 #include <stdexcept>
 
-#include "src/core/crypto/sha256.hpp"
+#include "src/platform/crypto/sha256.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
 
 namespace gufo::models::qwen::vision {
