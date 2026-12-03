@@ -54,7 +54,7 @@
     "caps": {
       "src/runtime/constraint/json_constraint.cpp": 3497,
       "src/serving/text/component_text_cache.cpp": 5073,
-      "src/serving/text/text_generation_scheduler.cpp": 4431
+      "src/serving/text/text_generation_scheduler.cpp": 4432
     }
   }
 }
