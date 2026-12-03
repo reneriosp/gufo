@@ -9,6 +9,16 @@
 #include <string>
 
 #include "src/models/qwen38_flash_next/kernels/rocm/dflash2.hpp"
+#include <gufo/ext/hip_wmma.hpp>
+
+// gfx12 has its own WMMA operand layout: route the gfx11 builtins this file
+// uses through the shared emulation (device pass of gfx12 only).
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+#define __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c) \
+  (::gufo::ext::wmma::F16((a), (b), (c)))
+#define __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(sa, a, sb, b, c, clamp) \
+  (::gufo::ext::wmma::Iu8<false>((a), (b), (c)))
+#endif
 
 namespace gufo::models::qwen38_flash_next::d2 {
 namespace {

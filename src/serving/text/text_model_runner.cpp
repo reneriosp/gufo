@@ -1010,6 +1010,9 @@ struct TextRunnerPool::Request::Impl {
   bool kv_swapped{false};
   std::filesystem::path kv_swap_file;
   std::size_t swap_released{0};
+  // The state claim (tokens) the session held when its tail went to disk:
+  // swapping back in claims it again, whatever pages were mapped at the time.
+  std::size_t swap_need_tokens{0};
   std::size_t swap_mapped{0};
   double swap_ms_value{0.0};
   bool reuse_prompt{true};
@@ -1903,6 +1906,8 @@ bool TextRunnerPool::SwapOut(Request& request, std::size_t release_bytes) {
       impl_->swap_directory /
       ("kv-swap-" + std::to_string(impl_->swap_counter.fetch_add(1) + 1) + ".bin");
   const auto started = std::chrono::steady_clock::now();
+  if (const auto account = request.state_account())
+    impl.swap_need_tokens = account->need_tokens();
   const auto out = impl_->validated.runner->SwapOutKvTail(state, release_bytes, file);
   if (out.released_bytes == 0) {
     std::error_code ignored;
@@ -1928,9 +1933,16 @@ TextRunnerPool::SwapInResult TextRunnerPool::SwapIn(Request& request) {
   if (outcome == TextModelRunner::KvSwapIn::kNoMemory && shared_state()) {
     // Idle sessions' state goes first (as for an admission), then it asks again.
     const auto account = request.state_account();
-    const std::size_t needed = impl.swap_released;
-    if (account && impl_->component_cache->ReclaimState(
-                       needed, request.prompt(), impl.context.get()))
+    // What claiming the whole need again charges beyond what the session holds.
+    const std::size_t wanted =
+        account ? account->BytesFor(impl.swap_need_tokens) : 0;
+    const std::size_t needed =
+        account && wanted > account->charged_bytes()
+            ? wanted - account->charged_bytes()
+            : 0;
+    if (account && needed != 0 &&
+        impl_->component_cache->ReclaimState(needed, request.prompt(),
+                                             impl.context.get()))
       outcome = impl_->validated.runner->SwapInKvTail(state, impl.kv_swap_file);
   }
   switch (outcome) {

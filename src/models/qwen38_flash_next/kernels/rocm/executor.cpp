@@ -1769,6 +1769,7 @@ bool Executor::CarveRowScratch(
   }
   s.router = f32(T * (c.num_experts + 1));
   s.ids = i32(slots);
+  s.ids_cold = i32(slots);
   const std::size_t compact = RoutedCompactRows(slots, c.num_experts);
   s.rows_token = i32(compact);
   s.rows_slot = i32(compact);
@@ -4897,8 +4898,10 @@ void Executor::MoeEpilogueRows(float* out, std::uint32_t n_tokens,
     MoeEpilogueVec4(s_.down_e, s_.weights, s_.shexp_out,
                     s_.router + c.num_experts, c.num_experts + 1, out, n_tokens,
                     used, c.hidden_size, stream_);
-  } else if (moe_defer_ok_ && out == s_.block_out &&
+  } else if (moe_defer_ok_ && out == s_.block_out && helper_layer_ < 0 &&
              used <= kFusedMoeEpilogueSlots) {
+    // (Not with the expert helper: its weighted sums are added into `out`
+    // right after this, so the epilogue has to be written first.)
     // The combine that follows computes it inside the next fused mixer
     // (Combine), or launches it there.
     moe_vec_pending_ = true;
