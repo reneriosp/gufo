@@ -1591,10 +1591,11 @@ struct TextGenerationScheduler::Impl {
                        std::deque<std::shared_ptr<ScheduledRequest>>& decoding) {
     const auto youngest = std::ranges::max_element(
         paused, {}, [](const auto& request) { return request->id; });
-    if (preempt_config.enabled && SuspendPaused(*youngest, prefilling, decoding)) {
-      paused.erase(youngest);
+    // A suspended request leaves `paused` itself (RecordPreemption).
+    if (preempt_config.enabled &&
+        SuspendPaused(std::shared_ptr<ScheduledRequest>(*youngest), prefilling,
+                      decoding))
       return;
-    }
     auto request = std::move(*youngest);
     paused.erase(youngest);
     state_preemptions.fetch_add(1, std::memory_order_relaxed);
@@ -3294,8 +3295,8 @@ struct TextGenerationScheduler::Impl {
     RecordPreemption(victim, nullptr, bytes, victim->runner_request.suspend_ms(),
                      done, prefilling, decoding);
     victim->memory_wait_start.reset();
-    state_preemptions.fetch_add(1, std::memory_order_relaxed);
-    Metrics().request_preemptions.Add(1);
+    // Counted as a preemption of ours (RecordPreemption), not as a request
+    // stopped for state: it comes back.
     LogStateWait(*victim, "state_suspended");
     return true;
   }

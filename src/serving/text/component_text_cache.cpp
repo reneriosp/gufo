@@ -1115,7 +1115,13 @@ struct ComponentTextCache::Impl {
     // Sessions that share their demand-mapped state (#715): learn each
     // session's account now, so admission can size and reclaim state before
     // a slot is chosen. Leasing an unused slot only creates it.
-    if (mem::StateLedger::Process().PromiseCap() != 0)
+    // The fork's idle spill releases a session's state, which needs its account
+    // even when the sessions do not share (GUFO_PAGED_KV_IDLE_SPILL_S).
+    const auto idle_spill = [] {
+      const char* value = std::getenv("GUFO_PAGED_KV_IDLE_SPILL_S");
+      return value != nullptr && std::atol(value) > 0;
+    }();
+    if (mem::StateLedger::Process().PromiseCap() != 0 || idle_spill)
       for (auto& entry : entries) {
         auto lease = entry->slot->Acquire();
         entry->account =
@@ -2322,9 +2328,13 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
       ancestor.reset();
     // A longer prefix whose write the queue has taken but not finished
     // lends its chunks too: this write then waits for that one, and fails
-    // with it. Only taken writes, so the queue holds every pending one.
+    // with it. Only taken writes, so the queue holds every pending one. Not a
+    // forced capture (an idle spill, a preemption): it is the only copy of its
+    // work and must not depend on another write.
     std::size_t best_tokens = ancestor ? ancestor->TokenCount() : 0;
     for (const auto& queued : cache->pending_durable) {
+      if (force_persist)
+        break;
       if (!queued || !queued->queued || !queued->coverage ||
           queued->branch != entry->branch || queued->discarding ||
           std::ranges::any_of(queued->coverage->provides,
@@ -2605,7 +2615,9 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
   // the request may hold it until it ends. Queue it now, so its staged
   // backing returns while other captures wait for it. Publication then finds
   // no sources left to queue.
-  if (!cache->ram_enabled) {
+  // A forced capture (an idle spill) is queued when it is published, with
+  // persistence raised to urgent (SpillLiveFrontier waits for its write).
+  if (!cache->ram_enabled && !force_persist) {
     const auto started = Clock::now();
     metrics.disk_queued_bytes += cache->Persist(durable);
     metrics.disk_enqueue_ms +=
@@ -2713,14 +2725,10 @@ bool ComponentTextCache::SpillLiveFrontier(
       if (lease->TryReserveSnapshot(bytes, tokens.size(), false,
                                     SnapshotPurpose::kContinuation, {})) {
         const auto capture_start = Clock::now();
-        std::shared_ptr<const ContinuationSnapshot> snapshot = lease->Capture();
         // A capture over the RAM budget exists only as discardable live rows
         // until its write finishes. Releasing the slot first would abandon it
         // (persistence_incomplete), so wait for the write, with persistence
         // allowed to run although this request's slot is busy.
-        const auto* component =
-            dynamic_cast<const ComponentSnapshot*>(snapshot.get());
-        const bool disk_only = component && component->durable;
         struct Urgent {
           std::atomic<int>& count;
           explicit Urgent(std::atomic<int>& c, bool on) : count(c), on_(on) {
@@ -2731,8 +2739,19 @@ bool ComponentTextCache::SpillLiveFrontier(
             if (on_)
               count.fetch_sub(1, std::memory_order_acq_rel);
           }
+          void Raise() {
+            if (!on_)
+              count.fetch_add(1, std::memory_order_acq_rel);
+            on_ = true;
+          }
           bool on_;
-        } urgent(impl_->urgent_persistence, disk_only);
+        } urgent(impl_->urgent_persistence, false);
+        std::shared_ptr<const ContinuationSnapshot> snapshot = lease->Capture();
+        const auto* component =
+            dynamic_cast<const ComponentSnapshot*>(snapshot.get());
+        const bool disk_only = component && component->durable;
+        if (disk_only)
+          urgent.Raise();
         const auto stats_before =
             disk_only ? impl_->queue->Stats() : cache::PersistenceQueueStats{};
         const auto publish_start = Clock::now();

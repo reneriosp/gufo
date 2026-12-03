@@ -177,9 +177,9 @@ void TestQueueKeepaliveAndRetryAfter() {
   server.backend->queue_comment.clear();
   server.backend->token_delay = std::chrono::milliseconds(0);
   // A memory shortage carries its Retry-After estimate.
-  server.backend->failure = 9;
+  server.backend->failure = 10;
   const auto refused =
-      post("/v1/completions", R"({"prompt":"too-big","max_tokens":8})");
+      post("/v1/completions", R"({"prompt":"m","max_tokens":8})");
   ExpectStatus(refused, 503);
   assert(refused.find("\r\nRetry-After: 7\r\n") != std::string::npos);
   server.backend->failure = 0;

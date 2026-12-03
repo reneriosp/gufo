@@ -198,9 +198,8 @@ def inventory(root):
                         "family_libraries": len(libraries), "family_edges": len(edges)},
             "family_libraries": libraries, "family_edges": edges,
             "family_violations": family_violations,
-            "cross_owner_counts": dict(sorted(Counter(
-                f'{edge["owner"]} -> {edge["dependency"]}' + (FORK_EXEMPT_SUFFIX if fork_exempt(edge) else "")
-                for edge in cross).items())),
+            "cross_owner_counts": dict(sorted(Counter(f'{edge["owner"]} -> {edge["dependency"]}'
+                                                       for edge in cross).items())),
             "includes": includes, "namespace_references": symbols,
             "name_references": name_references, "configuration_mentions": model_mentions,
             "qwen_headers": qwen_headers}
@@ -738,39 +737,6 @@ def model_name_from_path(owner):
             return sub.split("/")[0]
         return sub
     return None
-
-
-FORK_EXEMPT_SUFFIX = " [fork-exempt]"
-
-# Includes of the engine layers (src/runtime, src/platform, src/formats) that this fork's Flash-Next model keeps on
-# purpose. Upstream's model has none; these belong to features the fork adds (paged KV through virtual memory, the
-# XDNA2 NPU offload and its Windows runtime pin, the abliteration adapter loader). Moving them behind <gufo/ext/...>
-# headers is a separate refactor. The exempt edges stay visible as warnings in the report.
-FORK_MODEL_CORE_EXEMPTIONS = {
-    ("src/models/qwen38_flash_next/kernels/rocm/device_model.cpp", "src/platform/os/tuning.hpp"):
-        "tuning knobs read by the NPU staging path",
-    ("src/models/qwen38_flash_next/kernels/rocm/executor.cpp", "src/platform/os/tuning.hpp"):
-        "tuning knobs read by the NPU staging path",
-    ("src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp", "src/runtime/quant/ggml_dequant.hpp"):
-        "dequantisation used by the NPU weight staging",
-    ("src/models/qwen38_flash_next/kernels/rocm/npu_platform_windows.cpp", "src/platform/crypto/sha256.hpp"):
-        "Windows: pin of the certified XRT runtime by SHA-256",
-    ("src/models/qwen38_flash_next/runner.cpp", "src/runtime/hip/state_region.hpp"):
-        "demand-mapped K/V: the partial swap checks DemandMapped()",
-    ("src/models/qwen38_flash_next/runner.cpp", "src/runtime/logging/logging.hpp"):
-        "paged KV and NPU diagnostics",
-    ("src/models/qwen38_flash_next/abliteration.cpp", "src/platform/crypto/sha256.hpp"):
-        "abliteration adapter fingerprint",
-    ("src/models/qwen38_flash_next/abliteration.cpp", "src/formats/gguf/cpp/gguf_reader.hpp"):
-        "abliteration adapter loader",
-    ("src/models/qwen38_flash_next/abliteration.cpp", "src/runtime/quant/ggml_dequant.hpp"):
-        "abliteration adapter check against the base weights",
-}
-
-
-def fork_exempt(edge):
-    """True for a model include of an engine layer listed in FORK_MODEL_CORE_EXEMPTIONS."""
-    return (edge["path"], edge["include"]) in FORK_MODEL_CORE_EXEMPTIONS
 
 
 ENGINE_OWNERS = ("src/runtime/", "src/protocol", "src/formats", "src/platform")

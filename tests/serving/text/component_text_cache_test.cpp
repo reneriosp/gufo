@@ -23,6 +23,7 @@
 #include <tuple>
 #include <utility>
 
+#include "src/platform/os/env.hpp"
 #include "src/runtime/cache/disk.hpp"
 #include "src/runtime/cache/retention.hpp"
 #include "src/runtime/hip/component_cache_resources.hpp"
@@ -55,7 +56,9 @@ struct State final : TextRunnerState {
 class Runner : public TextModelRunner {
 public:
   mutable FakeAdapter* adapter{};
-  bool releasable{false};
+  // Sessions get a StateAccount, as a demand-mapped runner's do: releasing an
+  // idle slot's state (idle spill, preemption) trims it.
+  bool accounts{false};
   mutable cache::ResourceLedger* ledger{};
   mutable std::size_t captures{};
   std::function<void()> on_bind;
@@ -132,7 +135,6 @@ public:
             : std::make_unique<FakeAdapter>(rows_per_chunk);
     owned->cost = cost;
     adapter = owned.get();
-    owned->can_release_device_memory = releasable;
     this->ledger = &ledger;
     auto resources = server::testing::MakeFakeCacheResources(
         ledger, std::move(owned),
@@ -150,7 +152,11 @@ public:
       cache::Adapter& adapter, cache::Slot& slot) const override {
     if (on_bind)
       on_bind();
-    return std::make_unique<State>(dynamic_cast<FakeAdapter&>(adapter), slot);
+    auto state =
+        std::make_unique<State>(dynamic_cast<FakeAdapter&>(adapter), slot);
+    if (accounts)
+      state->account = std::make_shared<mem::StateAccount>();
+    return state;
   }
   void ReconcileComponentState(TextRunnerState& state,
                                std::size_t position) const override {
@@ -3042,7 +3048,6 @@ void ColdAssignmentSavesAnUncoveredFrontier() {
   std::iota(first.begin(), first.end(), 100);
   const std::vector<TextRunnerToken> other{7, 8, 9, 10, 11, 12, 13, 14, 15};
   auto runner = std::make_shared<Runner>();
-  runner->releasable = true;
   ComponentTextCache cache(runner, 1, 1 << 22, disk, false, 0, false);
   {
     // A live frontier no checkpoint covers, as a cancelled prefill leaves.
@@ -3083,7 +3088,10 @@ void IdleSpillWritesEvenNearAQueuedCheckpoint() {
                                         .min_checkpoint_step_tokens = 1000};
   const std::vector<TextRunnerToken> prompt{10, 11, 12, 13, 14, 15, 16, 17, 18};
   auto runner = std::make_shared<Runner>();
-  runner->releasable = true;
+  runner->accounts = true;
+  // Idle spill makes the cache learn each session's account, which releasing
+  // an idle slot needs.
+  platform::SetEnv("GUFO_PAGED_KV_IDLE_SPILL_S", "1");
   TextRunnerToken generated{};
   TextRunnerPool pool(runner, 1, disk, TextRunnerRamCacheOptions{.enabled = false});
   {
@@ -3102,6 +3110,7 @@ void IdleSpillWritesEvenNearAQueuedCheckpoint() {
   Expect(again.cache_hit() && again.cached_prompt_tokens() == prompt.size() + 1,
          "a released idle conversation is restored, not recomputed");
   again.Invalidate();
+  platform::SetEnv("GUFO_PAGED_KV_IDLE_SPILL_S", "");
   std::filesystem::remove_all(directory);
 }
 void UnpersistedRequestStaysOffDisk() {
@@ -5427,9 +5436,10 @@ void DiskCaptureQueueRefusalIsLogged() {
   const auto incomplete = LogLines(log, "event=persistence_incomplete");
   assert(!incomplete.empty());
   for (const auto& line : incomplete)
+    // The fork adds ` what=<reason>` after the tokens when the queue knows one.
     assert(line.find("event=persistence_incomplete checkpoint_id=") !=
                std::string::npos &&
-           line.ends_with(" tokens=8"));
+           line.find(" tokens=8") != std::string::npos);
 }
 // A disk-only capture admits its metadata as its staging does: on a full
 // ledger it reclaims RAM checkpoints and retries. It takes the RAM

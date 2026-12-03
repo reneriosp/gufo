@@ -53,13 +53,12 @@
 #
 # PROFILES  (name as an argument, or PROFILE=...)
 #   plain            Upstream behaviour: every session allocates its whole context up front.
-#   paged            + paged KV: KV memory is mapped on demand, idle sessions give it back, a request that does
-#                    not fit waits (PAGED_WAIT_MS) and then gets a 503 with Retry-After.
+#   paged            Same as plain: the session state is demand-mapped and shared when the sessions do not all fit.
 #   preempt          + preemption: a waiting request may suspend a running one (whole session saved to the disk
 #                    cache, restored later). Uses CACHE_DISK_DIR and turns the RAM cache off (see CACHE_RAM).
 #   preempt-partial  [DEFAULT] everything on. + partial swap: only the tail KV pages the waiter needs go to disk and the victim keeps its
 #                    slot (measured: 53 ms out / 71 ms in for 136 MB; whole suspend 190 / 183 ms for 247 MB).
-#   paged, preempt and preempt-partial need the paged-merge build (branch `preempt`).
+#   preempt and preempt-partial need this fork's build (branch `preempt`).
 #
 # NPU  (on by default when /dev/accel/accel0 exists; --no-npu turns it off)
 #   Dense prefill work is offloaded to the XDNA2 NPU. The same binary as everything else (the build has
@@ -144,22 +143,15 @@
 #   CACHE_DISK_STAGING_BYTES  pinned transfer buffer (server default 1 MiB)
 #   VISION_CACHE_RAM_BYTES (default 1073741824, 0 = off)   VISION_CACHE_DISK_BYTES (needs a disk cache)
 #
-# PAGED KV  (paged + preempt profiles; the server's --paged-kv-* flags)
-#   PAGED_FLOOR_MIB      device memory that must stay free; a page below it is refused (hipMemGetInfo)  default 2048
-#   PAGED_HOST_MARGIN_MIB host RAM that must stay available beyond the floor (integrated GPU; 0 = off)  default 4096
-#   PAGED_POOL_MIB       KV page memory allocated once at start and never given back (0 = off). Stops growth stalling in kernel
-#                        memory compaction on a fragmented host; held whether or not sessions use it. e.g. 16384          default 0
+# SHARED SESSION STATE  (the server's --paged-kv-* flags; K/V is demand-mapped and shared by the sessions that do not all
+# fit at full context, a request waits for state, idle sessions give it back: upstream's session-state model)
+#   PAGED_HOST_MARGIN_MIB host RAM the state pool keeps beyond its background floor before it makes pages  default 4096
 #   PRESSURE_RELEASE_MIB when host RAM available falls below this, the longest-idle conversation is saved to the disk cache and
 #                        released, even while the server is busy (needs IDLE_SPILL_S)          default 12288, 0 = off
-#   PAGED_RESERVE_TOKENS KV tokens charged to a session at admission                                    default 32768
-#   PAGED_CHUNK_KIB      physical page size (rounded to device granularity)                             default 2048
-#   PAGED_DECODE_RESERVE answer tokens backed at start, all or nothing; 0 = prompt only                 default 4096
-#   PAGED_WAIT_MS        how long a refused request waits before a 503; 0 = at once. With preemption the
-#                        PREEMPT_WAIT_* limits replace it                                                default 30000
-#   PAGED_DEADLOCK_MS    if every admitted request waits, the youngest fails after this (preempted: 10x) default 3000
-#   PAGED_RECLAIM        on|off  idle sessions give memory back when KV runs short                      default on
 #   PAGED_SPILL          on|off  save uncheckpointed work to the disk cache before reclaiming a slot    default on
-#   PAGED_DEBUG          1 = log every map/trim/refuse event (very verbose)                             default off
+#                        (what the old PAGED_FLOOR_MIB, PAGED_POOL_MIB, PAGED_RESERVE_TOKENS, PAGED_CHUNK_KIB, PAGED_DECODE_RESERVE,
+#                        PAGED_WAIT_MS, PAGED_DEADLOCK_MS and PAGED_RECLAIM set is upstream's now: its page floor, request
+#                        claims (prompt plus 8192 tokens), waiting until the request deadline, and reclaim; they are ignored)
 #   PREFILL_LAYER_GROUPS  layer groups a prefill pass is split into, with a decode round after each (Flash-Next; default 8, max 48).
 #                        More groups let decoders run more often during a long prefill and cost a little prefill speed.
 #   YIELD_DECODE_ROUNDS   decode steps per session at each layer-group boundary of a prefill pass (default 8, max 16). The GPU work
@@ -481,7 +473,6 @@ for kv in ${CONTAINER_ENV:-}; do set -- "$@" -e "$kv"; done
 [ -n "${YIELD_DECODE_ROUNDS:-}" ] && set -- "$@" -e "GUFO_YIELD_DECODE_ROUNDS=$YIELD_DECODE_ROUNDS"
 [ -n "${PRESSURE_RELEASE_MIB:-}" ] && set -- "$@" -e "GUFO_PAGED_KV_PRESSURE_RELEASE_MIB=$PRESSURE_RELEASE_MIB"
 [ "${PREFILL_SERIAL:-0}" = 1 ] && set -- "$@" -e GUFO_PREFILL_SERIAL=1
-[ -n "${PAGED_DEBUG:-}" ] && set -- "$@" -e "GUFO_PAGED_KV_DEBUG=$PAGED_DEBUG"
 # VISION_DEVICE=N: the vision encoder's device among the visible ones (set automatically by VISION_GPU=r9700)
 [ -n "${VISION_DEVICE:-}" ] && set -- "$@" -e "GUFO_VISION_DEVICE=$VISION_DEVICE"
 # GFX12_WAVE64=1: let the wave64 matrix kernels run on gfx12 (they are not ported and trap there)
@@ -530,15 +521,10 @@ if [ -n "$CACHE_DISK_DIR" ]; then
   set -- "$@" --cache-disk /cachedisk
   [ -n "${CACHE_DISK_BYTES:-}" ] && set -- "$@" --cache-disk-bytes "$CACHE_DISK_BYTES"
 fi
-if [ $PAGED = 1 ]; then
-  set -- "$@" --paged-kv on
-  for pair in PAGED_FLOOR_MIB:floor-mib PAGED_HOST_MARGIN_MIB:host-margin-mib PAGED_POOL_MIB:pool-mib PAGED_RESERVE_TOKENS:reserve-tokens PAGED_CHUNK_KIB:chunk-kib \
-              PAGED_DECODE_RESERVE:decode-reserve PAGED_WAIT_MS:wait-ms PAGED_DEADLOCK_MS:deadlock-grace-ms \
-              PAGED_RECLAIM:reclaim PAGED_SPILL:spill; do
-    eval "val=\${${pair%%:*}:-}"
-    [ -n "$val" ] && set -- "$@" "--paged-kv-${pair#*:}" "$val"
-  done
-fi
+for pair in PAGED_HOST_MARGIN_MIB:host-margin-mib PAGED_SPILL:spill; do
+  eval "val=\${${pair%%:*}:-}"
+  [ -n "$val" ] && set -- "$@" "--paged-kv-${pair#*:}" "$val"
+done
 [ "$IDLE_SPILL_S" -gt 0 ] && set -- "$@" --paged-kv-idle-spill-s "$IDLE_SPILL_S"
 if [ $PREEMPT = 1 ]; then
   set -- "$@" --paged-kv-preempt on

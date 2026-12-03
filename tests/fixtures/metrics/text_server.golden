@@ -291,6 +291,25 @@ gufo_request_success_total{finished_reason="length"} 0
 # HELP gufo_request_preemptions_total Requests stopped to free shared session state
 # TYPE gufo_request_preemptions_total counter
 gufo_request_preemptions_total 0
+# HELP gufo_preemptions_total Requests suspended to the cache tier so a waiting request could run
+# TYPE gufo_preemptions_total counter
+gufo_preemptions_total 0
+# HELP gufo_preempt_partial_total Preemptions that took only the tail KV pages of a request
+# TYPE gufo_preempt_partial_total counter
+gufo_preempt_partial_total 0
+# HELP gufo_preempt_restores_total Suspended requests brought back
+# TYPE gufo_preempt_restores_total counter
+gufo_preempt_restores_total 0
+# HELP gufo_preempted_requests Requests suspended right now
+# TYPE gufo_preempted_requests gauge
+gufo_preempted_requests 0
+# HELP gufo_preempt_written_bytes_total Bytes captured by preemption
+# TYPE gufo_preempt_written_bytes_total counter
+gufo_preempt_written_bytes_total 0
+# HELP gufo_preempt_storage_gibps What the server believes about its spill (write) and restore (read) speed, learned at run time
+# TYPE gufo_preempt_storage_gibps gauge
+gufo_preempt_storage_gibps{op="write"} 0
+gufo_preempt_storage_gibps{op="read"} 0
 === one request, 0.1 s of prefill ===
 # HELP gufo_device_lost_total Confirmed GPU context losses
 # TYPE gufo_device_lost_total counter
@@ -584,6 +603,25 @@ gufo_request_success_total{finished_reason="length"} 0
 # HELP gufo_request_preemptions_total Requests stopped to free shared session state
 # TYPE gufo_request_preemptions_total counter
 gufo_request_preemptions_total 0
+# HELP gufo_preemptions_total Requests suspended to the cache tier so a waiting request could run
+# TYPE gufo_preemptions_total counter
+gufo_preemptions_total 0
+# HELP gufo_preempt_partial_total Preemptions that took only the tail KV pages of a request
+# TYPE gufo_preempt_partial_total counter
+gufo_preempt_partial_total 0
+# HELP gufo_preempt_restores_total Suspended requests brought back
+# TYPE gufo_preempt_restores_total counter
+gufo_preempt_restores_total 0
+# HELP gufo_preempted_requests Requests suspended right now
+# TYPE gufo_preempted_requests gauge
+gufo_preempted_requests 0
+# HELP gufo_preempt_written_bytes_total Bytes captured by preemption
+# TYPE gufo_preempt_written_bytes_total counter
+gufo_preempt_written_bytes_total 0
+# HELP gufo_preempt_storage_gibps What the server believes about its spill (write) and restore (read) speed, learned at run time
+# TYPE gufo_preempt_storage_gibps gauge
+gufo_preempt_storage_gibps{op="write"} 0
+gufo_preempt_storage_gibps{op="read"} 0
 === speculative and lookup counters ===
 # HELP gufo_device_lost_total Confirmed GPU context losses
 # TYPE gufo_device_lost_total counter
@@ -877,6 +915,25 @@ gufo_request_success_total{finished_reason="length"} 0
 # HELP gufo_request_preemptions_total Requests stopped to free shared session state
 # TYPE gufo_request_preemptions_total counter
 gufo_request_preemptions_total 0
+# HELP gufo_preemptions_total Requests suspended to the cache tier so a waiting request could run
+# TYPE gufo_preemptions_total counter
+gufo_preemptions_total 0
+# HELP gufo_preempt_partial_total Preemptions that took only the tail KV pages of a request
+# TYPE gufo_preempt_partial_total counter
+gufo_preempt_partial_total 0
+# HELP gufo_preempt_restores_total Suspended requests brought back
+# TYPE gufo_preempt_restores_total counter
+gufo_preempt_restores_total 0
+# HELP gufo_preempted_requests Requests suspended right now
+# TYPE gufo_preempted_requests gauge
+gufo_preempted_requests 0
+# HELP gufo_preempt_written_bytes_total Bytes captured by preemption
+# TYPE gufo_preempt_written_bytes_total counter
+gufo_preempt_written_bytes_total 0
+# HELP gufo_preempt_storage_gibps What the server believes about its spill (write) and restore (read) speed, learned at run time
+# TYPE gufo_preempt_storage_gibps gauge
+gufo_preempt_storage_gibps{op="write"} 0
+gufo_preempt_storage_gibps{op="read"} 0
 === speeds of 1e-9 tokens per second ===
 # HELP gufo_device_lost_total Confirmed GPU context losses
 # TYPE gufo_device_lost_total counter
@@ -1170,6 +1227,25 @@ gufo_request_success_total{finished_reason="length"} 0
 # HELP gufo_request_preemptions_total Requests stopped to free shared session state
 # TYPE gufo_request_preemptions_total counter
 gufo_request_preemptions_total 0
+# HELP gufo_preemptions_total Requests suspended to the cache tier so a waiting request could run
+# TYPE gufo_preemptions_total counter
+gufo_preemptions_total 0
+# HELP gufo_preempt_partial_total Preemptions that took only the tail KV pages of a request
+# TYPE gufo_preempt_partial_total counter
+gufo_preempt_partial_total 0
+# HELP gufo_preempt_restores_total Suspended requests brought back
+# TYPE gufo_preempt_restores_total counter
+gufo_preempt_restores_total 0
+# HELP gufo_preempted_requests Requests suspended right now
+# TYPE gufo_preempted_requests gauge
+gufo_preempted_requests 0
+# HELP gufo_preempt_written_bytes_total Bytes captured by preemption
+# TYPE gufo_preempt_written_bytes_total counter
+gufo_preempt_written_bytes_total 0
+# HELP gufo_preempt_storage_gibps What the server believes about its spill (write) and restore (read) speed, learned at run time
+# TYPE gufo_preempt_storage_gibps gauge
+gufo_preempt_storage_gibps{op="write"} 0
+gufo_preempt_storage_gibps{op="read"} 0
 === speeds of 1234.5678 tokens per second ===
 # HELP gufo_device_lost_total Confirmed GPU context losses
 # TYPE gufo_device_lost_total counter
@@ -1463,6 +1539,25 @@ gufo_request_success_total{finished_reason="length"} 0
 # HELP gufo_request_preemptions_total Requests stopped to free shared session state
 # TYPE gufo_request_preemptions_total counter
 gufo_request_preemptions_total 0
+# HELP gufo_preemptions_total Requests suspended to the cache tier so a waiting request could run
+# TYPE gufo_preemptions_total counter
+gufo_preemptions_total 0
+# HELP gufo_preempt_partial_total Preemptions that took only the tail KV pages of a request
+# TYPE gufo_preempt_partial_total counter
+gufo_preempt_partial_total 0
+# HELP gufo_preempt_restores_total Suspended requests brought back
+# TYPE gufo_preempt_restores_total counter
+gufo_preempt_restores_total 0
+# HELP gufo_preempted_requests Requests suspended right now
+# TYPE gufo_preempted_requests gauge
+gufo_preempted_requests 0
+# HELP gufo_preempt_written_bytes_total Bytes captured by preemption
+# TYPE gufo_preempt_written_bytes_total counter
+gufo_preempt_written_bytes_total 0
+# HELP gufo_preempt_storage_gibps What the server believes about its spill (write) and restore (read) speed, learned at run time
+# TYPE gufo_preempt_storage_gibps gauge
+gufo_preempt_storage_gibps{op="write"} 0
+gufo_preempt_storage_gibps{op="read"} 0
 === speeds of 0.1 tokens per second ===
 # HELP gufo_device_lost_total Confirmed GPU context losses
 # TYPE gufo_device_lost_total counter
@@ -1756,6 +1851,25 @@ gufo_request_success_total{finished_reason="length"} 0
 # HELP gufo_request_preemptions_total Requests stopped to free shared session state
 # TYPE gufo_request_preemptions_total counter
 gufo_request_preemptions_total 0
+# HELP gufo_preemptions_total Requests suspended to the cache tier so a waiting request could run
+# TYPE gufo_preemptions_total counter
+gufo_preemptions_total 0
+# HELP gufo_preempt_partial_total Preemptions that took only the tail KV pages of a request
+# TYPE gufo_preempt_partial_total counter
+gufo_preempt_partial_total 0
+# HELP gufo_preempt_restores_total Suspended requests brought back
+# TYPE gufo_preempt_restores_total counter
+gufo_preempt_restores_total 0
+# HELP gufo_preempted_requests Requests suspended right now
+# TYPE gufo_preempted_requests gauge
+gufo_preempted_requests 0
+# HELP gufo_preempt_written_bytes_total Bytes captured by preemption
+# TYPE gufo_preempt_written_bytes_total counter
+gufo_preempt_written_bytes_total 0
+# HELP gufo_preempt_storage_gibps What the server believes about its spill (write) and restore (read) speed, learned at run time
+# TYPE gufo_preempt_storage_gibps gauge
+gufo_preempt_storage_gibps{op="write"} 0
+gufo_preempt_storage_gibps{op="read"} 0
 === speeds of 1.23456789012e14 tokens per second ===
 # HELP gufo_device_lost_total Confirmed GPU context losses
 # TYPE gufo_device_lost_total counter
@@ -2049,6 +2163,25 @@ gufo_request_success_total{finished_reason="length"} 0
 # HELP gufo_request_preemptions_total Requests stopped to free shared session state
 # TYPE gufo_request_preemptions_total counter
 gufo_request_preemptions_total 0
+# HELP gufo_preemptions_total Requests suspended to the cache tier so a waiting request could run
+# TYPE gufo_preemptions_total counter
+gufo_preemptions_total 0
+# HELP gufo_preempt_partial_total Preemptions that took only the tail KV pages of a request
+# TYPE gufo_preempt_partial_total counter
+gufo_preempt_partial_total 0
+# HELP gufo_preempt_restores_total Suspended requests brought back
+# TYPE gufo_preempt_restores_total counter
+gufo_preempt_restores_total 0
+# HELP gufo_preempted_requests Requests suspended right now
+# TYPE gufo_preempted_requests gauge
+gufo_preempted_requests 0
+# HELP gufo_preempt_written_bytes_total Bytes captured by preemption
+# TYPE gufo_preempt_written_bytes_total counter
+gufo_preempt_written_bytes_total 0
+# HELP gufo_preempt_storage_gibps What the server believes about its spill (write) and restore (read) speed, learned at run time
+# TYPE gufo_preempt_storage_gibps gauge
+gufo_preempt_storage_gibps{op="write"} 0
+gufo_preempt_storage_gibps{op="read"} 0
 === speeds of 1e17 tokens per second ===
 # HELP gufo_device_lost_total Confirmed GPU context losses
 # TYPE gufo_device_lost_total counter
@@ -2342,6 +2475,25 @@ gufo_request_success_total{finished_reason="length"} 0
 # HELP gufo_request_preemptions_total Requests stopped to free shared session state
 # TYPE gufo_request_preemptions_total counter
 gufo_request_preemptions_total 0
+# HELP gufo_preemptions_total Requests suspended to the cache tier so a waiting request could run
+# TYPE gufo_preemptions_total counter
+gufo_preemptions_total 0
+# HELP gufo_preempt_partial_total Preemptions that took only the tail KV pages of a request
+# TYPE gufo_preempt_partial_total counter
+gufo_preempt_partial_total 0
+# HELP gufo_preempt_restores_total Suspended requests brought back
+# TYPE gufo_preempt_restores_total counter
+gufo_preempt_restores_total 0
+# HELP gufo_preempted_requests Requests suspended right now
+# TYPE gufo_preempted_requests gauge
+gufo_preempted_requests 0
+# HELP gufo_preempt_written_bytes_total Bytes captured by preemption
+# TYPE gufo_preempt_written_bytes_total counter
+gufo_preempt_written_bytes_total 0
+# HELP gufo_preempt_storage_gibps What the server believes about its spill (write) and restore (read) speed, learned at run time
+# TYPE gufo_preempt_storage_gibps gauge
+gufo_preempt_storage_gibps{op="write"} 0
+gufo_preempt_storage_gibps{op="read"} 0
 === speeds of 1e20 tokens per second ===
 # HELP gufo_device_lost_total Confirmed GPU context losses
 # TYPE gufo_device_lost_total counter
@@ -2635,6 +2787,25 @@ gufo_request_success_total{finished_reason="length"} 0
 # HELP gufo_request_preemptions_total Requests stopped to free shared session state
 # TYPE gufo_request_preemptions_total counter
 gufo_request_preemptions_total 0
+# HELP gufo_preemptions_total Requests suspended to the cache tier so a waiting request could run
+# TYPE gufo_preemptions_total counter
+gufo_preemptions_total 0
+# HELP gufo_preempt_partial_total Preemptions that took only the tail KV pages of a request
+# TYPE gufo_preempt_partial_total counter
+gufo_preempt_partial_total 0
+# HELP gufo_preempt_restores_total Suspended requests brought back
+# TYPE gufo_preempt_restores_total counter
+gufo_preempt_restores_total 0
+# HELP gufo_preempted_requests Requests suspended right now
+# TYPE gufo_preempted_requests gauge
+gufo_preempted_requests 0
+# HELP gufo_preempt_written_bytes_total Bytes captured by preemption
+# TYPE gufo_preempt_written_bytes_total counter
+gufo_preempt_written_bytes_total 0
+# HELP gufo_preempt_storage_gibps What the server believes about its spill (write) and restore (read) speed, learned at run time
+# TYPE gufo_preempt_storage_gibps gauge
+gufo_preempt_storage_gibps{op="write"} 0
+gufo_preempt_storage_gibps{op="read"} 0
 === an empty request keeps the last speeds ===
 # HELP gufo_device_lost_total Confirmed GPU context losses
 # TYPE gufo_device_lost_total counter
@@ -2928,6 +3099,25 @@ gufo_request_success_total{finished_reason="length"} 0
 # HELP gufo_request_preemptions_total Requests stopped to free shared session state
 # TYPE gufo_request_preemptions_total counter
 gufo_request_preemptions_total 0
+# HELP gufo_preemptions_total Requests suspended to the cache tier so a waiting request could run
+# TYPE gufo_preemptions_total counter
+gufo_preemptions_total 0
+# HELP gufo_preempt_partial_total Preemptions that took only the tail KV pages of a request
+# TYPE gufo_preempt_partial_total counter
+gufo_preempt_partial_total 0
+# HELP gufo_preempt_restores_total Suspended requests brought back
+# TYPE gufo_preempt_restores_total counter
+gufo_preempt_restores_total 0
+# HELP gufo_preempted_requests Requests suspended right now
+# TYPE gufo_preempted_requests gauge
+gufo_preempted_requests 0
+# HELP gufo_preempt_written_bytes_total Bytes captured by preemption
+# TYPE gufo_preempt_written_bytes_total counter
+gufo_preempt_written_bytes_total 0
+# HELP gufo_preempt_storage_gibps What the server believes about its spill (write) and restore (read) speed, learned at run time
+# TYPE gufo_preempt_storage_gibps gauge
+gufo_preempt_storage_gibps{op="write"} 0
+gufo_preempt_storage_gibps{op="read"} 0
 === scheduler counters ===
 # HELP gufo_device_lost_total Confirmed GPU context losses
 # TYPE gufo_device_lost_total counter
@@ -3221,6 +3411,25 @@ gufo_request_success_total{finished_reason="length"} 0
 # HELP gufo_request_preemptions_total Requests stopped to free shared session state
 # TYPE gufo_request_preemptions_total counter
 gufo_request_preemptions_total 0
+# HELP gufo_preemptions_total Requests suspended to the cache tier so a waiting request could run
+# TYPE gufo_preemptions_total counter
+gufo_preemptions_total 0
+# HELP gufo_preempt_partial_total Preemptions that took only the tail KV pages of a request
+# TYPE gufo_preempt_partial_total counter
+gufo_preempt_partial_total 0
+# HELP gufo_preempt_restores_total Suspended requests brought back
+# TYPE gufo_preempt_restores_total counter
+gufo_preempt_restores_total 0
+# HELP gufo_preempted_requests Requests suspended right now
+# TYPE gufo_preempted_requests gauge
+gufo_preempted_requests 0
+# HELP gufo_preempt_written_bytes_total Bytes captured by preemption
+# TYPE gufo_preempt_written_bytes_total counter
+gufo_preempt_written_bytes_total 0
+# HELP gufo_preempt_storage_gibps What the server believes about its spill (write) and restore (read) speed, learned at run time
+# TYPE gufo_preempt_storage_gibps gauge
+gufo_preempt_storage_gibps{op="write"} 0
+gufo_preempt_storage_gibps{op="read"} 0
 === a negative request gauge ===
 # HELP gufo_device_lost_total Confirmed GPU context losses
 # TYPE gufo_device_lost_total counter
@@ -3514,6 +3723,25 @@ gufo_request_success_total{finished_reason="length"} 0
 # HELP gufo_request_preemptions_total Requests stopped to free shared session state
 # TYPE gufo_request_preemptions_total counter
 gufo_request_preemptions_total 0
+# HELP gufo_preemptions_total Requests suspended to the cache tier so a waiting request could run
+# TYPE gufo_preemptions_total counter
+gufo_preemptions_total 0
+# HELP gufo_preempt_partial_total Preemptions that took only the tail KV pages of a request
+# TYPE gufo_preempt_partial_total counter
+gufo_preempt_partial_total 0
+# HELP gufo_preempt_restores_total Suspended requests brought back
+# TYPE gufo_preempt_restores_total counter
+gufo_preempt_restores_total 0
+# HELP gufo_preempted_requests Requests suspended right now
+# TYPE gufo_preempted_requests gauge
+gufo_preempted_requests 0
+# HELP gufo_preempt_written_bytes_total Bytes captured by preemption
+# TYPE gufo_preempt_written_bytes_total counter
+gufo_preempt_written_bytes_total 0
+# HELP gufo_preempt_storage_gibps What the server believes about its spill (write) and restore (read) speed, learned at run time
+# TYPE gufo_preempt_storage_gibps gauge
+gufo_preempt_storage_gibps{op="write"} 0
+gufo_preempt_storage_gibps{op="read"} 0
 === kv ratio 13 over two sessions of 65536 ===
 # HELP gufo_device_lost_total Confirmed GPU context losses
 # TYPE gufo_device_lost_total counter
@@ -3807,6 +4035,25 @@ gufo_request_success_total{finished_reason="length"} 0
 # HELP gufo_request_preemptions_total Requests stopped to free shared session state
 # TYPE gufo_request_preemptions_total counter
 gufo_request_preemptions_total 0
+# HELP gufo_preemptions_total Requests suspended to the cache tier so a waiting request could run
+# TYPE gufo_preemptions_total counter
+gufo_preemptions_total 0
+# HELP gufo_preempt_partial_total Preemptions that took only the tail KV pages of a request
+# TYPE gufo_preempt_partial_total counter
+gufo_preempt_partial_total 0
+# HELP gufo_preempt_restores_total Suspended requests brought back
+# TYPE gufo_preempt_restores_total counter
+gufo_preempt_restores_total 0
+# HELP gufo_preempted_requests Requests suspended right now
+# TYPE gufo_preempted_requests gauge
+gufo_preempted_requests 0
+# HELP gufo_preempt_written_bytes_total Bytes captured by preemption
+# TYPE gufo_preempt_written_bytes_total counter
+gufo_preempt_written_bytes_total 0
+# HELP gufo_preempt_storage_gibps What the server believes about its spill (write) and restore (read) speed, learned at run time
+# TYPE gufo_preempt_storage_gibps gauge
+gufo_preempt_storage_gibps{op="write"} 0
+gufo_preempt_storage_gibps{op="read"} 0
 === kv ratio 1 over three sessions of 65536 ===
 # HELP gufo_device_lost_total Confirmed GPU context losses
 # TYPE gufo_device_lost_total counter
@@ -4100,6 +4347,25 @@ gufo_request_success_total{finished_reason="length"} 0
 # HELP gufo_request_preemptions_total Requests stopped to free shared session state
 # TYPE gufo_request_preemptions_total counter
 gufo_request_preemptions_total 0
+# HELP gufo_preemptions_total Requests suspended to the cache tier so a waiting request could run
+# TYPE gufo_preemptions_total counter
+gufo_preemptions_total 0
+# HELP gufo_preempt_partial_total Preemptions that took only the tail KV pages of a request
+# TYPE gufo_preempt_partial_total counter
+gufo_preempt_partial_total 0
+# HELP gufo_preempt_restores_total Suspended requests brought back
+# TYPE gufo_preempt_restores_total counter
+gufo_preempt_restores_total 0
+# HELP gufo_preempted_requests Requests suspended right now
+# TYPE gufo_preempted_requests gauge
+gufo_preempted_requests 0
+# HELP gufo_preempt_written_bytes_total Bytes captured by preemption
+# TYPE gufo_preempt_written_bytes_total counter
+gufo_preempt_written_bytes_total 0
+# HELP gufo_preempt_storage_gibps What the server believes about its spill (write) and restore (read) speed, learned at run time
+# TYPE gufo_preempt_storage_gibps gauge
+gufo_preempt_storage_gibps{op="write"} 0
+gufo_preempt_storage_gibps{op="read"} 0
 === kv ratio exactly 1 ===
 # HELP gufo_device_lost_total Confirmed GPU context losses
 # TYPE gufo_device_lost_total counter
@@ -4393,6 +4659,25 @@ gufo_request_success_total{finished_reason="length"} 0
 # HELP gufo_request_preemptions_total Requests stopped to free shared session state
 # TYPE gufo_request_preemptions_total counter
 gufo_request_preemptions_total 0
+# HELP gufo_preemptions_total Requests suspended to the cache tier so a waiting request could run
+# TYPE gufo_preemptions_total counter
+gufo_preemptions_total 0
+# HELP gufo_preempt_partial_total Preemptions that took only the tail KV pages of a request
+# TYPE gufo_preempt_partial_total counter
+gufo_preempt_partial_total 0
+# HELP gufo_preempt_restores_total Suspended requests brought back
+# TYPE gufo_preempt_restores_total counter
+gufo_preempt_restores_total 0
+# HELP gufo_preempted_requests Requests suspended right now
+# TYPE gufo_preempted_requests gauge
+gufo_preempted_requests 0
+# HELP gufo_preempt_written_bytes_total Bytes captured by preemption
+# TYPE gufo_preempt_written_bytes_total counter
+gufo_preempt_written_bytes_total 0
+# HELP gufo_preempt_storage_gibps What the server believes about its spill (write) and restore (read) speed, learned at run time
+# TYPE gufo_preempt_storage_gibps gauge
+gufo_preempt_storage_gibps{op="write"} 0
+gufo_preempt_storage_gibps{op="read"} 0
 === shared state only ===
 # HELP gufo_device_lost_total Confirmed GPU context losses
 # TYPE gufo_device_lost_total counter
@@ -4707,6 +4992,25 @@ gufo_shared_state_pauses_total 2
 # HELP gufo_shared_state_preemptions_total Requests stopped with memory_pressure so others could continue
 # TYPE gufo_shared_state_preemptions_total counter
 gufo_shared_state_preemptions_total 1
+# HELP gufo_preemptions_total Requests suspended to the cache tier so a waiting request could run
+# TYPE gufo_preemptions_total counter
+gufo_preemptions_total 0
+# HELP gufo_preempt_partial_total Preemptions that took only the tail KV pages of a request
+# TYPE gufo_preempt_partial_total counter
+gufo_preempt_partial_total 0
+# HELP gufo_preempt_restores_total Suspended requests brought back
+# TYPE gufo_preempt_restores_total counter
+gufo_preempt_restores_total 0
+# HELP gufo_preempted_requests Requests suspended right now
+# TYPE gufo_preempted_requests gauge
+gufo_preempted_requests 0
+# HELP gufo_preempt_written_bytes_total Bytes captured by preemption
+# TYPE gufo_preempt_written_bytes_total counter
+gufo_preempt_written_bytes_total 0
+# HELP gufo_preempt_storage_gibps What the server believes about its spill (write) and restore (read) speed, learned at run time
+# TYPE gufo_preempt_storage_gibps gauge
+gufo_preempt_storage_gibps{op="write"} 0
+gufo_preempt_storage_gibps{op="read"} 0
 === shared state and prompt budget ===
 # HELP gufo_device_lost_total Confirmed GPU context losses
 # TYPE gufo_device_lost_total counter
@@ -5030,6 +5334,25 @@ gufo_prompt_state_reserved_bytes 1024
 # HELP gufo_prompt_state_available_bytes Remaining host prompt state budget
 # TYPE gufo_prompt_state_available_bytes gauge
 gufo_prompt_state_available_bytes 3072
+# HELP gufo_preemptions_total Requests suspended to the cache tier so a waiting request could run
+# TYPE gufo_preemptions_total counter
+gufo_preemptions_total 0
+# HELP gufo_preempt_partial_total Preemptions that took only the tail KV pages of a request
+# TYPE gufo_preempt_partial_total counter
+gufo_preempt_partial_total 0
+# HELP gufo_preempt_restores_total Suspended requests brought back
+# TYPE gufo_preempt_restores_total counter
+gufo_preempt_restores_total 0
+# HELP gufo_preempted_requests Requests suspended right now
+# TYPE gufo_preempted_requests gauge
+gufo_preempted_requests 0
+# HELP gufo_preempt_written_bytes_total Bytes captured by preemption
+# TYPE gufo_preempt_written_bytes_total counter
+gufo_preempt_written_bytes_total 0
+# HELP gufo_preempt_storage_gibps What the server believes about its spill (write) and restore (read) speed, learned at run time
+# TYPE gufo_preempt_storage_gibps gauge
+gufo_preempt_storage_gibps{op="write"} 0
+gufo_preempt_storage_gibps{op="read"} 0
 === prompt budget only ===
 # HELP gufo_device_lost_total Confirmed GPU context losses
 # TYPE gufo_device_lost_total counter
@@ -5332,6 +5655,25 @@ gufo_prompt_state_reserved_bytes 1024
 # HELP gufo_prompt_state_available_bytes Remaining host prompt state budget
 # TYPE gufo_prompt_state_available_bytes gauge
 gufo_prompt_state_available_bytes 3072
+# HELP gufo_preemptions_total Requests suspended to the cache tier so a waiting request could run
+# TYPE gufo_preemptions_total counter
+gufo_preemptions_total 0
+# HELP gufo_preempt_partial_total Preemptions that took only the tail KV pages of a request
+# TYPE gufo_preempt_partial_total counter
+gufo_preempt_partial_total 0
+# HELP gufo_preempt_restores_total Suspended requests brought back
+# TYPE gufo_preempt_restores_total counter
+gufo_preempt_restores_total 0
+# HELP gufo_preempted_requests Requests suspended right now
+# TYPE gufo_preempted_requests gauge
+gufo_preempted_requests 0
+# HELP gufo_preempt_written_bytes_total Bytes captured by preemption
+# TYPE gufo_preempt_written_bytes_total counter
+gufo_preempt_written_bytes_total 0
+# HELP gufo_preempt_storage_gibps What the server believes about its spill (write) and restore (read) speed, learned at run time
+# TYPE gufo_preempt_storage_gibps gauge
+gufo_preempt_storage_gibps{op="write"} 0
+gufo_preempt_storage_gibps{op="read"} 0
 === both absent again ===
 # HELP gufo_device_lost_total Confirmed GPU context losses
 # TYPE gufo_device_lost_total counter
@@ -5625,3 +5967,22 @@ gufo_request_success_total{finished_reason="length"} 0
 # HELP gufo_request_preemptions_total Requests stopped to free shared session state
 # TYPE gufo_request_preemptions_total counter
 gufo_request_preemptions_total 0
+# HELP gufo_preemptions_total Requests suspended to the cache tier so a waiting request could run
+# TYPE gufo_preemptions_total counter
+gufo_preemptions_total 0
+# HELP gufo_preempt_partial_total Preemptions that took only the tail KV pages of a request
+# TYPE gufo_preempt_partial_total counter
+gufo_preempt_partial_total 0
+# HELP gufo_preempt_restores_total Suspended requests brought back
+# TYPE gufo_preempt_restores_total counter
+gufo_preempt_restores_total 0
+# HELP gufo_preempted_requests Requests suspended right now
+# TYPE gufo_preempted_requests gauge
+gufo_preempted_requests 0
+# HELP gufo_preempt_written_bytes_total Bytes captured by preemption
+# TYPE gufo_preempt_written_bytes_total counter
+gufo_preempt_written_bytes_total 0
+# HELP gufo_preempt_storage_gibps What the server believes about its spill (write) and restore (read) speed, learned at run time
+# TYPE gufo_preempt_storage_gibps gauge
+gufo_preempt_storage_gibps{op="write"} 0
+gufo_preempt_storage_gibps{op="read"} 0

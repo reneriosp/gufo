@@ -218,9 +218,9 @@ public:
     if (failure == 5)
       throw std::runtime_error("");
     // Memory shortage with an estimate: the client is told when to retry.
-    if (failure == 9)
+    if (failure == 10)
       throw gufo::server::TextGenerationError(
-          gufo::server::TextGenerationErrorCode::kMemoryExhausted,
+          gufo::server::TextGenerationErrorCode::kInsufficientMemory,
           "no memory for this request right now", std::nullopt, std::nullopt, 7);
     Result result;
     if (wait_for_disconnect) {

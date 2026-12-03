@@ -71,6 +71,7 @@ include/gufo/ext/platform/pages.hpp
 include/gufo/ext/platform/prefault.hpp
 include/gufo/ext/platform/process.hpp
 include/gufo/ext/platform/publish.hpp
+include/gufo/ext/platform/tuning.hpp
 include/gufo/ext/prompt_lookup.hpp
 include/gufo/ext/reasoning.hpp
 include/gufo/ext/registry.hpp
@@ -160,6 +161,7 @@ src/platform/os/prefault.hpp
 src/platform/os/process.hpp
 src/platform/os/publish.hpp
 src/platform/os/rocblas_kernels.hpp
+src/platform/os/tuning.hpp
 src/runtime/cache/adapter.hpp
 src/runtime/cache/checkpoint.hpp
 src/runtime/cache/completion.hpp

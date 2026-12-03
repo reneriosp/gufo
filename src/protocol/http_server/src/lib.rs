@@ -61,6 +61,8 @@ pub struct GufoHttpRequestView {
 }
 
 pub type GufoHttpBytesSink = Option<extern "C" fn(*mut c_void, *const u8, usize)>;
+/// Text of an SSE heartbeat comment (see `gufo_http_respond_stream_begin`).
+pub type GufoHttpHeartbeatText = Option<extern "C" fn(*mut c_void, *mut u8, usize) -> usize>;
 pub type GufoHttpHandlerFn =
     Option<extern "C" fn(*mut c_void, *const GufoHttpRequestView, *mut GufoHttpResponder)>;
 pub type GufoHttpDeviceLostFn = Option<extern "C" fn(*mut c_void) -> c_int>;
@@ -298,6 +300,8 @@ pub unsafe extern "C" fn gufo_http_respond_stream_begin(
     defer_headers: c_int,
     on_heartbeat: GufoHttpBytesSink,
     on_heartbeat_context: *mut c_void,
+    heartbeat_text: GufoHttpHeartbeatText,
+    heartbeat_text_context: *mut c_void,
 ) -> *mut GufoHttpStream {
     guard_or(std::ptr::null_mut(), || {
         if responder.is_null() {
@@ -306,7 +310,12 @@ pub unsafe extern "C" fn gufo_http_respond_stream_begin(
         // SAFETY: caller guarantees `headers` is valid for `headers_len`.
         let hdrs = unsafe { collect_headers(headers, headers_len) }?;
         let status_u16 = u16::try_from(status).unwrap_or(500);
-        let hb = HeartbeatCallback::new(on_heartbeat, on_heartbeat_context);
+        let hb = HeartbeatCallback::new(
+            on_heartbeat,
+            on_heartbeat_context,
+            heartbeat_text,
+            heartbeat_text_context,
+        );
         // SAFETY: caller guarantees `responder` is valid and uniquely accessed.
         Some(
             match unsafe { &mut *responder }.respond_stream_begin(

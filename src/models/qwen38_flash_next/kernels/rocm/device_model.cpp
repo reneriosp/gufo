@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#include "src/platform/os/tuning.hpp"
+#include <gufo/ext/platform/tuning.hpp>
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen38_flash_next/kernels/rocm/npu_platform.hpp"

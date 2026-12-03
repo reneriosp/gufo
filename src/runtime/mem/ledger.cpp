@@ -85,8 +85,18 @@ std::optional<std::uint64_t> ParseBuddyinfoPageBlocks(
 }
 
 std::uint64_t HostFreeFloorBytes() {
-  static const std::uint64_t floor =
-      HostFloorBytes() + (std::uint64_t{4} << 30);
+  // GUFO_PAGED_KV_HOST_MARGIN_MIB (default 4096) replaces the 4 GiB above the
+  // background floor; 0 keeps only the floor.
+  static const std::uint64_t floor = [] {
+    std::uint64_t margin = std::uint64_t{4} << 30;
+    if (const char* value = std::getenv("GUFO_PAGED_KV_HOST_MARGIN_MIB")) {
+      char* end = nullptr;
+      const auto mib = std::strtoull(value, &end, 10);
+      if (end != value && *end == '\0')
+        margin = mib << 20;
+    }
+    return HostFloorBytes() + margin;
+  }();
   return floor;
 }
 

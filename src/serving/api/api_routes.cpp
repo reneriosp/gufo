@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <ctime>
 #include <exception>
 #include <iomanip>
@@ -1888,11 +1889,30 @@ void HttpServer::dispatch_request(const GufoHttpRequestView& view,
           })
                  : nullptr;
 
+      // A queued request's heartbeat reports where it stands instead of a
+      // bare ping (HttpResponse::keepalive_comment).
+      const GufoHttpHeartbeatText heartbeat_text =
+          is_sse && resp.keepalive_comment
+              ? static_cast<GufoHttpHeartbeatText>(
+                    [](void* ctx, std::uint8_t* buffer,
+                       std::size_t capacity) noexcept -> std::size_t {
+                      try {
+                        const auto text = (*static_cast<
+                            std::function<std::string()>*>(ctx))();
+                        const auto size = std::min(text.size(), capacity);
+                        std::memcpy(buffer, text.data(), size);
+                        return size;
+                      } catch (...) {
+                        return 0;
+                      }
+                    })
+              : nullptr;
       GufoHttpStream* stream = gufo_http_respond_stream_begin(
           responder, resp.status,
           header_views.empty() ? nullptr : header_views.data(),
           header_views.size(), is_sse ? 1 : 0,
-          resp.defer_stream_headers ? 1 : 0, hb_sink, &hb_ctx);
+          resp.defer_stream_headers ? 1 : 0, hb_sink, &hb_ctx, heartbeat_text,
+          &resp.keepalive_comment);
       if (stream == nullptr) {
         connected = false;
       } else {

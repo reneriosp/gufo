@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <type_traits>
 
-#include "src/runtime/quant/ggml_dequant.hpp"
+#include <gufo/ext/experimental/ggml_dequant.hpp>
 #include "src/families/qwen/hip_common/quant_ops.hpp"
 #include "src/models/qwen38_flash_next/mtp_sampling.hpp"
 

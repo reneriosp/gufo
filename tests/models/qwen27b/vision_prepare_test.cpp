@@ -2,13 +2,13 @@
 // server has already decoded is neither decoded nor read again, a new or
 // corrupt one is rejected with its request, and the identity reacts to
 // everything that changes the prompt.
-#include <jpeglib.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <memory>
 #include <random>
+#include <vector>
 #include <unordered_map>
 
 #include "src/families/qwen/control_tokens/control_tokens.hpp"
@@ -30,35 +30,65 @@ static int fails = 0;
     }                                                  \
   } while (0)
 using Bytes = std::shared_ptr<const std::vector<std::uint8_t>>;
+// An RGB PNG of noisy gradients, deflated with stored blocks only: a decodable
+// image of any size without an encoder library.
+static void PutBe32(std::vector<std::uint8_t>& out, std::uint32_t v) {
+  for (int shift = 24; shift >= 0; shift -= 8)
+    out.push_back(static_cast<std::uint8_t>(v >> shift));
+}
+static std::uint32_t Crc32(const std::uint8_t* data, std::size_t size) {
+  std::uint32_t crc = 0xFFFFFFFFu;
+  for (std::size_t i = 0; i < size; ++i) {
+    crc ^= data[i];
+    for (int bit = 0; bit < 8; ++bit)
+      crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+  }
+  return ~crc;
+}
+static void PutChunk(std::vector<std::uint8_t>& out, const char* type,
+                     const std::vector<std::uint8_t>& body) {
+  PutBe32(out, static_cast<std::uint32_t>(body.size()));
+  std::vector<std::uint8_t> typed(type, type + 4);
+  typed.insert(typed.end(), body.begin(), body.end());
+  out.insert(out.end(), typed.begin(), typed.end());
+  PutBe32(out, Crc32(typed.data(), typed.size()));
+}
 static Bytes Jpeg(unsigned w, unsigned h, unsigned seed) {
   std::mt19937 rng(seed);
-  std::vector<std::uint8_t> row(w * 3);
-  jpeg_compress_struct c{};
-  jpeg_error_mgr err{};
-  c.err = jpeg_std_error(&err);
-  jpeg_create_compress(&c);
-  unsigned char* buf = nullptr;
-  unsigned long len = 0;
-  jpeg_mem_dest(&c, &buf, &len);
-  c.image_width = w;
-  c.image_height = h;
-  c.input_components = 3;
-  c.in_color_space = JCS_RGB;
-  jpeg_set_defaults(&c);
-  jpeg_set_quality(&c, 88, TRUE);
-  jpeg_start_compress(&c, TRUE);
+  std::vector<std::uint8_t> raw;  // filter byte 0, then the RGB row
+  raw.reserve((std::size_t{w} * 3 + 1) * h);
   for (unsigned y = 0; y < h; ++y) {
+    raw.push_back(0);
     for (unsigned x = 0; x < w; ++x)
       for (int k = 0; k < 3; ++k)
-        row[x * 3 + k] = (x * 3 + y * 5 + seed * 17 + k * 40 + rng() % 9) & 255;
-    JSAMPROW p = row.data();
-    jpeg_write_scanlines(&c, &p, 1);
+        raw.push_back((x * 3 + y * 5 + seed * 17 + k * 40 + rng() % 9) & 255);
   }
-  jpeg_finish_compress(&c);
-  auto out = std::make_shared<const std::vector<std::uint8_t>>(buf, buf + len);
-  jpeg_destroy_compress(&c);
-  std::free(buf);
-  return out;
+  std::vector<std::uint8_t> z{0x78, 0x01};
+  std::uint32_t a = 1, b = 0;
+  for (const auto byte : raw) {
+    a = (a + byte) % 65521u;
+    b = (b + a) % 65521u;
+  }
+  for (std::size_t at = 0; at < raw.size();) {
+    const std::size_t n = std::min<std::size_t>(65535, raw.size() - at);
+    z.push_back(at + n == raw.size() ? 1 : 0);
+    z.push_back(static_cast<std::uint8_t>(n));
+    z.push_back(static_cast<std::uint8_t>(n >> 8));
+    z.push_back(static_cast<std::uint8_t>(~n));
+    z.push_back(static_cast<std::uint8_t>((~n) >> 8));
+    z.insert(z.end(), raw.begin() + at, raw.begin() + at + n);
+    at += n;
+  }
+  PutBe32(z, (b << 16) | a);
+  std::vector<std::uint8_t> png{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+  std::vector<std::uint8_t> header;
+  PutBe32(header, w);
+  PutBe32(header, h);
+  header.insert(header.end(), {8, 2, 0, 0, 0});
+  PutChunk(png, "IHDR", header);
+  PutChunk(png, "IDAT", z);
+  PutChunk(png, "IEND", {});
+  return std::make_shared<const std::vector<std::uint8_t>>(std::move(png));
 }
 static std::unique_ptr<QwenTokenizer> Tok() {
   std::vector<std::string> vocab;

@@ -44,6 +44,11 @@ typedef struct GufoHttpRequestView {
 typedef void (*GufoHttpBytesSink)(void* context, const uint8_t* data,
                                   size_t len);
 
+/* Writes the text of an SSE heartbeat comment into `buffer` (`capacity`
+   bytes) and returns its length; 0 sends the plain ping. */
+typedef size_t (*GufoHttpHeartbeatText)(void* context, uint8_t* buffer,
+                                        size_t capacity);
+
 /* Called on a blocking thread for each incoming request.
    Must invoke one of gufo_http_respond_buffered,
    gufo_http_respond_stream_begin, or gufo_http_respond_websocket on responder
@@ -113,11 +118,16 @@ int gufo_http_respond_buffered(GufoHttpResponder* responder, int status,
    If defer_headers is nonzero, headers are not sent until the first
    gufo_http_stream_write (so if the handler fails before writing, it may still
    call gufo_http_respond_buffered after calling gufo_http_stream_abort).
-   on_heartbeat (if non-NULL) is called when an SSE heartbeat ping is sent. */
+   on_heartbeat (if non-NULL) is called with the bytes of each SSE heartbeat
+   sent. heartbeat_text (if non-NULL) supplies the text of the heartbeat
+   comment, `: <text>`, instead of the plain `: ping`: it writes at most
+   `capacity` bytes into `buffer` and returns their count, 0 for the ping. It
+   runs on the server's thread, until the stream is finished. */
 GufoHttpStream* gufo_http_respond_stream_begin(
     GufoHttpResponder* responder, int status, const GufoHttpHeaderView* headers,
     size_t headers_len, int is_sse, int defer_headers,
-    GufoHttpBytesSink on_heartbeat, void* on_heartbeat_context);
+    GufoHttpBytesSink on_heartbeat, void* on_heartbeat_context,
+    GufoHttpHeartbeatText heartbeat_text, void* heartbeat_text_context);
 
 /* Writes a chunk to the stream. Returns 1 on success, 0 if client is gone. */
 int gufo_http_stream_write(GufoHttpStream* stream, const uint8_t* data,

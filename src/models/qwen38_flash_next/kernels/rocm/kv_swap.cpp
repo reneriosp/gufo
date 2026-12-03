@@ -19,8 +19,7 @@
 #endif
 
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
-#include "src/runtime/hip/state_region.hpp"
-#include "src/runtime/mem/account.hpp"
+#include <gufo/ext/experimental/state_memory.hpp>
 
 namespace gufo::models::qwen38_flash_next::rocm {
 

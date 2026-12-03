@@ -31,8 +31,7 @@
 #include "gufo/ext/gguf_identity.hpp"
 #include "gufo/ext/host.hpp"
 #include "gufo/ext/host_budget.hpp"
-#include "src/runtime/hip/state_region.hpp"
-#include "src/runtime/logging/logging.hpp"
+#include <gufo/ext/experimental/state_memory.hpp>
 #include "src/families/qwen/control_tokens/control_tokens.hpp"
 #include "src/families/qwen/text/chat_template.hpp"
 #include "src/families/qwen/text/tokenizer.hpp"

@@ -279,11 +279,9 @@ struct FakeControl {
   // Requests share nothing unless asked; a capture observer implies it.
   bool snapshots{false};
   std::function<void()> snapshot_callback;
-  // Demand-paged KV stand-in: true refuses a request's prompt reservation.
-  std::function<bool(std::size_t prompt_tokens)> refuse_memory;
-  // Preemption: a slot can give its device memory back (counted), and decode
-  // can be slowed so a request is still running when a waiter arrives.
-  std::atomic<bool> reclaim_supported{false};
+  // Preemption: how many times a session's whole state was given back
+  // (StateAccount::TrimTo(0)), and decode can be slowed so a request is still
+  // running when a waiter arrives. Contention comes from `shared_full_sessions`.
   std::atomic<std::size_t> device_releases{0};
   std::chrono::microseconds advance_delay{0};
   std::chrono::microseconds prefill_delay{0};
@@ -294,8 +292,6 @@ struct FakeControl {
   std::atomic<std::size_t> swap_ins{0};
   std::atomic<bool> swap_in_blocked{false};
   std::atomic<bool> swap_in_fails{false};
-  // What the runner was told a request may generate (0 = never told).
-  std::atomic<std::size_t> last_reserved_budget{0};
   // Like `snapshot_callback`, with the label of the request that captures.
   std::function<void(TextRunnerToken)> labeled_snapshot_callback;
   // Each slot's request label, set by its prefill; guarded by `mutex`.
@@ -335,11 +331,14 @@ std::shared_ptr<gufo::mem::StateAccount> FakeControl::AccountFor(
                                        .rows = max_context};
     // Trimming unmaps what the rows no longer need, as a region does.
     account->AddRegion(
-        shape, 1, [raw = account.get(), shape](std::size_t rows) {
+        shape, 1, [this, raw = account.get(), shape](std::size_t rows) {
           const auto keep = gufo::mem::RegionPageBytes(shape, rows);
           const auto mapped = raw->mapped_bytes();
-          if (mapped > keep)
+          if (mapped > keep) {
             raw->OnUnmap(mapped - keep);
+            if (rows == 0)
+              device_releases.fetch_add(1, std::memory_order_relaxed);
+          }
         });
   }
   return account;
@@ -361,12 +360,6 @@ public:
       gufo::cache::MutationGuard& guard) override {
     control_->states_created.fetch_add(1, std::memory_order_relaxed);
     return FakeAdapter::CreateSlot(guard);
-  }
-  bool ReleaseDeviceMemory(gufo::cache::Slot&) noexcept override {
-    if (!control_->reclaim_supported.load())
-      return false;
-    control_->device_releases.fetch_add(1, std::memory_order_relaxed);
-    return true;
   }
   bool Invalidate(gufo::cache::Slot& slot) noexcept override {
     // Assigning a cold slot also resets it; only discarded work counts.
@@ -417,6 +410,8 @@ public:
       const override {
     return account;
   }
+  /// The need to claim again when a partial swap comes back.
+  std::size_t swap_need{0};
   // Maps the rows the position reached, as a model's write choke point
   // does: past what the shared budget allows it fails.
   void MapRows() const {
@@ -604,7 +599,11 @@ public:
     auto& fake = RequireFakeState(state);
     fake.swapped = true;
     control_->swap_outs.fetch_add(1, std::memory_order_relaxed);
-    control_->device_releases.fetch_add(1, std::memory_order_relaxed);
+    // The tail's state goes back to the pool, as StateAccount::TrimTo does.
+    if (fake.account) {
+      fake.swap_need = fake.account->need_tokens();
+      (void)fake.account->TrimTo(0);
+    }
     std::ofstream(file) << "swap";  // the pool removes it when done
     return {release_bytes, release_bytes * 2};
   }
@@ -612,6 +611,10 @@ public:
       TextRunnerState& state, const std::filesystem::path& file) const override {
     auto& fake = RequireFakeState(state);
     if (control_->swap_in_blocked.load())
+      return KvSwapIn::kNoMemory;
+    // The tail's state is claimed again; a shared pool without room for it
+    // leaves the request swapped out.
+    if (fake.account && !fake.account->Claim(fake.swap_need))
       return KvSwapIn::kNoMemory;
     fake.swapped = false;
     std::error_code ignored;
@@ -623,16 +626,6 @@ public:
   void DiscardKvSwap(const std::filesystem::path& file) const noexcept override {
     std::error_code ignored;
     std::filesystem::remove(file, ignored);
-  }
-
-  void ReserveRequest(TextRunnerState& state, std::size_t prompt_tokens,
-                      std::size_t max_new_tokens) const override {
-    (void)RequireFakeState(state);
-    control_->last_reserved_budget = max_new_tokens;
-    if (control_->refuse_memory && control_->refuse_memory(prompt_tokens)) {
-      throw TextGenerationError(TextGenerationErrorCode::kMemoryExhausted,
-                                "fake device memory is full");
-    }
   }
 
   void PrepareBatchExecution(TextRunnerState& state) const override {
@@ -4495,7 +4488,6 @@ void SetPreemptEnvironment(bool on) {
   gufo::platform::SetEnv("GUFO_PAGED_KV_PREEMPT_FINISH_SOON_MS", on ? "0" : "");
   gufo::platform::SetEnv("GUFO_PAGED_KV_PREEMPT_IMMUNE_GRACE_MS",
                          on ? "0" : "");
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", on ? "20000" : "");
 }
 
 std::vector<TextRunnerToken> BigPrompt(std::size_t tokens) {
@@ -4505,19 +4497,23 @@ std::vector<TextRunnerToken> BigPrompt(std::size_t tokens) {
   return prompt;
 }
 
-// A big request holds the (fake) device memory a small arrival needs. With
+// One page (1024 tokens) of shared state is all there is: a request that holds
+// it makes the next one wait for state (#715).
+std::shared_ptr<FakeControl> OnePageControl() {
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 1024;
+  control->shared_full_sessions = 1;
+  control->snapshots = true;
+  return control;
+}
+
+// A big request holds the shared state a small arrival needs. With
 // preemption the small one overtakes it; the big one resumes and ends with
 // exactly the tokens an uninterrupted run produces.
 void TestPreemptionLetsASmallRequestOvertakeABigOne() {
   SetPreemptEnvironment(true);
-  auto control = std::make_shared<FakeControl>();
-  control->max_context = 1024;
-  control->snapshots = true;
-  control->reclaim_supported = true;
+  auto control = OnePageControl();
   control->advance_delay = std::chrono::microseconds(2000);
-  control->refuse_memory = [&](std::size_t prompt_tokens) {
-    return prompt_tokens == 3 && control->device_releases.load() == 0;
-  };
   auto scheduler = MakeScheduler(control, 3);
   auto big = scheduler->Submit(BigPrompt(100), 600, 0.0F);
   WaitForAdvances(control, 1, 5);
@@ -4531,7 +4527,7 @@ void TestPreemptionLetsASmallRequestOvertakeABigOne() {
   Expect(big_result.preemptions >= 1 && big_result.preempted_ms > 0.0,
          "the big request records that it was preempted");
   Expect(control->device_releases.load() >= 1,
-         "preemption released the victim's device memory");
+         "preemption gave the victim's state back");
   const auto events = control->Events();
   std::size_t last_small = 0, last_big = 0;
   for (std::size_t i = 0; i < events.size(); ++i) {
@@ -4548,27 +4544,16 @@ void TestPreemptionLetsASmallRequestOvertakeABigOne() {
 // The same arrival without preemption waits for the big request to finish.
 void TestWithoutPreemptionTheSmallRequestWaits() {
   SetPreemptEnvironment(false);
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "20000");
-  auto control = std::make_shared<FakeControl>();
-  control->max_context = 1024;
-  control->snapshots = true;
-  control->reclaim_supported = true;
+  auto control = OnePageControl();
   control->advance_delay = std::chrono::microseconds(1000);
-  std::atomic<bool> big_done{false};
-  control->refuse_memory = [&](std::size_t prompt_tokens) {
-    return prompt_tokens == 3 && !big_done.load();
-  };
   auto scheduler = MakeScheduler(control, 3);
   auto big = scheduler->Submit(BigPrompt(200), 120, 0.0F);
   WaitForAdvances(control, 1, 5);
   auto small = scheduler->Submit({2, 20, 30}, 4, 0.0F);
   const auto big_result = big.Wait();
-  big_done = true;
   Expect(big_result.preemptions == 0, "nothing was preempted");
   Expect(small.Wait().tokens == ExpectedTokens(2, 4),
-         "the small request completes after memory frees");
-  Expect(control->device_releases.load() == 0, "no memory was released early");
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "");
+         "the small request completes after the state frees");
 }
 
 // A request preempted while it is still reading its prompt must go on reading
@@ -4577,16 +4562,13 @@ void TestWithoutPreemptionTheSmallRequestWaits() {
 void TestPreemptionDuringPrefillKeepsTheWholePrompt() {
   SetPreemptEnvironment(true);
   auto control = std::make_shared<FakeControl>();
-  control->max_context = 4096;
+  control->max_context = 4096;  // 4 pages: the big prompt claims all of them
+  control->shared_full_sessions = 1;
   control->snapshots = true;
-  control->reclaim_supported = true;
   control->prefill_capacity = 40;
   control->prefill_delay = std::chrono::microseconds(8000);
-  control->refuse_memory = [&](std::size_t prompt_tokens) {
-    return prompt_tokens == 3 && control->device_releases.load() == 0;
-  };
   auto scheduler = MakeScheduler(control, 3);
-  auto big = scheduler->Submit(BigPrompt(2000), 5, 0.0F);
+  auto big = scheduler->Submit(BigPrompt(3600), 5, 0.0F);
   for (int i = 0; i < 2000; ++i) {   // its first prefill chunk has started
     const auto events = control->Events();
     if (EventIndex(events, EventKind::kPrefill, 1) < events.size())
@@ -4606,7 +4588,7 @@ void TestPreemptionDuringPrefillKeepsTheWholePrompt() {
   for (const auto& event : control->Events())
     if (event.kind == EventKind::kPrefill && event.label == 1)
       reached = std::max(reached, event.index + event.count);
-  Expect(reached == 2000,
+  Expect(reached == 3600,
          "its prefill went on to the end of the whole prompt after resuming");
   SetPreemptEnvironment(false);
 }
@@ -4614,16 +4596,8 @@ void TestPreemptionDuringPrefillKeepsTheWholePrompt() {
 // A request cancelled while suspended ends cleanly and frees its place.
 void TestPreemptedRequestCanBeCancelled() {
   SetPreemptEnvironment(true);
-  auto control = std::make_shared<FakeControl>();
-  control->max_context = 1024;
-  control->snapshots = true;
-  control->reclaim_supported = true;
+  auto control = OnePageControl();
   control->advance_delay = std::chrono::microseconds(2000);
-  std::atomic<bool> hold{true};
-  control->refuse_memory = [&](std::size_t prompt_tokens) {
-    return prompt_tokens == 3 && hold.load() &&
-           control->device_releases.load() == 0;
-  };
   auto scheduler = MakeScheduler(control, 3);
   auto big = scheduler->Submit(BigPrompt(100), 800, 0.0F);
   WaitForAdvances(control, 1, 5);
@@ -4645,14 +4619,8 @@ void TestUnrescuableWaitIsRefusedAtOnceWithAnEstimate() {
   SetPreemptEnvironment(true);
   gufo::platform::SetEnv("GUFO_PAGED_KV_PREEMPT_MAX_PER_SESSION", "0");
   gufo::platform::SetEnv("GUFO_PAGED_KV_PREEMPT_WAIT_SMALL_MS", "300");
-  auto control = std::make_shared<FakeControl>();
-  control->max_context = 1024;
-  control->snapshots = true;
-  control->reclaim_supported = true;
+  auto control = OnePageControl();
   control->advance_delay = std::chrono::microseconds(2000);
-  control->refuse_memory = [&](std::size_t prompt_tokens) {
-    return prompt_tokens == 3;
-  };
   auto scheduler = MakeScheduler(control, 3);
   auto big = scheduler->Submit(BigPrompt(100), 800, 0.0F);
   WaitForAdvances(control, 1, 20);
@@ -4660,17 +4628,16 @@ void TestUnrescuableWaitIsRefusedAtOnceWithAnEstimate() {
   const auto started = std::chrono::steady_clock::now();
   bool refused = false;
   std::size_t retry_after = 0;
-  std::string comment_seen;
   try {
     (void)small.Wait();
   } catch (const TextGenerationError& error) {
-    refused = error.code() == TextGenerationErrorCode::kMemoryExhausted;
+    refused = error.code() == TextGenerationErrorCode::kInsufficientMemory;
     retry_after = error.retry_after_seconds();
   }
   const auto waited = std::chrono::duration<double>(
                           std::chrono::steady_clock::now() - started)
                           .count();
-  Expect(refused, "the unrescuable request is refused with memory_exhausted");
+  Expect(refused, "the unrescuable request is refused with insufficient_memory");
   Expect(retry_after >= 1, "the refusal carries a Retry-After estimate");
   Expect(waited < 1.0, "it is refused at once, not after its wait limit");
   big.Cancel();
@@ -4680,19 +4647,12 @@ void TestUnrescuableWaitIsRefusedAtOnceWithAnEstimate() {
   SetPreemptEnvironment(false);
 }
 
-// While a request waits for memory its stream keepalive says so, with its
+// While a request waits for state its stream keepalive says so, with its
 // position in the queue.
 void TestWaitingRequestPublishesAKeepaliveComment() {
   SetPreemptEnvironment(false);
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "20000");
-  auto control = std::make_shared<FakeControl>();
-  control->max_context = 1024;
-  control->snapshots = true;
+  auto control = OnePageControl();
   control->advance_delay = std::chrono::microseconds(2000);
-  std::atomic<bool> big_done{false};
-  control->refuse_memory = [&](std::size_t prompt_tokens) {
-    return prompt_tokens == 3 && !big_done.load();
-  };
   auto scheduler = MakeScheduler(control, 3);
   auto big = scheduler->Submit(BigPrompt(100), 300, 0.0F);
   WaitForAdvances(control, 1, 10);
@@ -4705,13 +4665,48 @@ void TestWaitingRequestPublishesAKeepaliveComment() {
   }
   Expect(comment.find("waiting for device memory") != std::string::npos &&
              comment.find("position=1") != std::string::npos,
-         "a request waiting for memory reports its position");
+         "a request waiting for state reports its position");
   (void)big.Wait();
-  big_done = true;
   (void)small.Wait();
   Expect(small.QueueComment().empty(),
          "the comment is empty once the request is running");
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "");
+}
+
+std::vector<TextRunnerToken> LabeledPrompt(TextRunnerToken label,
+                                           std::size_t tokens);
+
+// Two requests that each decode to the end of the context need more than the
+// shared state. Without preemption the younger is stopped (memory_pressure,
+// see TestSharedStatePausesThenPreempts); with it the younger is suspended to
+// the cache tier, the older finishes, and the younger comes back and
+// finishes too.
+void TestPausedRequestIsSuspendedNotStopped() {
+  SetPreemptEnvironment(true);
+  constexpr std::size_t kPage = gufo::mem::kPageBytes;
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 32768;  // 32 pages at full context
+  control->shared_fixed_bytes = 8 * kPage;
+  control->shared_full_sessions = 2;
+  control->snapshots = true;
+  auto scheduler = MakeScheduler(control, 4);
+  control->block_prefill_label = 1;
+  auto hold = scheduler->Submit({1, 2}, 1, 0.0F);
+  control->WaitForPrefill(1);
+  auto older = scheduler->Submit(LabeledPrompt(20, 1000), 0, 0.0F);
+  auto younger = scheduler->Submit(LabeledPrompt(21, 1000), 0, 0.0F);
+  control->ReleasePrefill();
+  (void)hold.Wait();
+  const auto first = older.Wait();
+  Expect(!first.cancelled && first.tokens.size() == 32768 - 1000,
+         "the older request decodes to the end of the context");
+  const auto second = younger.Wait();
+  Expect(!second.cancelled && second.tokens.size() == 32768 - 1000,
+         "the younger request, suspended and brought back, finishes too");
+  Expect(second.preemptions >= 1, "it records that it was suspended");
+  const auto after = scheduler->SharedStateSnapshot();
+  Expect(after && after->preemptions == 0,
+         "a suspended request is not counted as one stopped for state");
+  SetPreemptEnvironment(false);
 }
 
 // ---- Partial KV swap: only the pages a waiter needs go to disk -------------
@@ -4740,10 +4735,8 @@ std::shared_ptr<FakeControl> SwapControl() {
   control->max_context = 1024;
   control->snapshots = true;
   control->supports_swap = true;
+  control->shared_full_sessions = 1;
   control->advance_delay = std::chrono::microseconds(2000);
-  control->refuse_memory = [control = control.get()](std::size_t prompt_tokens) {
-    return prompt_tokens == 3 && control->device_releases.load() == 0;
-  };
   return control;
 }
 
@@ -4837,231 +4830,6 @@ void TestFailedSwapInEndsTheRequest() {
   SetSwapEnvironment(false);
 }
 
-void TestMemoryWaitRetriesPrefill() {
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "5000");
-  auto control = std::make_shared<FakeControl>();
-  std::atomic<int> refusals{0};
-  control->refuse_memory = [&](std::size_t prompt_tokens) {
-    return prompt_tokens == 3 && refusals.fetch_add(1) < 5;
-  };
-  auto scheduler = MakeScheduler(control, 2);
-  const auto start = std::chrono::steady_clock::now();
-  auto request = scheduler->Submit({2, 20, 30}, 4, 0.0F);
-  const auto result = request.Wait();
-  const auto waited = std::chrono::steady_clock::now() - start;
-  Expect(result.tokens.size() == 4,
-         "a memory-refused prefill completes once memory returns");
-  Expect(refusals.load() >= 5, "the prefill was refused and retried");
-  Expect(waited >= std::chrono::milliseconds(200),
-         "retries are paced, not a busy loop");
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "");
-}
-
-// A request that never gets memory fails with the retryable error after the
-// wait.
-void TestMemoryWaitTimesOut() {
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "300");
-  auto control = std::make_shared<FakeControl>();
-  control->refuse_memory = [](std::size_t prompt_tokens) {
-    return prompt_tokens == 3;
-  };
-  auto scheduler = MakeScheduler(control, 2);
-  const auto start = std::chrono::steady_clock::now();
-  bool memory_error = false;
-  try {
-    (void)scheduler->Submit({2, 20, 30}, 4, 0.0F).Wait();
-  } catch (const TextGenerationError& error) {
-    memory_error = error.code() == TextGenerationErrorCode::kMemoryExhausted;
-  }
-  const auto waited = std::chrono::steady_clock::now() - start;
-  Expect(memory_error, "an unserved request ends with kMemoryExhausted");
-  Expect(waited >= std::chrono::milliseconds(300),
-         "it waited for the limit first");
-  Expect(waited < std::chrono::seconds(3), "and not much longer");
-  // The scheduler is unharmed: another request still runs.
-  control->refuse_memory = nullptr;
-  Expect(scheduler->Submit({1, 10}, 3, 0.0F).Wait().tokens.size() == 3,
-         "the scheduler serves requests after a memory timeout");
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "");
-}
-
-// A wait limit of zero keeps the old behavior: fail at once.
-void TestMemoryWaitDisabled() {
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "0");
-  auto control = std::make_shared<FakeControl>();
-  control->refuse_memory = [](std::size_t prompt_tokens) {
-    return prompt_tokens == 3;
-  };
-  auto scheduler = MakeScheduler(control, 2);
-  const auto start = std::chrono::steady_clock::now();
-  bool memory_error = false;
-  try {
-    (void)scheduler->Submit({2, 20, 30}, 4, 0.0F).Wait();
-  } catch (const TextGenerationError& error) {
-    memory_error = error.code() == TextGenerationErrorCode::kMemoryExhausted;
-  }
-  Expect(memory_error, "wait disabled: the refusal is reported");
-  Expect(
-      std::chrono::steady_clock::now() - start < std::chrono::milliseconds(250),
-      "wait disabled: no waiting");
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "");
-}
-
-// While one request waits for memory, the scheduler keeps decoding another,
-// and the waiter proceeds as soon as the decoder finishes and frees memory.
-void TestMemoryWaitDoesNotStallOthers() {
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "10000");
-  auto control = std::make_shared<FakeControl>();
-  control->max_context = 256;
-  std::atomic<bool> decoder_done{false};
-  control->refuse_memory = [&](std::size_t prompt_tokens) {
-    return prompt_tokens == 3 && !decoder_done.load();
-  };
-  auto scheduler = MakeScheduler(control, 2);
-  auto decoder = scheduler->Submit({1, 10}, 60, 0.0F);
-  auto waiter = scheduler->Submit({2, 20, 30}, 4, 0.0F);
-  const auto first = decoder.Wait();
-  Expect(first.tokens.size() == 60,
-         "the decoder is not held back by the waiter");
-  decoder_done = true;
-  const auto second = waiter.Wait();
-  Expect(second.tokens.size() == 4,
-         "the waiter completes after memory is freed");
-  const auto events = control->Events();
-  const auto waiter_prefill = EventIndex(events, EventKind::kPrefill, 2);
-  std::size_t last_decoder_advance = 0;
-  for (std::size_t i = 0; i < events.size(); ++i)
-    if (events[i].kind == EventKind::kAdvance && events[i].label == 1)
-      last_decoder_advance = i;
-  Expect(waiter_prefill > last_decoder_advance,
-         "the waiter prefilled only after the decoder had finished");
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "");
-}
-
-// Two requests both refused while a third holds the memory: all finish, none
-// lost.
-void TestMemoryWaitManyWaiters() {
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "10000");
-  auto control = std::make_shared<FakeControl>();
-  control->max_context = 256;
-  std::atomic<bool> holder_done{false};
-  control->refuse_memory = [&](std::size_t prompt_tokens) {
-    return prompt_tokens > 2 && !holder_done.load();
-  };
-  auto scheduler = MakeScheduler(control, 3);
-  auto holder = scheduler->Submit({1, 10}, 40, 0.0F);
-  auto w1 = scheduler->Submit({2, 20, 30}, 4, 0.0F);
-  auto w2 = scheduler->Submit({3, 30, 40, 50}, 5, 0.0F);
-  Expect(holder.Wait().tokens.size() == 40, "holder finished");
-  holder_done = true;
-  Expect(w1.Wait().tokens.size() == 4 && w2.Wait().tokens.size() == 5,
-         "both waiters finished once memory returned");
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "");
-}
-
-// Every admitted request waiting for memory held by another waiter: nothing can
-// finish, so the youngest fails after the grace and the older one goes on.
-void TestMemoryDeadlockBreaksYoungest() {
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "20000");
-  gufo::platform::SetEnv("GUFO_PAGED_KV_DEADLOCK_GRACE_MS", "200");
-  auto control = std::make_shared<FakeControl>();
-  control->max_context = 256;
-  std::atomic<bool> younger_gone{false};
-  control->refuse_memory = [&](std::size_t prompt_tokens) {
-    if (prompt_tokens == 3)
-      return !younger_gone.load();  // older: needs the younger's memory
-    return prompt_tokens == 4;      // younger: refused while the older waits
-  };
-  auto scheduler = MakeScheduler(control, 2);
-  const auto start = std::chrono::steady_clock::now();
-  auto older = scheduler->Submit({2, 20, 30}, 5, 0.0F);
-  auto younger = scheduler->Submit({3, 30, 40, 50}, 4, 0.0F);
-  bool younger_refused = false;
-  try {
-    (void)younger.Wait();
-  } catch (const TextGenerationError& error) {
-    younger_refused = error.code() == TextGenerationErrorCode::kMemoryExhausted;
-  }
-  younger_gone = true;
-  Expect(younger_refused,
-         "the youngest waiter is refused to break the deadlock");
-  Expect(older.Wait().tokens.size() == 5, "the older waiter then completes");
-  const auto elapsed = std::chrono::steady_clock::now() - start;
-  Expect(elapsed >= std::chrono::milliseconds(200), "the grace was respected");
-  Expect(elapsed < std::chrono::seconds(4), "far sooner than the wait limit");
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "");
-  gufo::platform::SetEnv("GUFO_PAGED_KV_DEADLOCK_GRACE_MS", "");
-}
-
-// A lone request that is refused, with nothing running that could free memory,
-// does not wait out the full limit.
-void TestMemorySoleWaiterFailsFast() {
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "20000");
-  gufo::platform::SetEnv("GUFO_PAGED_KV_DEADLOCK_GRACE_MS", "200");
-  auto control = std::make_shared<FakeControl>();
-  control->refuse_memory = [](std::size_t) { return true; };
-  auto scheduler = MakeScheduler(control, 2);
-  const auto start = std::chrono::steady_clock::now();
-  bool memory_error = false;
-  try {
-    (void)scheduler->Submit({2, 20, 30}, 4, 0.0F).Wait();
-  } catch (const TextGenerationError& error) {
-    memory_error = error.code() == TextGenerationErrorCode::kMemoryExhausted;
-  }
-  const auto elapsed = std::chrono::steady_clock::now() - start;
-  Expect(memory_error, "a lone refused request ends with kMemoryExhausted");
-  Expect(elapsed >= std::chrono::milliseconds(200) &&
-             elapsed < std::chrono::seconds(4),
-         "after the grace, not the full wait limit");
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "");
-  gufo::platform::SetEnv("GUFO_PAGED_KV_DEADLOCK_GRACE_MS", "");
-}
-
-// A waiter that sat behind running work must not be failed the instant that
-// work ends: the finished request's slot may need a moment before it can be
-// reclaimed. Only an unbroken stuck state longer than the grace counts.
-void TestMemoryWaitGraceStartsWhenStuck() {
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "20000");
-  gufo::platform::SetEnv("GUFO_PAGED_KV_DEADLOCK_GRACE_MS", "400");
-  auto control = std::make_shared<FakeControl>();
-  control->max_context = 256;
-  control->block_advance_label = 1;
-  std::atomic<bool> memory_back{false};
-  control->refuse_memory = [&](std::size_t prompt_tokens) {
-    return prompt_tokens == 3 && !memory_back.load();
-  };
-  auto scheduler = MakeScheduler(control, 2);
-  auto decoder = scheduler->Submit({1, 10}, 3, 0.0F);
-  auto waiter = scheduler->Submit({2, 20, 30}, 4, 0.0F);
-  control->WaitForAdvance(1);
-  std::this_thread::sleep_for(
-      std::chrono::milliseconds(900));  // well past the grace
-  control->ReleaseAdvance();
-  Expect(decoder.Wait().tokens.size() == 3, "the decoder finished");
-  std::this_thread::sleep_for(
-      std::chrono::milliseconds(120));  // its slot needs a moment
-  memory_back = true;
-  Expect(waiter.Wait().tokens.size() == 4,
-         "a long-waiting request survives the moment other work ends");
-  gufo::platform::SetEnv("GUFO_PAGED_KV_WAIT_MS", "");
-  gufo::platform::SetEnv("GUFO_PAGED_KV_DEADLOCK_GRACE_MS", "");
-}
-
-// The runner is told how many tokens a request may generate, so it can back the
-// start of the answer along with the prompt.
-void TestReservationSeesTokenBudget() {
-  auto control = std::make_shared<FakeControl>();
-  auto scheduler = MakeScheduler(control, 1);
-  Expect(scheduler->Submit({1, 10}, 17, 0.0F).Wait().tokens.size() == 17,
-         "the request ran");
-  Expect(control->last_reserved_budget.load() == 17,
-         "ReserveRequest receives the request's token limit");
-  Expect(scheduler->Submit({2, 20}, 5, 0.0F).Wait().tokens.size() == 5,
-         "another request ran");
-  Expect(control->last_reserved_budget.load() == 5,
-         "and its own limit, not the previous one");
-}
-
 void TestReasoningTokenCount() {
   using State = gufo::server::TextGenerationBackend::InitialOutputState;
   using Pieces = std::vector<std::string>;
@@ -5133,6 +4901,10 @@ void TestSharedStateWaitsInOrder() {
   auto control = std::make_shared<FakeControl>();
   control->max_context = 16384;  // 16 pages at full context
   control->shared_full_sessions = 2;
+  // Every prompt fits one pass: this test is about the order state is given
+  // out in, not about which prefill runs first (a prompt one pass finishes
+  // goes ahead of longer peers, see sched::Policy).
+  control->unit_tokens = 16384;
   auto scheduler = MakeScheduler(control, 4);
   const auto shared = scheduler->SharedStateSnapshot();
   Expect(shared && shared->shared_bytes == 32 * kPage &&
@@ -5378,15 +5150,7 @@ int main() {
   TestFailedSwapInEndsTheRequest();
   TestUnrescuableWaitIsRefusedAtOnceWithAnEstimate();
   TestWaitingRequestPublishesAKeepaliveComment();
-  TestMemoryWaitRetriesPrefill();
-  TestMemoryWaitTimesOut();
-  TestMemoryWaitDisabled();
-  TestMemoryWaitDoesNotStallOthers();
-  TestMemoryWaitManyWaiters();
-  TestMemoryDeadlockBreaksYoungest();
-  TestMemorySoleWaiterFailsFast();
-  TestMemoryWaitGraceStartsWhenStuck();
-  TestReservationSeesTokenBudget();
+  TestPausedRequestIsSuspendedNotStopped();
   TestEmptyTokenIsPublished();
   TestStopSequenceChunkBoundaries();
   TestStopSequencesPreserveExecutedState();

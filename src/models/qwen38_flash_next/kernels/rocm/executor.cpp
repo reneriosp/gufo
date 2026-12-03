@@ -36,7 +36,7 @@
 #include <vector>
 
 #include "qfn_mmq.h"
-#include "src/platform/os/tuning.hpp"
+#include <gufo/ext/platform/tuning.hpp>
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/dflash2.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
@@ -2349,6 +2349,15 @@ bool Executor::EnsureWideSegments(std::uint32_t segments,
 
 bool Executor::EnsureKv(Session& session, std::uint32_t trunk_end,
                         std::uint32_t mtp_end, std::string* error) const {
+  // A layer split backs the second device's layers there; the draft block
+  // (MTP state) lives on the back too.
+  if (back_ != nullptr) {
+    ScopedDevice device_scope(back_->device());
+    if (session.back_ == nullptr ||
+        !back_->EnsureKv(*session.back_, trunk_end, mtp_end, error))
+      return false;
+    mtp_end = 0;
+  }
   const auto ensure = [&](const auto& regions, std::size_t end) {
     for (const auto& region : regions) {
       if (!region->Ensure(end + kKvTileRows, error))
@@ -2370,6 +2379,11 @@ bool Executor::EnsureKv(Session& session, std::uint32_t trunk_end,
 
 void Executor::MapKvAhead(Session& session, std::uint32_t trunk_end,
                           std::uint32_t mtp_end) const {
+  if (back_ != nullptr && session.back_ != nullptr) {
+    ScopedDevice device_scope(back_->device());
+    back_->MapKvAhead(*session.back_, trunk_end, mtp_end);
+    mtp_end = 0;
+  }
   for (const auto& region : session.kv_regions_)
     region->MapAhead(trunk_end + kKvAheadRows);
   for (const auto& region : session.mtp_kv_regions_)

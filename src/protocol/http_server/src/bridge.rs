@@ -39,23 +39,56 @@ impl GufoHttpCancel {
     }
 }
 
-/// Optional callback invoked when the Rust stream emits an SSE heartbeat ping
-/// (used by `--trace` to record the ping bytes).
+/// A heartbeat comment's text, written into `buffer` (of `capacity` bytes);
+/// returns its length, or 0 for the plain ping.
+pub(crate) type HeartbeatTextFn = extern "C" fn(*mut std::ffi::c_void, *mut u8, usize) -> usize;
+
+/// Optional callbacks for the SSE heartbeat the Rust stream emits: one is told
+/// the bytes sent (used by `--trace` to record them), one supplies the text of
+/// the comment (a queued request reports where it stands).
 pub(crate) struct HeartbeatCallback {
-    func: extern "C" fn(*mut std::ffi::c_void, *const u8, usize),
-    ctx: usize,
+    trace: Option<(extern "C" fn(*mut std::ffi::c_void, *const u8, usize), usize)>,
+    text: Option<(HeartbeatTextFn, usize)>,
 }
 
 impl HeartbeatCallback {
     pub(crate) fn new(
         func: Option<extern "C" fn(*mut std::ffi::c_void, *const u8, usize)>,
         ctx: *mut std::ffi::c_void,
+        text: Option<HeartbeatTextFn>,
+        text_ctx: *mut std::ffi::c_void,
     ) -> Option<Self> {
-        func.map(|f| Self { func: f, ctx: ctx as usize })
+        if func.is_none() && text.is_none() {
+            return None;
+        }
+        Some(Self {
+            trace: func.map(|f| (f, ctx as usize)),
+            text: text.map(|f| (f, text_ctx as usize)),
+        })
     }
 
     fn notify(&self, bytes: &[u8]) {
-        (self.func)(self.ctx as *mut std::ffi::c_void, bytes.as_ptr(), bytes.len());
+        if let Some((func, ctx)) = self.trace {
+            func(ctx as *mut std::ffi::c_void, bytes.as_ptr(), bytes.len());
+        }
+    }
+
+    /// The heartbeat frame: `: <text>` from the text callback, else the ping.
+    fn frame(&self) -> Bytes {
+        const CAPACITY: usize = 256;
+        if let Some((func, ctx)) = self.text {
+            let mut buffer = [0_u8; CAPACITY];
+            let length = func(ctx as *mut std::ffi::c_void, buffer.as_mut_ptr(), CAPACITY);
+            if length != 0 && length <= CAPACITY {
+                let mut frame = Vec::with_capacity(length + 4);
+                frame.extend_from_slice(b": ");
+                // One comment line: no line breaks inside it.
+                frame.extend(buffer[..length].iter().map(|&b| if b == b'\n' || b == b'\r' { b' ' } else { b }));
+                frame.extend_from_slice(b"\n\n");
+                return Bytes::from(frame);
+            }
+        }
+        Bytes::from_static(SSE_PING)
     }
 }
 
@@ -173,14 +206,14 @@ impl Body for ResponseBody {
                             });
                             if sleep.as_mut().poll(cx).is_ready() {
                                 sleep.as_mut().reset(Instant::now() + *heartbeat_interval);
+                                let mut frame = Bytes::from_static(SSE_PING);
                                 if let Ok(guard) = on_heartbeat.lock() {
                                     if let Some(cb) = guard.as_ref() {
-                                        cb.notify(SSE_PING);
+                                        frame = cb.frame();
+                                        cb.notify(&frame);
                                     }
                                 }
-                                return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(
-                                    SSE_PING,
-                                )))));
+                                return Poll::Ready(Some(Ok(Frame::data(frame))));
                             }
                         }
                         Poll::Pending

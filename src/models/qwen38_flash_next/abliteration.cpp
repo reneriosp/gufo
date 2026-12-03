@@ -7,9 +7,9 @@
 #include <sstream>
 #include <string_view>
 
-#include "src/platform/crypto/sha256.hpp"
-#include "src/formats/gguf/cpp/gguf_reader.hpp"
-#include "src/runtime/quant/ggml_dequant.hpp"
+#include <gufo/ext/sha256.hpp>
+#include <gufo/ext/gguf_reader.hpp>
+#include <gufo/ext/experimental/ggml_dequant.hpp>
 
 namespace gufo::models::qwen38_flash_next {
 namespace {

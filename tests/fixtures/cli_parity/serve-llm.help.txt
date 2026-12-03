@@ -55,12 +55,60 @@ Cache:
       --cache-disk <DIR>              Opt-in restart-safe continuation cache directory (Flash-Next: owned by one process)
       --cache-disk-bytes <N>          Retained disk-cache byte budget (default: 8589934592)
       --cache-disk-staging-bytes <N>  Flash-Next: pinned disk transfer buffer allocated at startup within the RAM ceiling, not a checkpoint size limit (default: 0 = 8 MiB). Other models: RAM limit for queued snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8 available RAM)
+      --vision-cache-disk-bytes <N>   Qwen image embeddings kept under DIR/vision so a restart does not re-encode them (default: 0 = the --cache-disk-bytes value; needs --cache-disk)
+      --vision-cache-ram-bytes <N>    Host RAM kept for encoded-image embeddings so a repeated image is not re-encoded (default: 1073741824; 0 = off). One embedding is about 21 MB for a 1080p screenshot and 166 MB for a 16.6 MP photo
 
 Logging:
       --log-progress       Log live prefill and decode progress (needs --log-level=info or debug)
       --trace <PATH>       Append text request bodies, rendered prompts, generated text and replies to PATH as JSON Lines; the file holds client content
       --log-level <LEVEL>  Log verbosity: error, warn, info or debug (default: info)
   -v, --verbose            Shorthand for --log-level=debug
+
+Shared state:
+      --paged-kv-spill <on|off>
+          Before reclaiming a slot with uncheckpointed work, save it to --cache-disk (default: on)
+      --paged-kv-host-margin-mib <MIB>
+          Free host RAM the state pool keeps beyond the background floor before it makes pages (default: 4096)
+      --paged-kv-idle-spill-s <SECONDS>
+          When the server has been idle and a conversation (8192+ tokens) has gone unused this long, write its state to --cache-disk and release it; its next request restores it from disk instead of recomputing (default: 0 = off; needs --cache-disk and --cache-ram-bytes off)
+      --paged-kv-preempt <on|off>
+          When a request waits for shared state, suspend a running request to the cache tier (--cache-disk, --cache-ram-bytes off for large states) and bring it back afterwards, with aging so nothing starves (default: off)
+      --paged-kv-preempt-partial <on|off>
+          With preemption, take only the state a waiting request needs from a running one (its tail pages, written under --cache-disk) instead of suspending the whole request (default: off; needs --cache-disk)
+      --paged-kv-preempt-after-ms <MS>
+          How long a waiting request must have waited before it may preempt (default: 8000; small requests: 2000)
+      --paged-kv-preempt-small-after-ms <MS>
+          Same for small requests (default: 2000)
+      --paged-kv-preempt-small-tokens <N>
+          Requests below this many tokens (prompt plus budget) are small (default: 16384)
+      --paged-kv-preempt-medium-tokens <N>
+          Requests below this are medium, above it big (default: 98304)
+      --paged-kv-preempt-aging-ms <MS>
+          Waiting time worth one priority point (default: 2000)
+      --paged-kv-preempt-margin <N>
+          A waiter must outrank a victim by more than this (default: 30)
+      --paged-kv-preempt-max-per-session <N>
+          Most times one request may be preempted (default: 2)
+      --paged-kv-preempt-max-paused-s <S>
+          Most total seconds one request may spend suspended (default: 90)
+      --paged-kv-preempt-immune-grace-ms <MS>
+          A restored request cannot be preempted again for this long (default: 30000)
+      --paged-kv-preempt-finish-soon-ms <MS>
+          Never preempt a request estimated to finish within this (default: 10000)
+      --paged-kv-preempt-max-per-min <N>
+          Most preemptions server-wide per minute (default: 6)
+      --paged-kv-preempt-max-victims <N>
+          Most requests suspended for one waiter (default: 2)
+      --paged-kv-preempt-wait-small-ms <MS>
+          State-wait limit for small requests with preemption on (default: 120000)
+      --paged-kv-preempt-wait-medium-ms <MS>
+          State-wait limit for medium requests (default: 600000)
+      --paged-kv-preempt-wait-big-ms <MS>
+          State-wait limit for big requests (default: 3600000)
+      --paged-kv-preempt-max-spill-gib <GIB>
+          Space suspended states may use; 0 disables preemption (default: unlimited)
+      --paged-kv-preempt-max-write-gib-per-day <GIB>
+          Wear budget: most GiB preemption writes per 24 hours (default: unlimited)
 
 Server:
   -i, --host <IP>              Bind address
