@@ -82,7 +82,7 @@
 #   MODEL        file in MODEL_DIR            default Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
 #   MMPROJ       vision sidecar in MODEL_DIR                   default mmproj-BF16.gguf when that file exists; MMPROJ=off disables
 #   GUFO_BUILD   directory with the `gufo` binary (mounted read-only at /g); NPU-enabled
-#                default /home/user/gufo-paged-merge/build/base
+#                default <this script's directory>/build/base
 #   IMAGE        container image                                          default localhost/gufo-fork-build
 #   NAME         container name; only this exact name is ever replaced or stopped    default gufo-port
 #   PORT         host port, bound to 127.0.0.1 only                       default 8080
@@ -134,7 +134,7 @@
 #                default 2147483648; `off` for the preempt profiles (RAM checkpoints compete with the GPU's
 #                unified memory and distort the free-memory floor)
 #   CACHE_DISK_DIR  --cache-disk directory, restart-safe, owned by ONE process. Preempt profiles default to
-#                /home/user/.cache/gufo-paged (suspended states and partial-swap files go in <dir>/swap).
+#                <this script's directory>/cache/gufo-paged (suspended states and partial-swap files go in <dir>/swap).
 #                Other profiles use no disk cache unless you set this.
 #   CACHE_DISK_BYTES  disk-cache budget (server default 8 GiB; launcher default 200 GiB). Size it above the largest KV you expect
 #                to suspend.
@@ -245,7 +245,8 @@ find_npu_pci() {
   done
   return 1
 }
-NPU_DIR=${NPU_DIR:-$(dirname "$(readlink -f "$0")")}
+APP_DIR=$(dirname "$(readlink -f "$0")")   # the checkout this script lives in; default build and cache paths hang off it
+NPU_DIR=${NPU_DIR:-$APP_DIR}
 NPU_PCI=${NPU_PCI:-$(find_npu_pci || echo 0000:6a:00.1)}
 # --gpu both: one server per card, each by this same script (settings of the second come from R9700_*).
 if [ "$GPU" = both ]; then
@@ -270,7 +271,7 @@ if [ "$GPU" = r9700 ]; then
   : "${NAME:=gufo-r9700}" "${PORT:=8081}"
   # Never the iGPU server's cache. The R9700's own directory is used only when the profile wants a disk cache
   # (preempt profiles, IDLE_SPILL_S) or CACHE_DISK_DIR names one; `plain` has none.
-  CACHE_DEFAULT_DIR=/home/user/.cache/gufo-paged-r9700
+  CACHE_DEFAULT_DIR=$APP_DIR/cache/gufo-paged-r9700
 fi
 if [ -n "$SPLIT_GPU" ]; then NPU=0; fi
 if [ "$NPU" = auto ]; then if [ -e /dev/accel/accel0 ]; then NPU=1; else NPU=0; echo "note: no /dev/accel/accel0, running without the NPU" >&2; fi; fi
@@ -370,8 +371,8 @@ if [ -z "${SERVED_NAME:-}" ]; then
 fi
 PORT=${PORT:-8080}
 IMAGE=${IMAGE:-localhost/gufo-fork-build}
-GUFO_BUILD=${GUFO_BUILD:-/home/user/gufo-paged-merge/build/base}
-if [ $PREEMPT = 1 ] || [ "$IDLE_SPILL_S" -gt 0 ]; then CACHE_DISK_DIR=${CACHE_DISK_DIR:-${CACHE_DEFAULT_DIR:-/home/user/.cache/gufo-paged}}; else CACHE_DISK_DIR=${CACHE_DISK_DIR:-}; fi
+GUFO_BUILD=${GUFO_BUILD:-$APP_DIR/build/base}
+if [ $PREEMPT = 1 ] || [ "$IDLE_SPILL_S" -gt 0 ]; then CACHE_DISK_DIR=${CACHE_DISK_DIR:-${CACHE_DEFAULT_DIR:-$APP_DIR/cache/gufo-paged}}; else CACHE_DISK_DIR=${CACHE_DISK_DIR:-}; fi
 if [ -n "$CACHE_DISK_DIR" ] && [ -z "${CACHE_DISK_BYTES:-}" ]; then
   # One 300k-400k conversation checkpoint is 8-10 GiB and each conversation keeps several, so the
   # server default (8 GiB) cannot hold even one and 32 GiB holds about three.

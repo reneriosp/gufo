@@ -3,6 +3,7 @@
 # run.py calls:  podman-gufo.sh serve --host 127.0.0.1 --port N llm --model /models/... [--cache-disk DIR ...]
 # PG_BIN = host directory holding the `gufo` binary; PG_ENV = extra podman flags, e.g. "-e GUFO_NPU_DIR=/npu".
 BIN=${PG_BIN:?set PG_BIN to the build directory that holds gufo}
+APP=$(cd "$(dirname "$0")/.." && pwd)   # repository root
 W=/run/media/user/A4EA802BEA7FF7BE/gufo/fn
 mounts=""; prev=""
 for a in "$@"; do
@@ -10,5 +11,5 @@ for a in "$@"; do
   prev=$a
 done
 exec podman run --rm --name "gufo-fn-$$" --network host --device /dev/kfd --device /dev/dri --device /dev/accel/accel0 \
-  --group-add keep-groups --ulimit memlock=-1 ${PG_ENV:-} -v "$BIN":/g:ro,Z -v /home/user/gufo-port/tools/npu:/npu:ro,Z \
+  --group-add keep-groups --ulimit memlock=-1 ${PG_ENV:-} -v "$BIN":/g:ro,Z -v "$APP"/tools/npu:/npu:ro,Z \
   -v "$W":/models:ro $mounts gufo-fork-build /g/gufo "$@"

@@ -4,7 +4,7 @@ Ports the XDNA2-NPU prefill offload of the fork onto upstream Gufo 0.28.1 for
 Qwen3.8 Flash-Next on Strix Halo (gfx1151). Everything is off unless
 `GUFO_NPU_DIR` is set; without it the binary behaves like upstream.
 
-## Build (container `gufo-fork-build`, see /home/user/gufo-fork/Containerfile)
+## Build (container `gufo-fork-build`)
 
     # step 1: configure (CC=gcc-16 CXX=g++-16)
     cmake -S . -B build/npu -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -211,8 +211,8 @@ recorded with the pristine upstream 0.28.1 binary built in the same container.
   (one of four batched streams ends differently), and the port fails with the identical text, so it is existing
   upstream batched-decode behaviour on this machine, not a port regression. No timing comparison exists for this
   mode because the baseline run counts as failed.
-* Pi agent replay (`pi_agent.py`, Pi 0.87.0 from npm `@earendil-works/pi-coding-agent`, Node 22.23.4 in
-  `/home/user/pi-env`), port with NPU off: 12 of 13 cases passed; `literal-protocol` failed from the model's own tool
+* Pi agent replay (`pi_agent.py`, Pi 0.87.0 from npm `@earendil-works/pi-coding-agent`, Node 22.23.4 in a
+  local env), port with NPU off: 12 of 13 cases passed; `literal-protocol` failed from the model's own tool
   errors. The same case fails the same way (pass, pass, fail at the third run) on the pristine binary, twice.
 * `gpu-test` build (RelWithDebInfo, `GUFO_BUILD_TOOLS=OFF` because the container lacks the roctx header that only
   the `gufo-kernel-bench` tool needs; linker `-fuse-ld=lld -B<dir with ld.lld symlink>` so both gcc and clang link) and

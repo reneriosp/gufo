@@ -2,7 +2,7 @@
 """Summarizes upstream functional-run directories (comparison.json + report.json).
 usage: summarize.py <result-dir>...   (names relative to functional-results/ are accepted)"""
 import json, os, sys
-B = "/home/user/gufo-port/functional-results/"
+B = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "functional-results") + os.sep
 def summ(name):
     d = name if os.path.isdir(name) else B + name
     try:
