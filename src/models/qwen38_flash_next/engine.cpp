@@ -535,6 +535,10 @@ std::shared_ptr<Model> Model::Load(
                options.max_context);
   exec.narrow_batch = m->PrefillThroughCapacity();
   if (split.valid) {
+#ifndef _WIN32
+    // Before any session: demand-mapped state faults under a layer split.
+    (void)::setenv("GUFO_STATE_DEMAND_MAPPING", "0", 1);
+#endif
     // The split takes no wide passes. One pass holds at most `pass` rows in
     // scratch (on both devices); a larger chunk runs as several overlapping
     // passes (Executor::Forward). GUFO_SPLIT_PASS_ROWS overrides it.

@@ -163,6 +163,11 @@ auto* const pools = new std::map<int, std::shared_ptr<PagePool>>();
 }  // namespace
 
 std::shared_ptr<PagePool> PagePool::ForDevice(int device) {
+  // GUFO_STATE_DEMAND_MAPPING=0: state regions are allocated whole. A layer
+  // split sets it: demand-mapped state page-faults with the model on two GPUs.
+  if (const char* v = std::getenv("GUFO_STATE_DEMAND_MAPPING");
+      v != nullptr && v[0] == '0')
+    return nullptr;
   static auto* unsupported = new std::map<int, bool>();
   std::lock_guard lock(pools_mutex);
   // Registered after the HIP runtime initialized, so it runs before the
