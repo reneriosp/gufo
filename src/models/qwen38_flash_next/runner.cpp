@@ -2,21 +2,22 @@
 
 #if defined(ENGINE_ENABLE_HIP)
 
-#include <filesystem>
-#include <system_error>
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
+#include <gufo/ext/experimental/state_memory.hpp>
 #include <memory>
 #include <optional>
-#include <typeinfo>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -31,14 +32,13 @@
 #include "gufo/ext/gguf_identity.hpp"
 #include "gufo/ext/host.hpp"
 #include "gufo/ext/host_budget.hpp"
-#include <gufo/ext/experimental/state_memory.hpp>
+#include "gufo/ext/sha256.hpp"
 #include "src/families/qwen/control_tokens/control_tokens.hpp"
 #include "src/families/qwen/text/chat_template.hpp"
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/image_cache.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
-#include "gufo/ext/sha256.hpp"
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
 #include "src/models/qwen38_flash_next/continuation_identity.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
@@ -328,7 +328,13 @@ public:
           model_->DecodeConcurrency(),
           models::qwen38_flash_next::RopePositionPolicy(
               model_->config().rope_scaling),
-          artifact_scheme, draft_scheme, model_->AdapterIdentity());
+          artifact_scheme, draft_scheme, model_->AdapterIdentity(),
+          dialect_ == tokenization::QwenChatDialect::kQwen4
+              ? std::string_view("qwen4-encoding-compiled-v1")
+              : std::string_view{},
+          dialect_ == tokenization::QwenChatDialect::kQwen4
+              ? tokenization::QwenChatTemplate::UnslothQwen4TemplateSha256()
+              : std::string_view{});
     } else {
       component_identity_ = QwenFlashNextProcessIdentity(
           model_.get(), max_context_, use_mtp_, max_draft_tokens_,
@@ -549,8 +555,8 @@ public:
     const auto out = RequireQwenFlashNextState(state).session().SwapOutKvTail(
         release_bytes, file.string(), &error);
     if (out.released_bytes == 0 && !error.empty())
-      gufo::server::Logger::Info(
-          "kv", "event=kv_swap_out_failed reason=" + error);
+      gufo::server::Logger::Info("kv",
+                                 "event=kv_swap_out_failed reason=" + error);
     return {out.released_bytes, out.mapped_bytes};
   }
 
@@ -570,12 +576,12 @@ public:
       case QwenFlashNextSession::KvSwapIn::kFailed:
         break;
     }
-    gufo::server::Logger::Info("kv",
-                               "event=kv_swap_in_failed reason=" + error);
+    gufo::server::Logger::Info("kv", "event=kv_swap_in_failed reason=" + error);
     return KvSwapIn::kFailed;
   }
 
-  void DiscardKvSwap(const std::filesystem::path& file) const noexcept override {
+  void DiscardKvSwap(
+      const std::filesystem::path& file) const noexcept override {
     std::error_code ignored;
     std::filesystem::remove(file, ignored);
   }
@@ -1004,9 +1010,9 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           .decode_concurrency =
               DecodeConcurrencyForSessions(options.session_count),
           .rope_scaling = rope_scaling,
-          .abliteration_path =
-              std::getenv("GUFO_LORA") != nullptr ? std::getenv("GUFO_LORA")
-                                                  : std::string{},
+          .abliteration_path = std::getenv("GUFO_LORA") != nullptr
+                                   ? std::getenv("GUFO_LORA")
+                                   : std::string{},
           .abliteration_scale =
               std::getenv("GUFO_LORA_SCALE") != nullptr
                   ? std::strtof(std::getenv("GUFO_LORA_SCALE"), nullptr)
@@ -1019,8 +1025,8 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
     return nullptr;
   }
   if (!model->AdapterSummary().empty()) {
-    gufo::server::Logger::Info(
-        "loader", "event=abliteration " + model->AdapterSummary());
+    gufo::server::Logger::Info("loader",
+                               "event=abliteration " + model->AdapterSummary());
   }
   // The context and YaRN above were sized from native_context.
   if (native_context != 0 && model->config().context_length != native_context) {
@@ -1111,6 +1117,22 @@ std::shared_ptr<ext::TextModelRunner> CreateQwenFlashNextTextRunner(
     if (model_fingerprint->empty()) {
       try {
         *model_fingerprint = core::GgufIdentityHex(*reader);
+        // --engram swaps the n-gram table, which changes every output: the
+        // artifact identity covers the table file too.
+        if (const char* engram = std::getenv("GUFO_ENGRAM");
+            engram != nullptr && engram[0] != '\0') {
+          std::string engram_error;
+          const auto engram_reader =
+              core::GgufReader::OpenFile(engram, &engram_error);
+          if (!engram_reader)
+            throw std::runtime_error("cannot open --engram table: " +
+                                     engram_error);
+          const std::string combined = *model_fingerprint + ":engram:" +
+                                       core::GgufIdentityHex(*engram_reader);
+          *model_fingerprint = crypto::Sha256Hex(
+              {reinterpret_cast<const std::uint8_t*>(combined.data()),
+               combined.size()});
+        }
       } catch (const std::exception& e) {
         if (fingerprint_error)
           *fingerprint_error =

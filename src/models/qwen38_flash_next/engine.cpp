@@ -305,8 +305,7 @@ std::shared_ptr<Model> Model::Load(
                        : ext::qwen::flash_next::CreateGgufWeightSource();
   m->stages_ = stages ? std::move(stages)
                       : std::make_unique<ext::qwen::flash_next::Stages>();
-  m->prefill_chunk_ =
-      PrefillChunkTokens(m->source_->PreferredPrefillChunk());
+  m->prefill_chunk_ = PrefillChunkTokens(m->source_->PreferredPrefillChunk());
   if (m->prefill_chunk_ == 0) {
     AssignError(error_msg, "weight source prefill chunk must be positive");
     return nullptr;
@@ -426,9 +425,9 @@ std::shared_ptr<Model> Model::Load(
                  "the main device\n",
                  freed_layers);
   }
-  m->device_ = rocm::DeviceModel::Upload(
-      *m->weights_, m->mtp_weights_.get(), *m->source_, error_msg, front_slice,
-      expert_plan.get());
+  m->device_ = rocm::DeviceModel::Upload(*m->weights_, m->mtp_weights_.get(),
+                                         *m->source_, error_msg, front_slice,
+                                         expert_plan.get());
   if (!m->device_) {
     return nullptr;
   }
@@ -441,9 +440,9 @@ std::shared_ptr<Model> Model::Load(
     m->adapter_summary_ = adapter->summary;
   }
   if (split.valid) {
-    m->back_device_ = rocm::DeviceModel::Upload(
-        *m->weights_, m->mtp_weights_.get(), *m->source_, error_msg,
-        back_slice);
+    m->back_device_ =
+        rocm::DeviceModel::Upload(*m->weights_, m->mtp_weights_.get(),
+                                  *m->source_, error_msg, back_slice);
     if (!m->back_device_)
       return nullptr;
     (void)hipSetDevice(split.front_device);
@@ -488,6 +487,12 @@ std::shared_ptr<Model> Model::Load(
       m->draft_subset_ = true;
     }
   }
+  if (!options.dflash_model_path.empty() && c.hidden_size != 2560) {
+    AssignError(error_msg,
+                "DFlash2 drafters exist for Qwen3.8-Flash-Next only (hidden "
+                "size 2560); use --speculative mtp with this model");
+    return nullptr;
+  }
   if (!options.dflash_model_path.empty()) {
     const auto& embd = m->device_->token_embd();
     const auto& head = m->device_->output();
@@ -513,9 +518,10 @@ std::shared_ptr<Model> Model::Load(
   rocm::Executor::Options exec;
   // The narrow chunk can exceed the wide pass (two-bank NPU prefill takes
   // 16,384 rows): a pass is never wider than max_batch.
-  exec.max_batch = std::min(std::max(kWidePrefillChunkTokens + kPrefillTailTokens,
-                                     m->PrefillThroughCapacity()),
-                            options.max_context);
+  exec.max_batch =
+      std::min(std::max(kWidePrefillChunkTokens + kPrefillTailTokens,
+                        m->PrefillThroughCapacity()),
+               options.max_context);
   exec.narrow_batch = m->PrefillThroughCapacity();
   if (split.valid) {
     // The split takes no wide passes. One pass holds at most `pass` rows in

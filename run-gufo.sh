@@ -15,6 +15,18 @@
 #     PREEMPT_MARGIN=10 run-gufo.sh preempt-partial 131072 3
 #     THINK=off TEMPERATURE=0 run-gufo.sh
 #
+# QWEN4  (--model qwen4 or MODEL_FAMILY=qwen4)
+#   Qwen4-35B-A3B from QWEN4_DIR (default ~/Desktop/gufo/models/qwen4-unsloth: UD-Q4_K_XL/, MTP/, mmproj-BF16.gguf, engram/).
+#   The server reads one folder, so the preset hard-links the files it needs into QWEN4_RUN_DIR (default ~/qwen4-run; no
+#   copy, same filesystem needed) and serves from there: the trunk shards of QWEN4_QUANT (default UD-Q4_K_XL), the MTP
+#   sidecar, and the vision projector (MMPROJ=off drops it). Defaults: MTP, no NPU (its programs are built for 2560-wide
+#   models), served name "Qwen4 35B A3B", container name gufo-qwen4-<gpu>, port 8082 (iGPU) or 8083 (R9700), so it never
+#   replaces the Flash-Next server (gufo-port, 8080) or gufo-r9700 (8081).
+#   ENGRAM=bf16|q8_0|iq4_nl|<file>  swap the n-gram table (GUFO_ENGRAM, "--engram"): BF16 is lossless (41 GB, read from disk);
+#                   only single-file tables are read (BF16 is; the others need set_split.py stamping first).
+#     run-gufo.sh --model qwen4 --gpu igpu --no-npu --detach 32768 1
+#     ENGRAM=bf16 run-gufo.sh --model qwen4 --gpu r9700 --detach 32768 1
+#
 # GPU SELECTION  (--gpu or GPU=; default igpu)
 #   igpu    the Ryzen AI Max+ 395's Radeon 8060S (gfx1151, unified memory). The NPU may be used. Port 8080.
 #   r9700   the Radeon AI PRO R9700 (gfx1201, 32 GiB VRAM, OCuLink). Own container name (gufo-r9700), port 8081,
@@ -211,6 +223,8 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --gpu) shift; GPU=${1:-} ;;
     --gpu=*) GPU=${1#--gpu=} ;;
+    --model) shift; MODEL_FAMILY=${1:-} ;;
+    --model=*) MODEL_FAMILY=${1#--model=} ;;
     --detach|-d) DETACH=1 ;;
     --stop) STOP=1 ;;
     --npu) NPU=1 ;;
@@ -227,6 +241,55 @@ while [ $# -gt 0 ]; do
 done
 
 case "$GPU" in igpu|r9700|both|split|expert) ;; *) echo "bad --gpu: '$GPU' (igpu, r9700, both, split or expert)" >&2; exit 2 ;; esac
+APP_DIR_FOR_QWEN4=$(dirname "$(readlink -f "$0")")
+
+# --model qwen4: one preset for the Qwen4-35B-A3B files (see QWEN4 above). Idempotent: the `both` mode re-runs this script.
+MODEL_FAMILY=${MODEL_FAMILY:-}
+case "$MODEL_FAMILY" in
+  ""|flash-next) ;;
+  qwen4)
+    QWEN4_DIR=${QWEN4_DIR:-$HOME/Desktop/gufo/models/qwen4-unsloth}
+    QWEN4_QUANT=${QWEN4_QUANT:-UD-Q4_K_XL}
+    QWEN4_RUN_DIR=${QWEN4_RUN_DIR:-$HOME/qwen4-run}
+    [ -d "$QWEN4_DIR/$QWEN4_QUANT" ] || { echo "--model qwen4: no $QWEN4_DIR/$QWEN4_QUANT (set QWEN4_DIR / QWEN4_QUANT)" >&2; exit 1; }
+    mkdir -p "$QWEN4_RUN_DIR" || exit 1
+    link_in() { # file -> QWEN4_RUN_DIR (hard link; a bind mount cannot follow a symlink out of the folder)
+      [ -e "$QWEN4_RUN_DIR/${2:-$(basename "$1")}" ] && return 0
+      ln "$1" "$QWEN4_RUN_DIR/${2:-$(basename "$1")}" 2>/dev/null || { echo "--model qwen4: cannot hard-link $1 into $QWEN4_RUN_DIR (same filesystem needed)" >&2; exit 1; }
+    }
+    for f in "$QWEN4_DIR/$QWEN4_QUANT"/Qwen4-35B-A3B-"$QWEN4_QUANT"-0000*-of-*.gguf; do
+      [ -e "$f" ] || { echo "--model qwen4: no trunk shards for $QWEN4_QUANT in $QWEN4_DIR/$QWEN4_QUANT" >&2; exit 1; }
+      link_in "$f"
+    done
+    MODEL=${MODEL:-$(basename "$(ls "$QWEN4_DIR/$QWEN4_QUANT"/Qwen4-35B-A3B-"$QWEN4_QUANT"-00001-of-*.gguf | head -1)")}
+    if [ "${SPECULATIVE:-mtp}" = mtp ]; then
+      mtp=$QWEN4_DIR/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf
+      [ -e "$mtp" ] || { echo "--model qwen4: no MTP sidecar at $mtp (SPECULATIVE=off to run without)" >&2; exit 1; }
+      link_in "$mtp"; MTP_MODEL=${MTP_MODEL:-mtp-Qwen4-35B-A3B-Q8_0.gguf}
+    fi
+    if [ "${MMPROJ:-}" != off ] && [ -e "$QWEN4_DIR/mmproj-BF16.gguf" ]; then link_in "$QWEN4_DIR/mmproj-BF16.gguf"; MMPROJ=${MMPROJ:-mmproj-BF16.gguf}; else MMPROJ=off; fi
+    if [ -n "${ENGRAM:-}" ]; then
+      case "$ENGRAM" in
+        bf16|q8_0|iq4_nl|q5_1) kw=$(echo "$ENGRAM" | tr a-z A-Z); eng=$QWEN4_DIR/engram/Qwen4-35B-A3B-engram-$kw.gguf_file ;;
+        *) eng=$ENGRAM ;;
+      esac
+      [ -e "$eng" ] || { echo "ENGRAM: no such table: $eng" >&2; exit 1; }
+      link_in "$eng" engram.gguf
+      CONTAINER_ENV="${CONTAINER_ENV:-} GUFO_ENGRAM=/models/engram.gguf"
+    fi
+    MODEL_DIR=$QWEN4_RUN_DIR
+    SERVED_NAME=${SERVED_NAME:-Qwen4 35B A3B}
+    if [ "$NPU" = 1 ]; then echo "--model qwen4: the NPU programs are built for 2560-wide models; running without it" >&2; fi
+    NPU=0
+    case "$GPU" in
+      igpu) : "${NAME:=gufo-qwen4-igpu}" "${PORT:=8082}" ;;
+      r9700) : "${NAME:=gufo-qwen4-r9700}" "${PORT:=8083}" ;;
+      *) echo "--model qwen4: use --gpu igpu or r9700 (the layer and expert splits are not supported for it)" >&2; exit 2 ;;
+    esac
+    if [ -n "${PROFILE:-}" ] && [ "$PROFILE" != plain ]; then CACHE_DISK_DIR=${CACHE_DISK_DIR:-$APP_DIR_FOR_QWEN4/cache/gufo-qwen4-$GPU}; fi
+    ;;
+  *) echo "bad --model: '$MODEL_FAMILY' (qwen4)" >&2; exit 2 ;;
+esac
 # --gpu expert: the iGPU's server with the R9700 computing each layer's hottest routed experts (see GPU SELECTION).
 EXPERT_GPU=${EXPERT_GPU-}
 if [ "$GPU" = expert ]; then GPU=igpu; EXPERT_GPU=r9700; fi

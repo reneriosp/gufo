@@ -15,7 +15,9 @@ std::vector<std::uint8_t> QwenFlashNextCompatibilityIdentity(
     std::uint32_t decode_concurrency, std::string_view position_policy,
     std::string_view artifact_scheme = ext::kGgufIdentityScheme,
     std::string_view draft_scheme = ext::kGgufIdentityScheme,
-    std::string_view adapter_identity = {});
+    std::string_view adapter_identity = {},
+    std::string_view chat_template_id = {},
+    std::string_view chat_template_sha256 = {});
 
 std::vector<std::uint8_t> QwenFlashNextProcessIdentity(
     const void* model, std::uint32_t max_context, bool use_mtp,

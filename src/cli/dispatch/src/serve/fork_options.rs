@@ -16,6 +16,8 @@ pub(crate) enum Setting {
     Number,
     /// `on` or `off`; passed on as `1` or `0`.
     Toggle,
+    /// A non-empty single-line path; passed on as given.
+    Path,
 }
 
 pub(crate) struct ForkOption {
@@ -47,10 +49,30 @@ const fn toggle(
     ForkOption { flag, env, setting: Setting::Toggle, hint: b"on|off", help, group }
 }
 
+const fn path(
+    flag: &'static [u8],
+    env: &'static [u8],
+    hint: &'static [u8],
+    help: &'static [u8],
+    group: &'static [u8],
+) -> ForkOption {
+    ForkOption { flag, env, setting: Setting::Path, hint, help, group }
+}
+
 const STATE: &[u8] = b"Shared state";
+const MODEL: &[u8] = b"Model";
 const CACHE: &[u8] = b"Cache";
 
 pub(crate) const OPTIONS: &[ForkOption] = &[
+    path(
+        b"--engram",
+        b"GUFO_ENGRAM",
+        b"FILE",
+        b"Qwen4: read the n-gram (engram) embedding table from this GGUF instead of the \
+main model's, to trade memory for accuracy (for example the BF16 table, about 41 GB \
+against 11.5 GB; it is read from disk, not loaded)",
+        MODEL,
+    ),
     toggle(
         b"--paged-kv-spill",
         b"GUFO_PAGED_KV_SPILL",
@@ -248,6 +270,7 @@ pub(crate) fn check(position: usize, value: &[u8]) -> Result<(), Vec<u8>> {
     let valid = match option.setting {
         Setting::Number => !value.is_empty() && value.iter().all(u8::is_ascii_digit),
         Setting::Toggle => value == b"on" || value == b"off",
+        Setting::Path => !value.is_empty() && !value.contains(&b'\n'),
     };
     if valid {
         return Ok(());
@@ -255,6 +278,7 @@ pub(crate) fn check(position: usize, value: &[u8]) -> Result<(), Vec<u8>> {
     let what: &[u8] = match option.setting {
         Setting::Number => b" must be a non-negative integer",
         Setting::Toggle => b" must be on or off",
+        Setting::Path => b" must be a single-line file path",
     };
     Err([option.flag, what].concat())
 }
@@ -270,6 +294,7 @@ pub(crate) fn assignments(indexes: &[usize], parsed: &Parsed) -> Vec<u8> {
         match option.setting {
             Setting::Number => lines.extend_from_slice(&value),
             Setting::Toggle => lines.push(if value == b"on" { b'1' } else { b'0' }),
+            Setting::Path => lines.extend_from_slice(&value),
         }
         lines.push(b'\n');
     }

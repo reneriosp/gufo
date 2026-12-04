@@ -157,7 +157,11 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
     }
   }
   if (per_expert_all == 0) {
-    Fail(error_msg, "no layer has routed experts in a supported format");
+    Fail(error_msg,
+         "no layer has routed experts in a supported format (the helper serves "
+         "Q4_K/Q5_K gate and up with Q5_1/Q8_0 down; Qwen4-35B-A3B's "
+         "Q5_K/Q6_K down experts are not served, and one card holds that "
+         "model anyway)");
     return nullptr;
   }
 
@@ -889,7 +893,12 @@ bool ExpertHelper::MakePlan(const ModelWeights& weights, const Options& options,
     }
   }
   if (per_expert_all == 0)
-    return Fail(error_msg, "no layer has routed experts in a supported format");
+    return Fail(
+        error_msg,
+        "no layer has routed experts in a supported format (the helper serves "
+        "Q4_K/Q5_K gate and up with Q5_1/Q8_0 down; Qwen4-35B-A3B's "
+        "Q5_K/Q6_K down experts are not served, and one card holds that "
+        "model anyway)");
   std::size_t free_bytes = 0;
   std::size_t total_bytes = 0;
   {

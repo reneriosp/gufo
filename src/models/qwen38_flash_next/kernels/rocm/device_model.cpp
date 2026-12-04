@@ -10,6 +10,7 @@
 #include <gufo/ext/experimental/ggml_dequant.hpp>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
+#include <gufo/ext/platform/tuning.hpp>
 #include <initializer_list>
 #include <iomanip>
 #include <sstream>
@@ -18,7 +19,6 @@
 #include <utility>
 #include <vector>
 
-#include <gufo/ext/platform/tuning.hpp>
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen38_flash_next/kernels/rocm/npu_platform.hpp"
@@ -999,8 +999,17 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   // Wake the NPU before any heavy GPU work starts: resuming it re-initializes
   // the SMU and PSP, which the GPU shares. A heartbeat then keeps it awake.
   std::unique_ptr<NpuGemm> early_npu;
-  if (const char* dir = std::getenv("GUFO_NPU_DIR");
-      dir != nullptr && dir[0] != '\0') {
+  const char* npu_dir = std::getenv("GUFO_NPU_DIR");
+  if (npu_dir != nullptr && npu_dir[0] != '\0' &&
+      w.config.hidden_size != 2560) {
+    // The XCLBIN and its instruction files are generated for K = 2560.
+    std::fprintf(stderr,
+                 "NPU off: its programs are built for a hidden size of 2560 "
+                 "(this model: %u)\n",
+                 w.config.hidden_size);
+    npu_dir = nullptr;
+  }
+  if (const char* dir = npu_dir; dir != nullptr && dir[0] != '\0') {
     NpuGemm::Config cfg;
     // The runtime-M program serves any group size with one XCLBIN; it needs
     // an instruction file per size, so it is used only when all are present.
@@ -1090,11 +1099,11 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   assert(up.requested == measured);
   m->token_embd_ = uploaded.token_embd;
   m->output_ = uploaded.output;
-  m->output_bytes_ =
-      !slice.head                                       ? 0
-      : uploaded.output.type == w.output.type ? w.output.SizeBytes()
-                                              : std::size_t{uploaded.output.rows} *
-                                                    (uploaded.output.cols / 32) * 34;
+  m->output_bytes_ = !slice.head ? 0
+                     : uploaded.output.type == w.output.type
+                         ? w.output.SizeBytes()
+                         : std::size_t{uploaded.output.rows} *
+                               (uploaded.output.cols / 32) * 34;
   m->slice_ = slice;
   m->hc_head_ = uploaded.hc_head;
   m->layers_ = std::move(uploaded.layers);

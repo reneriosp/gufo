@@ -11,6 +11,7 @@ Model:
       --served-model-name <ID>  Model identifier exposed by the OpenAI API (repeatable; the first is primary)
   -c, --context <N>             Context tokens per session (default: 0 = model native context)
       --enable-yarn             Flash-Next: YaRN for --context above the native 262144; each session stays native until it holds more than 262144 tokens
+      --engram <FILE>           Qwen4: read the n-gram (engram) embedding table from this GGUF instead of the main model's, to trade memory for accuracy (for example the BF16 table, about 41 GB against 11.5 GB; it is read from disk, not loaded)
 
 Sampling Defaults:
   -n, --max-tokens <N>         Default new-token limit (default: -1 = until EOS or context full)

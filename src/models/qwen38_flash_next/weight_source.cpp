@@ -1,5 +1,6 @@
 #include "src/models/qwen38_flash_next/weight_source.hpp"
 
+#include <cstdlib>
 #include <filesystem>
 #include <optional>
 #include <utility>
@@ -31,6 +32,15 @@ public:
       if (!mtp_reader_)
         return false;
     }
+    // --engram / GUFO_ENGRAM: the n-gram table of Qwen4 from another GGUF
+    // (the files of unsloth's engram/ folder, llama.cpp's --ple). The table
+    // is only ever read from disk, so a larger or smaller one costs no memory.
+    if (const char* engram = std::getenv("GUFO_ENGRAM");
+        engram != nullptr && engram[0] != '\0') {
+      engram_reader_ = core::GgufReader::OpenFile(engram, error);
+      if (!engram_reader_)
+        return false;
+    }
     return true;
   }
 
@@ -39,6 +49,8 @@ public:
     if (!bound)
       return false;
     *weights = std::move(*bound);
+    if (engram_reader_ != nullptr && weights->config.ple_layer >= 0)
+      return UseEngramOverride(weights, error);
     return true;
   }
 
@@ -62,9 +74,11 @@ public:
   std::unique_ptr<NgramTable> Ngram(const ModelWeights& weights,
                                     std::string* error) override {
     const auto& t = weights.ple_table;
-    return NgramTable::Open(
-        reader_->GetMappedRegions()[t.shard].file_descriptor, t.file_offset,
-        t.rows, weights.config.ple_head_dim, t.type, error);
+    const auto regions = engram_reader_ != nullptr
+                             ? engram_reader_->GetMappedRegions()
+                             : reader_->GetMappedRegions();
+    return NgramTable::Open(regions[t.shard].file_descriptor, t.file_offset,
+                            t.rows, weights.config.ple_head_dim, t.type, error);
   }
 
   [[nodiscard]] std::span<const core::GgufMappedRegion> Regions(
@@ -81,8 +95,52 @@ public:
   }
 
 private:
+  /// Points the n-gram table at the override file after checking that it is
+  /// the same table: 128-wide rows covering every hashed head range.
+  bool UseEngramOverride(ModelWeights* weights, std::string* error) {
+    const auto fail = [&](const std::string& message) {
+      if (error != nullptr)
+        *error = "--engram: " + message;
+      return false;
+    };
+    const auto* info =
+        engram_reader_->FindTensor("per_layer_token_embd.weight");
+    if (info == nullptr || info->dimensions.size() != 2)
+      return fail("no per_layer_token_embd.weight in the file");
+    const auto& config = weights->config;
+    if (info->dimensions[0] != config.ple_head_dim ||
+        info->dimensions[1] < config.ple_rows) {
+      return fail("table is " + std::to_string(info->dimensions[0]) + " x " +
+                  std::to_string(info->dimensions[1]) + ", the model needs " +
+                  std::to_string(config.ple_head_dim) + " x at least " +
+                  std::to_string(config.ple_rows));
+    }
+    const auto regions = engram_reader_->GetMappedRegions();
+    if (regions.size() != 1)
+      return fail("expected a single-file table, not a split set");
+    const auto type = info->type;
+    if (type != core::GgmlType::kBF16 && type != core::GgmlType::kQ8_0 &&
+        type != core::GgmlType::kIQ4_NL) {
+      return fail("table type " + std::string(core::ToString(type)) +
+                  " is not read (BF16, Q8_0 and IQ4_NL are)");
+    }
+    TensorRef t;
+    t.data = info->data;
+    t.type = type;
+    t.cols = info->dimensions[0];
+    t.rows = info->dimensions[1];
+    t.shard = 0;
+    t.file_offset = static_cast<std::uint64_t>(
+        static_cast<const std::uint8_t*>(info->data) -
+        static_cast<const std::uint8_t*>(regions[0].data));
+    t.name = info->name;
+    weights->ple_table = t;
+    return true;
+  }
+
   std::unique_ptr<core::GgufReader> reader_;
   std::unique_ptr<core::GgufReader> mtp_reader_;
+  std::unique_ptr<core::GgufReader> engram_reader_;
 };
 
 }  // namespace
