@@ -511,7 +511,10 @@ std::shared_ptr<Model> Model::Load(
       return nullptr;
   }
   rocm::Executor::Options exec;
-  exec.max_batch = std::min(kWidePrefillChunkTokens + kPrefillTailTokens,
+  // The narrow chunk can exceed the wide pass (two-bank NPU prefill takes
+  // 16,384 rows): a pass is never wider than max_batch.
+  exec.max_batch = std::min(std::max(kWidePrefillChunkTokens + kPrefillTailTokens,
+                                     m->PrefillThroughCapacity()),
                             options.max_context);
   exec.narrow_batch = m->PrefillThroughCapacity();
   if (split.valid) {

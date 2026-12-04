@@ -1171,9 +1171,15 @@ bool Executor::AllocateScratch(std::size_t T, Scratch* out,
   // run one at a time on the stream) with buffers of its own for every row.
   *out = narrow_s_;
   auto& a = allocations_;
-  return CarveRowScratch(*out, T, [&](std::size_t bytes) -> void* {
-    return Alloc<std::uint8_t>(a, bytes, error_msg);
-  });
+  if (!CarveRowScratch(*out, T, [&](std::size_t bytes) -> void* {
+        return Alloc<std::uint8_t>(a, bytes, error_msg);
+      }))
+    return false;
+  // Its own logits: the narrow set's belong to the first bank.
+  out->logits = Alloc<float>(
+      a, static_cast<std::size_t>(options_.max_logit_rows) * config().vocab_size,
+      error_msg);
+  return out->logits != nullptr;
 }
 
 std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
@@ -1494,6 +1500,10 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
         // prefill instead of failing a request later.
         if (e->npu_whole_enabled_) {
           std::string bank_error;
+          // The second bank copies the narrow set's shared buffers: publish
+          // what exists so far (the MTP buffers come later and are not
+          // used by prefill passes).
+          e->narrow_s_ = s;
           if (!e->EnsureBankBScratch(&bank_error)) {
             std::fprintf(stderr, "two-bank prefill disabled: %s\n",
                          bank_error.c_str());
@@ -4403,6 +4413,15 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
     }
   }
   if (ExpertMatrixRows(n_tokens)) {
+    if (s_.ids == nullptr || s_.expert_counts == nullptr) {
+      AssignError(error_msg,
+                  std::string("MoE scratch missing:") +
+                      (s_.ids == nullptr ? " ids" : "") +
+                      (s_.expert_counts == nullptr ? " expert_counts" : "") +
+                      " (rows " + std::to_string(n_tokens) + ", scratch rows " +
+                      std::to_string(scratch_rows_) + ")");
+      return false;
+    }
     ExpertCounts(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
                  stream_);
     counts_tokens_ = n_tokens;
@@ -6240,7 +6259,20 @@ bool Executor::EnsureBankBScratch(std::string* error_msg) {
   if (b.res == nullptr || b.mixed == nullptr || b.qkvz == nullptr ||
       b.qg == nullptr || b.x_half == nullptr || b.tokens == nullptr ||
       b.logits == nullptr) {
-    AssignError(error_msg, "two-bank scratch allocation failed");
+    std::string missing;
+    const auto note = [&](const void* p, const char* name) {
+      if (p == nullptr)
+        missing += std::string(" ") + name;
+    };
+    note(b.res, "res");
+    note(b.mixed, "mixed");
+    note(b.qkvz, "qkvz");
+    note(b.qg, "qg");
+    note(b.x_half, "x_half");
+    note(b.tokens, "tokens");
+    note(b.logits, "logits");
+    AssignError(error_msg,
+                "two-bank scratch allocation failed (missing:" + missing + ")");
     return false;
   }
   void* control = nullptr;
