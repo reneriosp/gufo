@@ -3961,7 +3961,8 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
                      l.ssm_out.type == GgmlType::kQ8_0 &&
                      n_tokens <= options_.max_batch;
   const bool half_output =
-      tiled && l.ssm_out.rows == 2560 && l.ssm_out.cols == 6144;
+      tiled && ((l.ssm_out.rows == 2560 && l.ssm_out.cols == 6144) ||
+                (l.ssm_out.rows == 2048 && l.ssm_out.cols == 4096));
   auto* out_half =
       half_output ? reinterpret_cast<__half*>(s_.gdn_out) : nullptr;
   // Shift successive rows off the 12 KiB pitch while retaining every half.
