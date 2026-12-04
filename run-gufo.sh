@@ -89,8 +89,7 @@
 #
 # CONTAINER / PATHS
 #   MODEL_DIR    GGUF directory, mounted read-only at /models. The model is never copied.
-#                default /run/media/user/A4EA802BEA7FF7BE/gufo/fn  (mount the Windows drive read-only by UUID:
-#                udisksctl mount -b /dev/disk/by-uuid/A4EA802BEA7FF7BE -o ro)
+#                required, no default
 #   MODEL        file in MODEL_DIR            default Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
 #   MMPROJ       vision sidecar in MODEL_DIR                   default mmproj-BF16.gguf when that file exists; MMPROJ=off disables
 #   GUFO_BUILD   directory with the `gufo` binary (mounted read-only at /g); NPU-enabled
@@ -410,7 +409,7 @@ if [ "$IDLE_SPILL_S" -gt 0 ]; then
   [ "$CACHE_RAM" = off ] || { echo "IDLE_SPILL_S needs CACHE_RAM=off (got $CACHE_RAM): a RAM copy frees no memory on unified memory" >&2; exit 2; }
 fi
 
-MODEL_DIR=${MODEL_DIR:-/run/media/user/A4EA802BEA7FF7BE/gufo/fn}
+MODEL_DIR=${MODEL_DIR:-}
 MODEL=${MODEL:-Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf}
 MTP_MODEL=${MTP_MODEL:-mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf}
 SPECULATIVE=${SPECULATIVE:-mtp}
@@ -443,7 +442,7 @@ if [ -n "$CACHE_DISK_DIR" ] && [ -z "${CACHE_DISK_BYTES:-}" ]; then
   echo "disk cache: CACHE_DISK_BYTES not set, using 200 GiB" >&2
 fi
 
-[ -d "$MODEL_DIR" ] || { echo "model directory not found: $MODEL_DIR (mount the Windows drive read-only: udisksctl mount -b /dev/disk/by-uuid/A4EA802BEA7FF7BE -o ro)" >&2; exit 1; }
+[ -d "$MODEL_DIR" ] || { echo "model directory not found: '$MODEL_DIR' (set MODEL_DIR to the directory that holds the GGUF files)" >&2; exit 1; }
 [ -x "$GUFO_BUILD/gufo" ] || { echo "no gufo binary at $GUFO_BUILD/gufo" >&2; exit 1; }
 
 if ss -ltn 2>/dev/null | awk '{print $4}' | grep -q "^127.0.0.1:$PORT\$" && ! podman ps -q -f "name=^$NAME\$" | grep -q .; then
