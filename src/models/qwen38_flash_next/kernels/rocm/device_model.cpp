@@ -4,14 +4,17 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <gufo/ext/experimental/ggml_dequant.hpp>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
 #include <initializer_list>
 #include <iomanip>
 #include <sstream>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -203,6 +206,9 @@ struct Uploader {
       return {};
     if (t.format_state != nullptr)
       return CopyFormat(t, hint);
+    // The dense and routed kernels do not decode Q6_K; re-encode it as Q8_0.
+    if (t.type == core::GgmlType::kQ6_K)
+      return CopyAsQ8_0(t);
     return Copy(t);
   }
 
@@ -283,6 +289,118 @@ struct Uploader {
     return d;
   }
 
+  /// A small F16 or BF16 tensor the kernels read as F32 (the PLE conv taps),
+  /// widened exactly on the host.
+  DeviceTensor Widened(const TensorRef& t) {
+    if (t.empty() || !ok || RejectFormat(t)) {
+      return {};
+    }
+    if (t.type != core::GgmlType::kF16 && t.type != core::GgmlType::kBF16) {
+      return Copy(t);
+    }
+    return UploadWidened(t);
+  }
+
+  /// A tensor in a format the kernels do not decode (IQ4_NL token embedding,
+  /// Q6_K output head or routed experts), re-encoded as Q8_0 on the
+  /// host. IQ4_NL is exact in Q8_0: both are 32-element blocks with one F16
+  /// scale, and the IQ4_NL code book is int8. Q6_K rounds once more.
+  DeviceTensor CopyAsQ8_0(const TensorRef& t) {
+    if (t.empty() || !ok || RejectFormat(t)) {
+      return {};
+    }
+    if (t.type != core::GgmlType::kIQ4_NL && t.type != core::GgmlType::kQ6_K) {
+      return Copy(t);
+    }
+    constexpr std::size_t kBlock = 32;
+    constexpr std::size_t kBlockBytes = 34;
+    const std::size_t rows = t.rows * t.experts;
+    const std::size_t blocks_per_row = t.cols / kBlock;
+    const std::size_t size = rows * blocks_per_row * kBlockBytes;
+    DeviceTensor d;
+    void* ptr = nullptr;
+    if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
+      FailAllocation(t.name, size + kTailMargin);
+      return d;
+    }
+    if (Measuring()) {
+      return d;
+    }
+    allocations.push_back(ptr);
+    bytes += size + kTailMargin;
+    std::vector<std::uint8_t> host(size);
+    const std::size_t src_row_bytes = t.RowBytes();
+    const auto* src = static_cast<const std::uint8_t*>(t.data);
+    // Rows are independent; a Q6_K expert tensor holds 0.5M rows, so spread
+    // them over the host cores (load time, not a numeric choice).
+    const auto encode_rows = [&](std::size_t first, std::size_t last) {
+      std::vector<float> values(t.cols);
+      for (std::size_t r = first; r < last; ++r) {
+        std::uint8_t* out = host.data() + r * blocks_per_row * kBlockBytes;
+        const std::uint8_t* in = src + r * src_row_bytes;
+        if (t.type == core::GgmlType::kIQ4_NL) {
+          // 18-byte block: F16 scale, then 16 bytes of nibble pairs holding
+          // elements j (low) and j + 16 (high).
+          for (std::size_t b = 0; b < blocks_per_row; ++b) {
+            const std::uint8_t* q = in + b * 18;
+            std::uint8_t* o = out + b * kBlockBytes;
+            std::memcpy(o, q, 2);
+            auto* qs = reinterpret_cast<std::int8_t*>(o + 2);
+            for (std::size_t j = 0; j < 16; ++j) {
+              qs[j] = quant::kValuesIq4Nl[q[2 + j] & 0x0F];
+              qs[j + 16] = quant::kValuesIq4Nl[q[2 + j] >> 4];
+            }
+          }
+          continue;
+        }
+        quant::DequantizeQ6_K(in, values.data(), t.cols);
+        for (std::size_t b = 0; b < blocks_per_row; ++b) {
+          const float* x = values.data() + b * kBlock;
+          float amax = 0.0F;
+          for (std::size_t j = 0; j < kBlock; ++j) {
+            amax = std::max(amax, std::fabs(x[j]));
+          }
+          const float scale = amax / 127.0F;
+          const float inverse = scale != 0.0F ? 1.0F / scale : 0.0F;
+          std::uint8_t* o = out + b * kBlockBytes;
+          const auto half = static_cast<_Float16>(scale);
+          std::memcpy(o, &half, 2);
+          auto* qs = reinterpret_cast<std::int8_t*>(o + 2);
+          for (std::size_t j = 0; j < kBlock; ++j) {
+            qs[j] = static_cast<std::int8_t>(std::lround(x[j] * inverse));
+          }
+        }
+      }
+    };
+    const std::size_t workers =
+        std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 32);
+    const std::size_t chunk = (rows + workers - 1) / workers;
+    std::vector<std::thread> threads;
+    for (std::size_t first = chunk; first < rows; first += chunk) {
+      threads.emplace_back(encode_rows, first, std::min(rows, first + chunk));
+    }
+    encode_rows(0, std::min(rows, chunk));
+    for (auto& thread : threads) {
+      thread.join();
+    }
+    if (hipMemcpy(ptr, host.data(), size, hipMemcpyHostToDevice) !=
+            hipSuccess ||
+        hipMemset(static_cast<std::uint8_t*>(ptr) + size, 0, kTailMargin) !=
+            hipSuccess) {
+      Fail("upload failed for " + std::string(t.name));
+      return d;
+    }
+    d.data = ptr;
+    d.type = core::GgmlType::kQ8_0;
+    d.cols = static_cast<std::uint32_t>(t.cols);
+    d.rows = static_cast<std::uint32_t>(t.rows);
+    d.experts = static_cast<std::uint32_t>(t.experts);
+    if (t.experts == 1) {
+      max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
+    }
+    return d;
+  }
+
   DeviceTensor UploadWidened(const TensorRef& t) {
     DeviceTensor d;
     const std::size_t count = t.cols * t.rows * t.experts;
@@ -297,7 +415,14 @@ struct Uploader {
     allocations.push_back(f32);
     bytes += count * sizeof(float) + kTailMargin;
     std::vector<float> host(count);
-    WidenBF16(static_cast<const std::uint16_t*>(t.data), host.data(), count);
+    if (t.type == core::GgmlType::kF16) {
+      const auto* half = static_cast<const _Float16*>(t.data);
+      for (std::size_t i = 0; i < count; ++i) {
+        host[i] = static_cast<float>(half[i]);
+      }
+    } else {
+      WidenBF16(static_cast<const std::uint16_t*>(t.data), host.data(), count);
+    }
     if (hipMemcpy(f32, host.data(), count * sizeof(float),
                   hipMemcpyHostToDevice) != hipSuccess ||
         hipMemset(static_cast<std::uint8_t*>(f32) + count * sizeof(float), 0,
@@ -508,7 +633,7 @@ struct Uploader {
     d.ple_norm_key = Copy(l.ple_norm_key);
     d.ple_norm_query = Copy(l.ple_norm_query);
     d.ple_norm_conv = Copy(l.ple_norm_conv);
-    d.ple_conv1d = Copy(l.ple_conv1d);
+    d.ple_conv1d = Widened(l.ple_conv1d);
     d.router = Stack({&l.router, &l.shexp_gate_inp});
     if (!defer_experts) {
       Experts(l, d);
@@ -616,10 +741,12 @@ struct Uploader {
     // both; otherwise each holder uploads its own copy.
     const bool share = tied && slice.embedding && slice.head;
     if ((share || !hot_first) && slice.embedding) {
-      u.token_embd = Copy(w.token_embd);
+      u.token_embd = CopyAsQ8_0(w.token_embd);
     }
     if (slice.head) {
-      u.output = share ? u.token_embd : Projection(w.output);
+      u.output = share                              ? u.token_embd
+                 : w.output.format_state == nullptr ? CopyAsQ8_0(w.output)
+                                                    : Projection(w.output);
       u.hc_head = Mixer(w.hc_head);
     }
     defer_experts = hot_first;
@@ -655,7 +782,7 @@ struct Uploader {
         shard_base = 0;
       }
       if (!share && slice.embedding && ok) {
-        u.token_embd = Copy(w.token_embd);
+        u.token_embd = CopyAsQ8_0(w.token_embd);
       }
       defer_experts = false;
     }
@@ -866,24 +993,6 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
       *error_msg = "cannot select device " + std::to_string(slice.device);
     return nullptr;
   }
-  // The CPU reference also reads Q6_K, but the production embedding, dense
-  // and routed kernels do not. Reject it before allocating device weights.
-  const auto supported = [&](const TensorRef& t) {
-    if (t.type != core::GgmlType::kQ6_K)
-      return true;
-    if (error_msg != nullptr)
-      *error_msg = "unsupported HIP tensor format Q6_K: " + std::string(t.name);
-    return false;
-  };
-  const auto layer_supported = [&](const LayerWeights& l) {
-    return supported(l.ffn_gate_exps) && supported(l.ffn_up_exps) &&
-           supported(l.ffn_down_exps);
-  };
-  if (!supported(w.token_embd) || !supported(w.output) ||
-      !std::all_of(w.layers.begin(), w.layers.end(), layer_supported) ||
-      (mtp != nullptr && !layer_supported(mtp->block))) {
-    return nullptr;
-  }
   std::unique_ptr<DeviceModel> m(new DeviceModel());
   m->config_ = w.config;
 #ifdef GUFO_NPU
@@ -981,7 +1090,11 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   assert(up.requested == measured);
   m->token_embd_ = uploaded.token_embd;
   m->output_ = uploaded.output;
-  m->output_bytes_ = slice.head ? w.output.SizeBytes() : 0;
+  m->output_bytes_ =
+      !slice.head                                       ? 0
+      : uploaded.output.type == w.output.type ? w.output.SizeBytes()
+                                              : std::size_t{uploaded.output.rows} *
+                                                    (uploaded.output.cols / 32) * 34;
   m->slice_ = slice;
   m->hc_head_ = uploaded.hc_head;
   m->layers_ = std::move(uploaded.layers);

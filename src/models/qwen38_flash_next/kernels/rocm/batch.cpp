@@ -830,6 +830,8 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
                w.cols, stream_) == 0 ||
            Fail(error, "batched Q8 projection failed");
   };
+  // Flash-Next's HC mixer down projection: the vector kernel takes it whole
+  // (qfn_mmq_q8_0_dense_vec_preq's [320,10240] route).
   if (w.rows == 320 && w.cols == 10240) {
     const auto full = rows / kDecodeRows * kDecodeRows;
     return project(0, full) && (full == rows || project(full, rows - full));
@@ -839,11 +841,12 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
   // (2560 x 6144 at 24 rows: 118 against 174 us, cold). Three matrix tiles
   // help 33–48 rows of the wide K=2560 projections; four tiles cost more
   // than two 32-row launches.
-  const auto chunk =
-      w.rows >= 256
-          ? (w.cols == 2560 && w.rows >= 8192 && rows > 32 && rows <= 48 ? 48U
-                                                                         : 32U)
-          : kDecodeRows;
+  const auto chunk = w.rows >= 256
+                         ? (w.cols == config().hidden_size && w.rows >= 8192 &&
+                                    rows > 32 && rows <= 48
+                                ? 48U
+                                : 32U)
+                         : kDecodeRows;
   if (chunk == 32 && rows >= 64) {
     const auto full = rows / 32 * 32;
     return project(0, full) && (full == rows || project(full, rows - full));

@@ -3350,14 +3350,15 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                       c.hidden_size <= model_->max_half_cols();
   const bool fused_projection =
       xn_half_ && n_tokens >= 96 && extras && c.hc_count == 4 &&
-      c.hidden_size == 2560 && c.hc_low_rank == 320 &&
+      c.hidden_size % 64 == 0 && c.hc_low_rank % 64 == 0 &&
+      m.down.type == GgmlType::kQ8_0 && m.down.rows == c.hc_low_rank &&
       m.up.type == GgmlType::kQ8_0 && m.up.rows == c.HcDim() &&
       m.up.cols == c.hc_low_rank;
   if (fused_projection) {
     // The up projection writes x_half; keep its input in the gate buffer.
     if (!HcDownF16Gemm(m.down.data, s_.xn_q8t,
                        reinterpret_cast<__half*>(s_.hc_gate), n_tokens,
-                       stream_)) {
+                       c.hc_low_rank, c.HcDim(), stream_)) {
       AssignError(error_msg, "fused HC down projection failed");
       return false;
     }
@@ -4060,16 +4061,17 @@ bool Executor::DefaultAttention(
     const bool fused_projection =
         !projections_ready && !npu_qkv && WidePrefill(n_tokens) &&
         n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
-        l.attn_qkv.rows == 13312 && l.attn_qkv.cols == 2560 &&
-        c.num_heads == 24 && c.num_kv_heads == 2 && c.head_dim == 256 &&
-        c.rotary_dim == 64;
+        l.attn_qkv.rows == (2 * c.num_heads + 4) * 256 &&
+        l.attn_qkv.cols == c.hidden_size &&
+        (c.num_heads == 24 || c.num_heads == 16) && c.num_kv_heads == 2 &&
+        c.head_dim == 256 && c.rotary_dim == 64;
     if (fused_projection) {
       PrepareHalfInput(x, n_tokens, l.attn_qkv.cols);
       prepared = AttentionF16Gemm(
           l.attn_qkv.data, static_cast<const __half*>(s_.x_half),
           l.attn_q_norm.f32(), l.attn_k_norm.f32(), s_.q, s_.attn_gate,
-          s.k_cache, s.v_cache, n_tokens, pos, c.rope_theta, c.rms_eps, stream_,
-          s.rope, yarn_);
+          s.k_cache, s.v_cache, n_tokens, pos, c.rope_theta, c.rms_eps,
+          c.num_heads, c.hidden_size, stream_, s.rope, yarn_);
       if (!prepared) {
         AssignError(error_msg, "fused attention projection failed");
         return false;
@@ -4758,6 +4760,7 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
           l.ffn_gate_exps.type == GgmlType::kQ5_K) &&
          l.ffn_up_exps.type == l.ffn_gate_exps.type &&
          (l.ffn_down_exps.type == GgmlType::kQ5_1 ||
+          l.ffn_down_exps.type == GgmlType::kQ5_K ||
           l.ffn_down_exps.type == GgmlType::kQ8_0) &&
          c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0;
 }
@@ -4849,9 +4852,10 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       AssignError(error_msg, "routed F16 gate/up GEMM failed");
       return false;
     }
-    const WeightType down_type = l.ffn_down_exps.type == GgmlType::kQ8_0
-                                     ? WeightType::kQ8_0
-                                     : WeightType::kQ5_1;
+    const WeightType down_type =
+        l.ffn_down_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
+        : l.ffn_down_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
+                                                  : WeightType::kQ5_1;
     // Prefill takes the gate/up map's 128-token tiles: each wave decodes its
     // rows' weights once for up to 128 tokens.
     const bool wide_down = routed_wide_tiles_ != 0;

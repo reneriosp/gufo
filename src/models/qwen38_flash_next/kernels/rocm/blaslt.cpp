@@ -14,16 +14,22 @@ void AssignError(std::string* error, const char* message) {
   }
 }
 
+/// The hidden widths of the supported qwen4exp models (Flash-Next 2560,
+/// Qwen4-35B-A3B 2048).
+bool IsHiddenWidth(int k) {
+  return k == 2560 || k == 2048;
+}
+
 bool OwnF16(hipDataType type, int k) {
   // Every F16 projection of the hidden row (router, GDN alpha/beta at any
   // expert count): library plans are chosen per token count, so a row's
   // logits would depend on its pass width.
-  return type == HIP_R_16F && k == 2560;
+  return type == HIP_R_16F && IsHiddenWidth(k);
 }
 
 bool OwnBf16(hipDataType type, int m, int k) {
   // The indexer query and key projections, and a TP2 rank's halves.
-  return type == HIP_R_16BF && k == 2560 &&
+  return type == HIP_R_16BF && IsHiddenWidth(k) &&
          (m == 512 || m == 256 || m == 128 || m == 64);
 }
 

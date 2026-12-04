@@ -279,8 +279,27 @@ void CheckValidated() {
   wrong.hidden_size = 2048;
   error.clear();
   Require(!qfn::Config::Validated(wrong, true, &error) &&
-              error == "unsupported Qwen3.8-Flash-Next kernel geometry",
-          "Validated must reject another kernel geometry");
+              error == "unsupported qwen4exp kernel geometry",
+          "Validated must reject a mix of the two models' geometries");
+  // Qwen4-35B-A3B: the same kernels at another width, depth and expert count.
+  auto qwen4 = *parsed;
+  qwen4.num_layers = 40;
+  qwen4.num_layers_all = 41;
+  qwen4.hidden_size = 2048;
+  qwen4.hc_low_rank = 256;
+  qwen4.num_heads = 16;
+  qwen4.ssm_num_v_heads = 32;
+  qwen4.ssm_inner_size = 32 * 128;
+  qwen4.num_experts = 256;
+  qwen4.num_experts_used = 8;
+  qwen4.expert_ff = 512;
+  qwen4.shared_expert_ff = 512;
+  error.clear();
+  const auto accepted = qfn::Config::Validated(qwen4, true, &error);
+  Require(accepted && error.empty() &&
+              accepted->Profile() == qfn::ModelProfile::kQwen4_35B_A3B &&
+              parsed->Profile() == qfn::ModelProfile::kFlashNext,
+          "Validated must accept the Qwen4-35B-A3B geometry");
   // The PLE tables the n-gram reader divides and indexes by, on the
   // fixture with the production PLE geometry added.
   auto ple = *parsed;

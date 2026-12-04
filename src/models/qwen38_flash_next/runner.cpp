@@ -89,10 +89,20 @@ struct QwenImageContext final : TextPromptContext {
   std::shared_ptr<const models::qwen::vision::Prompt> prompt;
 };
 
-tokenization::ChatTemplateOptions QwenChatOptions(const ChatRequest& request,
-                                                  std::uint32_t max_context) {
-  auto options = tokenization::ResolveQwenChatOptions(request.reasoning,
-                                                      request.add_vision_id);
+/// Qwen4 weights speak the Qwen4 chat protocol; Flash-Next speaks Qwen3.8's.
+tokenization::QwenChatDialect ChatDialect(
+    const models::qwen38_flash_next::Config& config) {
+  return config.Profile() ==
+                 models::qwen38_flash_next::ModelProfile::kQwen4_35B_A3B
+             ? tokenization::QwenChatDialect::kQwen4
+             : tokenization::QwenChatDialect::kQwen38;
+}
+
+tokenization::ChatTemplateOptions QwenChatOptions(
+    const ChatRequest& request, std::uint32_t max_context,
+    tokenization::QwenChatDialect dialect) {
+  auto options = tokenization::ResolveQwenChatOptions(
+      request.reasoning, request.add_vision_id, dialect);
   // gufo #285: the rendered prompt may be as long as the context can hold.
   options.max_output_bytes =
       tokenization::RenderedPromptBoundBytes(max_context);
@@ -102,15 +112,16 @@ tokenization::ChatTemplateOptions QwenChatOptions(const ChatRequest& request,
 // The text before tokenization. An image renders as its one placeholder, not
 // the visual tokens Prepare expands it into. Template errors are request
 // errors, as in Prepare.
-std::optional<std::string> RenderQwenPrompt(const ChatRequest& request,
-                                            std::uint32_t max_context) {
+std::optional<std::string> RenderQwenPrompt(
+    const ChatRequest& request, std::uint32_t max_context,
+    tokenization::QwenChatDialect dialect) {
   std::string error;
   auto rendered = tokenization::QwenChatTemplate::Render(
       request.messages,
       request.tool_choice == ChatRequest::ToolChoice::kNone
           ? std::span<const tokenization::ChatTool>{}
           : std::span<const tokenization::ChatTool>{request.tools},
-      QwenChatOptions(request, max_context), &error);
+      QwenChatOptions(request, max_context, dialect), &error);
   if (!rendered)
     throw std::invalid_argument(error);
   return rendered;
@@ -119,8 +130,9 @@ std::optional<std::string> RenderQwenPrompt(const ChatRequest& request,
 std::optional<std::size_t> CountQwenPromptTokens(
     const ChatRequest& request, const tokenization::QwenTokenizer& tokenizer,
     const std::shared_ptr<models::qwen::vision::Encoder>& encoder,
-    std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache) {
-  const auto options = QwenChatOptions(request, max_context);
+    std::uint32_t max_context, tokenization::QwenChatDialect dialect,
+    models::qwen::vision::ImageCache& image_cache) {
+  const auto options = QwenChatOptions(request, max_context, dialect);
   const auto tools =
       request.tool_choice == ChatRequest::ToolChoice::kNone
           ? std::span<const tokenization::ChatTool>{}
@@ -144,10 +156,11 @@ std::optional<std::size_t> CountQwenPromptTokens(
 TextPreparedPrompt PrepareQwenPrompt(
     const ChatRequest& request, const tokenization::QwenTokenizer& tokenizer,
     const std::shared_ptr<models::qwen::vision::Encoder>& encoder,
-    std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache) {
+    std::uint32_t max_context, tokenization::QwenChatDialect dialect,
+    models::qwen::vision::ImageCache& image_cache) {
   const bool has_images = std::ranges::any_of(
       request.messages, [](const auto& m) { return !m.images.empty(); });
-  const auto options = QwenChatOptions(request, max_context);
+  const auto options = QwenChatOptions(request, max_context, dialect);
   auto prompt = std::make_shared<models::qwen::vision::Prompt>(
       models::qwen::vision::Prepare(
           tokenizer, request.messages,
@@ -300,6 +313,7 @@ public:
       std::string_view draft_scheme = ext::kGgufIdentityScheme)
       : model_(std::move(model)),
         max_context_(max_context),
+        dialect_(ChatDialect(model_->config())),
         use_mtp_(use_mtp),
         speculative_(use_mtp || model_->HasDflash2()),
         max_draft_tokens_(max_draft_tokens) {
@@ -449,8 +463,10 @@ public:
   }
 
   // llama.cpp's Qwen3-Coder format forces "\n</think>" and also ends
-  // reasoning at a tool call.
+  // reasoning at a tool call. Qwen4 think blocks are tight.
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
+    if (dialect_ == tokenization::QwenChatDialect::kQwen4)
+      return {"<think>", "</think>", {"</think>", "<tool_call>"}};
     return {"<think>", "\n</think>", {"</think>", "<tool_call>"}};
   }
 
@@ -466,13 +482,13 @@ public:
         request.tool_choice == ChatRequest::ToolChoice::kNone
             ? std::span<const tokenization::ChatTool>{}
             : std::span<const tokenization::ChatTool>{request.tools},
-        QwenChatOptions(request, max_context_));
+        QwenChatOptions(request, max_context_, dialect_));
   }
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
       const ChatRequest& request) const override {
     return PrepareQwenPrompt(request, model_->tokenizer(),
-                             model_->VisionEncoder(), max_context_,
+                             model_->VisionEncoder(), max_context_, dialect_,
                              image_cache_);
   }
 
@@ -480,12 +496,12 @@ public:
       const ChatRequest& request) const override {
     return CountQwenPromptTokens(request, model_->tokenizer(),
                                  model_->VisionEncoder(), max_context_,
-                                 image_cache_);
+                                 dialect_, image_cache_);
   }
 
   [[nodiscard]] std::optional<std::string> RenderPrompt(
       const ChatRequest& request) const override {
-    return RenderQwenPrompt(request, max_context_);
+    return RenderQwenPrompt(request, max_context_, dialect_);
   }
 
   void SetPromptContext(
@@ -497,7 +513,7 @@ public:
 
   [[nodiscard]] ext::InitialOutputState InitialOutputState(
       const ChatRequest& request) const override {
-    return QwenChatOptions(request, max_context_).enable_thinking
+    return QwenChatOptions(request, max_context_, dialect_).enable_thinking
                ? ext::InitialOutputState::kReasoning
                : ext::InitialOutputState::kContent;
   }
@@ -902,6 +918,7 @@ private:
   // Installed once by the serving cache before requests run (reclaim).
   std::shared_ptr<QwenFlashNextModel> model_;
   std::uint32_t max_context_;
+  tokenization::QwenChatDialect dialect_;
   bool use_mtp_;
   /// MTP or DFlash2 sessions (speculative decoding).
   bool speculative_;

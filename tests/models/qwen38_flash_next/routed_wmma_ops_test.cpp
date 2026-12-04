@@ -1137,12 +1137,18 @@ std::vector<__half> RoutedDown(const Routing& r, const void* w,
 /// rows: separate 16-row tiles; more: the wide routes again, and the 48-row
 /// separate tiles), and every separate tile height against the paired route,
 /// bit for bit. Model shapes (640 x 2560 gate/up, top-10, ragged buckets
-/// over many experts; 2560 x 640 down).
+/// over many experts; 2560 x 640 down), or Qwen4-35B-A3B's (512 x 2048,
+/// top-8; its Q5_K down needs whole 256-element superblocks).
+struct PassShape {
+  std::size_t m{640}, k{2560}, used{10};
+};
+
 bool CheckPassRoutes(q::WeightType gate_type, q::WeightType down_type,
                      const std::vector<std::uint8_t>* gate_bytes = nullptr,
                      const std::vector<std::uint8_t>* up_bytes = nullptr,
-                     std::size_t experts = 128) {
-  constexpr std::size_t m = 640, k = 2560, used = 10, n_tokens = 1619;
+                     std::size_t experts = 128, PassShape shape = {}) {
+  const std::size_t m = shape.m, k = shape.k, used = shape.used;
+  constexpr std::size_t n_tokens = 1619;
   const auto gate =
       gate_bytes ? *gate_bytes : MakePacked(gate_type, experts, m, k, 0xA11CE);
   const auto up =
@@ -1239,6 +1245,11 @@ int main() {
     for (const auto gate : {q::WeightType::kQ4_K, q::WeightType::kQ5_K})
       for (const auto down : {q::WeightType::kQ5_1, q::WeightType::kQ8_0})
         routes = CheckPassRoutes(gate, down) && routes;
+    for (const auto gate : {q::WeightType::kQ4_K, q::WeightType::kQ5_K})
+      for (const auto down : {q::WeightType::kQ5_K, q::WeightType::kQ8_0})
+        routes = CheckPassRoutes(gate, down, nullptr, nullptr, 128,
+                                 {.m = 512, .k = 2048, .used = 8}) &&
+                 routes;
     if (!routes)
       throw std::runtime_error("routed expert rows depend on the pass route");
     ReportVectorAccuracy();

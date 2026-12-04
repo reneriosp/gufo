@@ -13,9 +13,15 @@
 
 namespace gufo::models::qwen38_flash_next {
 
+/// The `qwen4exp` models whose kernel geometry this runtime implements.
+enum class ModelProfile : std::uint8_t {
+  kFlashNext,      ///< Qwen3.8-Flash-Next: 48 layers, 2560 wide, 512 experts.
+  kQwen4_35B_A3B,  ///< Qwen4-35B-A3B: 40 layers, 2048 wide, 256 experts.
+};
+
 /// Architecture parameters of a `qwen4exp` GGUF artifact. Every value is read
 /// from the file; the fixed limits below only bound what this runtime was
-/// written and validated for (Qwen3.8-Flash-Next, 48 trunk layers).
+/// written and validated for (Qwen3.8-Flash-Next and Qwen4-35B-A3B).
 struct Config {
   static constexpr std::uint32_t kMaxPleHeads = 16;
   static constexpr std::uint32_t kMaxPleNgram = 3;
@@ -145,6 +151,28 @@ struct Config {
            num_experts_used == trunk.num_experts_used &&
            expert_ff == trunk.expert_ff &&
            shared_expert_ff == trunk.shared_expert_ff;
+  }
+
+  /// The `qwen4exp` model whose kernel geometry this Config matches, or none.
+  /// Both share attention, indexer, DeltaNet head and PLE n-gram shapes; they
+  /// differ in width, layer count, head counts and experts.
+  [[nodiscard]] std::optional<ModelProfile> Profile() const noexcept {
+    const auto ple_ok = [&](std::uint32_t head_dim) {
+      return ple_layer < 0 || ple_head_dim == head_dim;
+    };
+    if (num_layers == 48 && hidden_size == 2560 && hc_low_rank == 320 &&
+        num_heads == 24 && ssm_num_v_heads == 48 && num_experts == 512 &&
+        num_experts_used == 10 && expert_ff == 640 && shared_expert_ff == 640 &&
+        ple_ok(160)) {
+      return ModelProfile::kFlashNext;
+    }
+    if (num_layers == 40 && hidden_size == 2048 && hc_low_rank == 256 &&
+        num_heads == 16 && ssm_num_v_heads == 32 && num_experts == 256 &&
+        num_experts_used == 8 && expert_ff == 512 && shared_expert_ff == 512 &&
+        ple_ok(128)) {
+      return ModelProfile::kQwen4_35B_A3B;
+    }
+    return std::nullopt;
   }
 
   /// Reads and validates the `qwen4exp.*` metadata. `require_trunk` rejects

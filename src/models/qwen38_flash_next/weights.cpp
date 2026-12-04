@@ -114,20 +114,45 @@ struct Binder {
     return t;
   }
 
+  /// Rows [row0, row0 + n) of a bound two-dimensional tensor. Rows of every
+  /// format here are independent blocks, so any row boundary is a valid view.
+  static TensorRef Slice(const TensorRef& whole, std::uint64_t row0,
+                         std::uint64_t n) {
+    TensorRef t = whole;
+    if (whole.empty()) {
+      return t;
+    }
+    const std::uint64_t offset = whole.RowBytes() * row0;
+    t.data = static_cast<const std::uint8_t*>(whole.data) + offset;
+    t.file_offset = whole.file_offset + offset;
+    t.rows = n;
+    return t;
+  }
+
   HcMixer Mixer(const std::string& prefix, const Config& c, bool with_inject) {
     HcMixer m;
     const std::uint64_t hc_dim = c.HcDim();
+    const auto mixer_types = {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16,
+                              GgmlType::kF32};
     m.norm = Get(prefix + "_norm.weight", hc_dim, 1, 1, {GgmlType::kF32});
-    m.down =
-        Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1,
-            {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
-    m.up =
-        Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1,
-            {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
-    if (with_inject) {
-      m.inject = Get(prefix + "_inject.weight", hc_dim, c.hc_count, 1,
-                     {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16});
+    // Newer converters write [down | inject] as one weight, since both read
+    // the same normalized streams.
+    if (with_inject &&
+        reader.FindTensor(prefix + "_down_inject.weight") != nullptr) {
+      const TensorRef fused =
+          Get(prefix + "_down_inject.weight", hc_dim,
+              std::uint64_t{c.hc_low_rank} + c.hc_count, 1, mixer_types);
+      m.down = Slice(fused, 0, c.hc_low_rank);
+      m.inject = Slice(fused, c.hc_low_rank, c.hc_count);
+    } else {
+      m.down =
+          Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1, mixer_types);
+      if (with_inject) {
+        m.inject = Get(prefix + "_inject.weight", hc_dim, c.hc_count, 1,
+                       {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16});
+      }
     }
+    m.up = Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1, mixer_types);
     return m;
   }
 
@@ -147,16 +172,36 @@ struct Binder {
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
 
     if (linear) {
-      l.ssm_qkv =
-          Get(p + "attn_qkv.weight", hidden, c.SsmConvChannels(), 1, dense);
-      l.ssm_gate =
-          Get(p + "attn_gate.weight", hidden, c.SsmValueDim(), 1, dense);
+      // Newer converters write [qkv | gate] and [beta | alpha] as one weight
+      // each, since both halves read the same hidden state.
+      if (reader.FindTensor(p + "attn_qkv_gate.weight") != nullptr) {
+        const TensorRef fused =
+            Get(p + "attn_qkv_gate.weight", hidden,
+                std::uint64_t{c.SsmConvChannels()} + c.SsmValueDim(), 1, dense);
+        l.ssm_qkv = Slice(fused, 0, c.SsmConvChannels());
+        l.ssm_gate = Slice(fused, c.SsmConvChannels(), c.SsmValueDim());
+      } else {
+        l.ssm_qkv =
+            Get(p + "attn_qkv.weight", hidden, c.SsmConvChannels(), 1, dense);
+        l.ssm_gate =
+            Get(p + "attn_gate.weight", hidden, c.SsmValueDim(), 1, dense);
+      }
       l.ssm_conv1d = Get(p + "ssm_conv1d.weight", c.ssm_conv_kernel,
                          c.SsmConvChannels(), 1, {GgmlType::kF32});
-      l.ssm_alpha = Get(p + "ssm_alpha.weight", hidden, c.ssm_num_v_heads, 1,
-                        {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0});
-      l.ssm_beta = Get(p + "ssm_beta.weight", hidden, c.ssm_num_v_heads, 1,
-                       {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0});
+      const auto gate_types = {GgmlType::kF32, GgmlType::kBF16,
+                               GgmlType::kQ8_0};
+      if (reader.FindTensor(p + "ssm_beta_alpha.weight") != nullptr) {
+        const TensorRef fused =
+            Get(p + "ssm_beta_alpha.weight", hidden,
+                2 * std::uint64_t{c.ssm_num_v_heads}, 1, gate_types);
+        l.ssm_beta = Slice(fused, 0, c.ssm_num_v_heads);
+        l.ssm_alpha = Slice(fused, c.ssm_num_v_heads, c.ssm_num_v_heads);
+      } else {
+        l.ssm_alpha = Get(p + "ssm_alpha.weight", hidden, c.ssm_num_v_heads, 1,
+                          gate_types);
+        l.ssm_beta = Get(p + "ssm_beta.weight", hidden, c.ssm_num_v_heads, 1,
+                         gate_types);
+      }
       l.ssm_dt =
           Get(p + "ssm_dt.bias", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
       l.ssm_a = Get(p + "ssm_a", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
@@ -195,7 +240,7 @@ struct Binder {
       l.ple_norm_conv =
           Get(p + "ple_norm_conv.weight", hc_dim, 1, 1, {GgmlType::kF32});
       l.ple_conv1d = Get(p + "ple_conv1d.weight", c.ple_conv_kernel, hc_dim, 1,
-                         {GgmlType::kF32});
+                         {GgmlType::kF32, GgmlType::kF16});
     }
 
     l.router = Get(p + "ffn_gate_inp.weight", hidden, c.num_experts, 1,
@@ -260,8 +305,9 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
     }
     w.config.vocab_size = static_cast<std::uint32_t>(info->dimensions[1]);
   }
-  w.token_embd =
-      b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1, dense);
+  w.token_embd = b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1,
+                       {GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kQ6_K,
+                        GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
   w.output =
       b.Get("output.weight", c.hidden_size, c.vocab_size, 1, dense, false);
   if (w.output.empty()) {

@@ -290,7 +290,7 @@ int main(int argc, char** argv) try {
         [&] {
           if (!q::AttentionF16Gemm(w, x, q_gamma, k_gamma, query, gate, keys,
                                    values, tokens, position, 1.0e7F, 1.0e-6F,
-                                   nullptr))
+                                   24, 2560, nullptr))
             throw std::runtime_error("AttentionF16Gemm");
         },
         reps);

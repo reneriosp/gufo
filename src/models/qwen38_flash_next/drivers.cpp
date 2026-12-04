@@ -166,16 +166,17 @@ std::shared_ptr<const models::qwen::vision::Prompt> PrepareVision(
     const ext::TextPromptOptions& opt,
     const tokenization::QwenTokenizer& tokenizer,
     std::span<const tokenization::ChatMessage> messages,
-    const std::shared_ptr<models::qwen::vision::Encoder>& encoder) {
+    const std::shared_ptr<models::qwen::vision::Encoder>& encoder,
+    tokenization::QwenChatDialect dialect) {
   if (!encoder)
     throw std::invalid_argument(
         "image input requires a matching --mmproj BF16 sidecar");
   const auto reasoning = PromptReasoningOptions(opt);
   return std::make_shared<models::qwen::vision::Prompt>(
-      models::qwen::vision::Prepare(
-          tokenizer, messages, {},
-          tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id),
-          encoder->identity(), kDefaultContext));
+      models::qwen::vision::Prepare(tokenizer, messages, {},
+                                    tokenization::ResolveQwenChatOptions(
+                                        reasoning, opt.add_vision_id, dialect),
+                                    encoder->identity(), kDefaultContext));
 }
 
 std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
@@ -564,6 +565,7 @@ int RunFlashNextPromptImpl(
     const ext::TextPromptOptions& opt, const core::GgufReader& reader,
     std::chrono::steady_clock::time_point model_load_start) {
   std::string err;
+  const auto dialect = tokenization::QwenChatTemplate::DialectOf(reader);
   std::string rendered_prompt = opt.prompt_text;
   std::vector<tokenization::ContentSpan> content_spans;
   std::vector<tokenization::ChatMessage> messages;
@@ -577,7 +579,8 @@ int RunFlashNextPromptImpl(
     const auto reasoning = PromptReasoningOptions(opt);
     const auto rendered = tokenization::QwenChatTemplate::Render(
         messages, {},
-        tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id),
+        tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id,
+                                             dialect),
         nullptr, nullptr, nullptr, &content_spans);
     if (rendered.has_value()) {
       rendered_prompt = *rendered;
@@ -590,7 +593,7 @@ int RunFlashNextPromptImpl(
   const auto encode_prompt = [&](const tokenization::QwenTokenizer& tokenizer) {
     return tokenization::QwenChatTemplate::EncodeRendered(
         tokenizer, rendered_prompt, 0, rendered_prompt.size(), content_spans,
-        {});
+        {}, dialect);
   };
 
   auto model = LoadFlashNextModel(opt, reader, model_load_start);
@@ -608,7 +611,7 @@ int RunFlashNextPromptImpl(
     if (!opt.image_paths.empty()) {
       AttachImages(opt, messages.back());
       auto vision = PrepareVision(opt, model->tokenizer(), messages,
-                                  model->VisionEncoder());
+                                  model->VisionEncoder(), dialect);
       session->ConfigureVision(vision);
       return GenerateFlashNextResponse(opt, *model, *session, vision->tokens);
     }
@@ -639,6 +642,7 @@ int RunFlashNextPrompt(const ext::TextPromptOptions& opt,
 int RunFlashNextChat(const ext::TextPromptOptions& opt,
                      const core::GgufReader& reader,
                      std::chrono::steady_clock::time_point model_load_start) {
+  const auto dialect = tokenization::QwenChatTemplate::DialectOf(reader);
   auto model = LoadFlashNextModel(opt, reader, model_load_start);
   if (!model)
     return 1;
@@ -683,7 +687,8 @@ int RunFlashNextChat(const ext::TextPromptOptions& opt,
     std::vector<tokenization::ContentSpan> content_spans;
     const auto rendered_prompt = tokenization::QwenChatTemplate::Render(
         history, {},
-        tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id),
+        tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id,
+                                             dialect),
         nullptr, nullptr, nullptr, &content_spans);
     if (!rendered_prompt.has_value()) {
       std::cerr << "Error formatting chat template.\n";
@@ -692,7 +697,7 @@ int RunFlashNextChat(const ext::TextPromptOptions& opt,
 
     auto prompt_tokens = tokenization::QwenChatTemplate::EncodeRendered(
         tokenizer, *rendered_prompt, 0, rendered_prompt->size(), content_spans,
-        {});
+        {}, dialect);
 
     std::cout << "<<< Assistant: ";
     std::string assistant_reply;
@@ -702,7 +707,8 @@ int RunFlashNextChat(const ext::TextPromptOptions& opt,
         AttachImages(opt, history.back());
       first_turn = false;
       if (!opt.image_paths.empty()) {
-        auto vision = PrepareVision(opt, tokenizer, history, vision_encoder);
+        auto vision =
+            PrepareVision(opt, tokenizer, history, vision_encoder, dialect);
         prompt_tokens = vision->tokens;
         session->ConfigureVision(vision);
       }
@@ -716,7 +722,8 @@ int RunFlashNextChat(const ext::TextPromptOptions& opt,
 
     std::cout << '\n';
     tokenization::ChatMessage reply{tokenization::ChatRole::kAssistant, ""};
-    if (tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id)
+    if (tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id,
+                                             dialect)
             .enable_thinking) {
       constexpr std::string_view end = "</think>";
       const auto boundary = assistant_reply.find(end);
