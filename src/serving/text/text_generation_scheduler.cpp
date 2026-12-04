@@ -163,6 +163,7 @@ struct ScheduledRequest {
   // Preemption (preempt_policy.hpp). Only the scheduler thread touches these.
   // Tokens to reserve (prompt plus token budget), which sets the size class.
   std::size_t reserve_tokens{0};
+  std::chrono::steady_clock::time_point preempt_log_at{};
   std::size_t preempt_count{0};
   double paused_total_ms{0.0};
   std::optional<TextGenerationScheduler::Clock::time_point> suspended_at;
@@ -1711,6 +1712,10 @@ struct TextGenerationScheduler::Impl {
           if (behind || !ReserveState(request)) {
             request->memory_waiting = true;
             request->memory_wait_start = Clock::now();
+            // Its size class (wait limit, priority, how much a victim must
+            // give up) is known before it has a session.
+            request->reserve_tokens =
+                request->prompt.size() + request->token_limit;
             state_waits.fetch_add(1, std::memory_order_relaxed);
             LogStateWait(*request, "state_wait");
             waiting.push_back(std::move(request));
@@ -3335,7 +3340,9 @@ struct TextGenerationScheduler::Impl {
     // margin), unless that is most of it, when suspending the whole request
     // is as good and simpler.
     const double need_bytes =
-        static_cast<double>(head->runner_request.prompt_tokens()) *
+        static_cast<double>(head->runner_request
+                                ? head->runner_request.prompt_tokens()
+                                : head->prompt.size()) *
         bytes_per_token.value();
     const bool partial_possible =
         preempt_config.partial && runner_pool->SupportsPartialSwap();
@@ -3360,8 +3367,24 @@ struct TextGenerationScheduler::Impl {
       if (view.freed_gib < need_gib && !another_victim_allowed)
         view.safe_point = false;
     const auto index = preempt::ChooseVictim(preempt_config, head_priority, views);
-    if (!index)
+    if (!index) {
+      if (now >= head->preempt_log_at) {
+        head->preempt_log_at = now + std::chrono::seconds(10);
+        std::ostringstream why;
+        why << "event=preempt_none waiter=" << head->id << " class="
+            << static_cast<int>(ClassOf(*head)) << " priority=" << head_priority
+            << " candidates=" << views.size();
+        for (const auto& v : views)
+          why << " [id=" << v.id << " safe=" << v.safe_point << " immune="
+              << preempt::Immune(preempt_config, v) << " progress="
+              << v.progress << " running_priority="
+              << preempt::RunningPriority(preempt_config, v.size_class,
+                                          v.progress)
+              << "]";
+        Logger::Info("scheduler", why.str());
+      }
       return;
+    }
     const auto victim = candidates[*index];
     if (!preempt::WorthIt(preempt_config, views[*index].swap_ms,
                           expected_wait_ms))
