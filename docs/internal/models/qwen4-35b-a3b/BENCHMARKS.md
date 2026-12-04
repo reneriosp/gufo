@@ -1,0 +1,16 @@
+# Qwen4 35B-A3B benchmarks
+
+As of December 4, 2026.
+
+`gufo bench -p 2048 -n 128 -r 2` (release build) against `llama-bench -fa 1`
+at llama.cpp `59b71652`, ROCm 10.1, Strix Halo 128 GB.
+
+| Depth | Gufo pp | llama.cpp pp | Gufo tg | llama.cpp tg |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 3306 | 1282 | 58.4 | 42.5 |
+| 8,192 | 3166 | 1119 | 56.4 | 40.0 |
+| 32,768 | 3010 | 752 | 56.2 | 35.4 |
+
+MTP decodes 74–77 tok/s at depth 0 on the same bench text (47 of 93 drafts
+accepted). An AR decode step reads about 3.0 GB of weights (about 170 GB/s at
+58 tok/s).
