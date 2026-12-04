@@ -643,26 +643,29 @@ extern "C" int qfn_mmq_quantize_q8_1(
     return status == hipSuccess ? 0 : -2;
 }
 
-// The 320-row HC down projection has too few waves to hide its long K
+// The HC down projection (320 x 10240 for Flash-Next, 256 x 8192 for
+// Qwen4-35B-A3B) has too few waves to hide its long K
 // loads. Fetch `prefetch` iterations together, retaining the MMVQ sum order:
 // every lane still accumulates its blocks in ascending order (see
 // kHcDownPrefetch for the one-token exception).
-template<int tokens, bool grouped = false, int prefetch = 2>
-__launch_bounds__(32) __global__ static void qfn_q8_hc_down_kernel(
-        const block_q8_0* __restrict__ weights,
-        const block_q8_1* __restrict__ input, float* __restrict__ output) {
-    constexpr int blocks = 10240 / QK8_0;
-    static_assert(blocks % (8 * prefetch) == 0, "prefetch must tile K");
-    if constexpr (grouped) {
-        input += size_t(blockIdx.y) * tokens * blocks;
-        output += size_t(blockIdx.y) * tokens * 320;
-    }
-    const int lane = threadIdx.x;
-    const int part = (lane & 3) * 2;
-    float sum[tokens] = {};
-    for (int first = lane / 4; first < blocks; first += 8 * prefetch) {
-        int v[prefetch][2], u[prefetch][tokens][2];
-        half dw[prefetch], dx[prefetch][tokens];
+template<int tokens, bool grouped = false, int prefetch = 2, int kRows = 320,
+         int kCols = 10240>
+__launch_bounds__(32) __global__
+    static void qfn_q8_hc_down_kernel(const block_q8_0* __restrict__ weights,
+                                      const block_q8_1* __restrict__ input,
+                                      float* __restrict__ output) {
+  constexpr int blocks = kCols / QK8_0;
+  static_assert(blocks % (8 * prefetch) == 0, "prefetch must tile K");
+  if constexpr (grouped) {
+    input += size_t(blockIdx.y) * tokens * blocks;
+    output += size_t(blockIdx.y) * tokens * kRows;
+  }
+  const int lane = threadIdx.x;
+  const int part = (lane & 3) * 2;
+  float sum[tokens] = {};
+  for (int first = lane / 4; first < blocks; first += 8 * prefetch) {
+    int v[prefetch][2], u[prefetch][tokens][2];
+    half dw[prefetch], dx[prefetch][tokens];
 #pragma unroll
         for (int j = 0; j < prefetch; ++j) {
             const int kb = first + 8 * j;
@@ -705,7 +708,8 @@ __launch_bounds__(32) __global__ static void qfn_q8_hc_down_kernel(
 #pragma unroll
     for (int t = 0; t < tokens; ++t) {
         sum[t] = warp_reduce_sum<32>(sum[t]);
-        if (lane == 0) output[t * 320 + blockIdx.x] = sum[t];
+        if (lane == 0)
+          output[t * kRows + blockIdx.x] = sum[t];
     }
 }
 
@@ -714,9 +718,18 @@ __launch_bounds__(32) __global__ static void qfn_q8_hc_down_kernel(
 // and a deeper unroll regroups them (jaacMusic/gufo-win measured 77% of
 // outputs changed). The FMA chain of two or more tokens is bit-identical at
 // any depth.
-template<int tokens>
-constexpr int kHcDownPrefetch =
-    tokens == 1 ? 2 : (tokens <= 2 ? 8 : (tokens <= 4 ? 5 : 4));
+template<int tokens, int kCols = 10240>
+constexpr int HcDownPrefetch() {
+  // The depth must tile K (blocks % (8 * depth) == 0): 5 divides 320 blocks
+  // but not 256, where the next depth down is used. Two or more tokens keep
+  // the same bits at any depth; one token stays at 2.
+  int depth = tokens == 1 ? 2 : (tokens <= 2 ? 8 : (tokens <= 4 ? 5 : 4));
+  while ((kCols / QK8_0) % (8 * depth) != 0)
+    --depth;
+  return depth;
+}
+template<int tokens, int kCols = 10240>
+constexpr int kHcDownPrefetch = HcDownPrefetch<tokens, kCols>();
 
 // Set by the executor from Tuning::hc_down_prefetch; off, every token count
 // keeps the original depth 2.
@@ -729,14 +742,27 @@ extern "C" void qfn_mmq_set_hc_down_deep_prefetch(int enabled) {
 template<int tokens = 1>
 static int prepare_hc_down() {
     hipFuncAttributes attributes{};
-    if (hipFuncGetAttributes(
-            &attributes,
-            reinterpret_cast<const void*>(qfn_q8_hc_down_kernel<tokens, false>)) != hipSuccess ||
+    if (hipFuncGetAttributes(&attributes,
+                             reinterpret_cast<const void*>(
+                                 qfn_q8_hc_down_kernel<tokens, false>)) !=
+            hipSuccess ||
+        hipFuncGetAttributes(
+            &attributes, reinterpret_cast<const void*>(
+                             qfn_q8_hc_down_kernel<tokens, false,
+                                                   kHcDownPrefetch<tokens>>)) !=
+            hipSuccess ||
         hipFuncGetAttributes(
             &attributes,
             reinterpret_cast<const void*>(
-                qfn_q8_hc_down_kernel<tokens, false, kHcDownPrefetch<tokens>>)) != hipSuccess)
-        return -2;
+                qfn_q8_hc_down_kernel<tokens, false, 2, 256, 8192>)) !=
+            hipSuccess ||
+        hipFuncGetAttributes(
+            &attributes,
+            reinterpret_cast<const void*>(
+                qfn_q8_hc_down_kernel<tokens, false,
+                                      kHcDownPrefetch<tokens, 8192>, 256,
+                                      8192>)) != hipSuccess)
+      return -2;
     if constexpr (tokens < MMVQ_MAX_BATCH_SIZE)
         return prepare_hc_down<tokens + 1>();
     return 0;
@@ -752,19 +778,33 @@ static int prepare_decode_kernels() {
 
 template<int tokens = 1>
 static void launch_q8_hc_down(const void* weights, const void* input,
-                              float* output, int rows, hipStream_t stream) {
-    if (rows == tokens) {
-        const auto* w = static_cast<const block_q8_0*>(weights);
-        const auto* x = static_cast<const block_q8_1*>(input);
-        if (g_hc_down_deep_prefetch) {
-            qfn_q8_hc_down_kernel<tokens, false, kHcDownPrefetch<tokens>>
-                <<<320, 32, 0, stream>>>(w, x, output);
-        } else {
-            qfn_q8_hc_down_kernel<tokens><<<320, 32, 0, stream>>>(w, x, output);
-        }
-    } else if constexpr (tokens < MMVQ_MAX_BATCH_SIZE) {
-        launch_q8_hc_down<tokens + 1>(weights, input, output, rows, stream);
+                              float* output, int rows, int m,
+                              hipStream_t stream) {
+  if (rows == tokens) {
+    const auto* w = static_cast<const block_q8_0*>(weights);
+    const auto* x = static_cast<const block_q8_1*>(input);
+    if (m == 256) {  // Qwen4-35B-A3B: [256, 8192]
+      if (g_hc_down_deep_prefetch) {
+        qfn_q8_hc_down_kernel<tokens, false, kHcDownPrefetch<tokens, 8192>, 256,
+                              8192><<<256, 32, 0, stream>>>(w, x, output);
+      } else {
+        qfn_q8_hc_down_kernel<tokens, false, 2, 256, 8192>
+            <<<256, 32, 0, stream>>>(w, x, output);
+      }
+    } else if (g_hc_down_deep_prefetch) {
+      qfn_q8_hc_down_kernel<tokens, false, kHcDownPrefetch<tokens>>
+          <<<320, 32, 0, stream>>>(w, x, output);
+    } else {
+      qfn_q8_hc_down_kernel<tokens><<<320, 32, 0, stream>>>(w, x, output);
     }
+  } else if constexpr (tokens < MMVQ_MAX_BATCH_SIZE) {
+    launch_q8_hc_down<tokens + 1>(weights, input, output, rows, m, stream);
+  }
+}
+
+// The HC down shapes with a specialised kernel: Flash-Next and Qwen4-35B-A3B.
+static constexpr bool is_hc_down_shape(int m, int k) {
+  return (m == 320 && k == 10240) || (m == 256 && k == 8192);
 }
 
 extern "C" int qfn_mmq_q8_0_dense_vec_preq(const void* W, const void* W_gate,
@@ -778,21 +818,28 @@ extern "C" int qfn_mmq_q8_0_dense_vec_preq(const void* W, const void* W_gate,
   const bool grouped_matrix = matrix_shape && N > 48 && N % 32 == 0;
   if (!W || !X_q8 || !out_f32 || M <= 0 || N <= 0 || K <= 0 || K % 32 != 0 ||
       (N > 32 && !wide_matrix && !grouped_matrix &&
-       (M != 320 || K != 10240 || N % 8 != 0)) ||
+       (!is_hc_down_shape(M, K) || N % 8 != 0)) ||
       (N > 32 && W_gate)) {
     fprintf(stderr,
             "qfn_mmq_q8_0_dense_vec_preq: bad arguments M=%d N=%d K=%d\n", M, N,
             K);
     return -1;
   }
-  if (N <= MMVQ_MAX_BATCH_SIZE && M == 320 && K == 10240 && W_gate == nullptr) {
-    launch_q8_hc_down(W, X_q8, out_f32, N, stream);
+  if (N <= MMVQ_MAX_BATCH_SIZE && is_hc_down_shape(M, K) && W_gate == nullptr) {
+    launch_q8_hc_down(W, X_q8, out_f32, N, M, stream);
     return hipGetLastError() == hipSuccess ? 0 : -3;
   }
   if (N > 48 && N % 8 == 0 && M == 320 && K == 10240) {
     qfn_q8_hc_down_kernel<8, true><<<dim3(320, N / 8), 32, 0, stream>>>(
         static_cast<const block_q8_0*>(W),
         static_cast<const block_q8_1*>(X_q8), out_f32);
+    return hipGetLastError() == hipSuccess ? 0 : -3;
+  }
+  if (N > 48 && N % 8 == 0 && M == 256 && K == 8192) {
+    qfn_q8_hc_down_kernel<8, true, 2, 256, 8192>
+        <<<dim3(256, N / 8), 32, 0, stream>>>(
+            static_cast<const block_q8_0*>(W),
+            static_cast<const block_q8_1*>(X_q8), out_f32);
     return hipGetLastError() == hipSuccess ? 0 : -3;
   }
   const int input_stride = GGML_PAD(K, MATRIX_ROW_PADDING) / QK8_1;

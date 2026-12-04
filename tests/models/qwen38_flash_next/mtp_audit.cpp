@@ -147,9 +147,12 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
       gufo::core::Image pixels;
       pixels.width = pixels.height = 64;
       pixels.pixels.assign(64 * 64 * 3, 127);
-      prompt->images.push_back(
-          {std::make_shared<const gufo::core::Image>(std::move(pixels)),
-           rope.images.front()});
+      gufo::models::qwen::vision::PreparedImage image;
+      image.lazy = std::make_shared<gufo::models::qwen::vision::LazyPixels>(
+          std::make_shared<const gufo::core::Image>(std::move(pixels)));
+      image.width = image.height = 64;
+      image.grid = rope.images.front();
+      prompt->images.push_back(std::move(image));
       sessions[sequence]->ConfigureVision(prompt, vision, stream);
       serial[sequence]->ConfigureVision(prompt, vision, stream);
     }

@@ -55,6 +55,17 @@ if (ENGINE_ENABLE_HIP)
       dflash2_ops)
     add_qwen38_flash_next_test(${name} qwen38_flash_next_test_hip "hip;gpu;gfx1151")
   endforeach()
+  # The same HC mixer checks at Qwen4-35B-A3B's sizes (hidden 2048, rank 256).
+  add_executable(qwen38_flash_next_hc_mix_ops_qwen4_test hc_mix_ops_test.cpp)
+  target_link_libraries(qwen38_flash_next_hc_mix_ops_qwen4_test PRIVATE
+    qwen38_flash_next_test_hip)
+  target_compile_definitions(qwen38_flash_next_hc_mix_ops_qwen4_test PRIVATE
+    QFN_HC_HIDDEN=2048 QFN_HC_RANK=256)
+  add_test(NAME qwen38_flash_next.hc_mix_ops_qwen4
+    COMMAND qwen38_flash_next_hc_mix_ops_qwen4_test)
+  set_tests_properties(qwen38_flash_next.hc_mix_ops_qwen4 PROPERTIES
+    LABELS "qwen38_flash_next;hip;gpu;gfx1151")
+  add_dependencies(qwen38_flash_next_tests qwen38_flash_next_hc_mix_ops_qwen4_test)
   # Reuse the synthetic model fixture, with short prompts around a reduced
   # sparse budget. This exercises actual Executor capture/replay without GGUFs.
   add_test(NAME qwen38_flash_next.decode_graph

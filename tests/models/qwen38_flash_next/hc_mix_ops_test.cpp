@@ -18,7 +18,14 @@ namespace q = gufo::models::qwen38_flash_next::rocm;
 namespace {
 
 constexpr std::uint32_t kTokens = 19;
-constexpr std::uint32_t kHidden = 2560;
+// The mixer geometry under test: Flash-Next (2560 wide, rank 320) by default;
+// the Qwen4-35B-A3B build of this file (2048, 256) is a second target.
+#ifndef QFN_HC_HIDDEN
+#define QFN_HC_HIDDEN 2560
+#define QFN_HC_RANK 320
+#endif
+constexpr std::uint32_t kHidden = QFN_HC_HIDDEN;
+constexpr std::uint32_t kMixRank = QFN_HC_RANK;
 constexpr std::uint32_t kStreams = 4;
 
 void CheckHip(hipError_t error, const char* operation) {
@@ -93,7 +100,7 @@ std::vector<float> Download(HipBuffer<float>* source, std::size_t count) {
 // Fusing the projection must preserve every downstream representation,
 // including the inject partials' reduction order and quantization ties.
 void CheckFusedProjection(std::uint32_t tokens) {
-  constexpr std::size_t kRank = 320;
+  constexpr std::size_t kRank = kMixRank;
   constexpr std::size_t kDim = kStreams * kHidden;
   const std::size_t mixed_count = static_cast<std::size_t>(tokens) * kHidden;
   const std::size_t inject_count = static_cast<std::size_t>(tokens) * kStreams *
@@ -194,7 +201,7 @@ void CheckFusedProjection(std::uint32_t tokens) {
 // pass computes them, bit for bit: a 1-ulp difference changes the stream
 // weights of the next combine and with them the greedy tokens.
 void CheckFusedInjectPartials(std::uint32_t tokens) {
-  constexpr std::size_t kRank = 320;
+  constexpr std::size_t kRank = kMixRank;
   constexpr std::size_t kDim = kStreams * kHidden;
   constexpr float kEps = 1e-6F;
   const std::uint32_t parts = q::HcInjectPartsVec4(kHidden);
@@ -290,7 +297,7 @@ void CheckFusedDecodeMixer(std::uint32_t tokens, bool with_inject,
                            float input_scale = 1.0F,
                            MixerReference reference = MixerReference::Scalar,
                            bool with_moe = false) {
-  constexpr std::uint32_t kRank = 320;
+  constexpr std::uint32_t kRank = kMixRank;
   constexpr std::size_t kDim = std::size_t{kStreams} * kHidden;
   constexpr float kEps = 1e-6F;
   const std::uint32_t parts = q::HcInjectParts(kHidden);

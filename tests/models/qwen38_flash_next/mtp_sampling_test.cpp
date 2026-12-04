@@ -303,6 +303,45 @@ void CheckCalibratedCosts() {
   }
 }
 
+// Qwen4-35B-A3B's own cost tables: the same shape rules as Flash-Next's, a
+// cheaper single row, and a controller that prices cycles with them.
+void CheckQwen4Costs() {
+  for (unsigned c = 1; c <= 8; ++c)
+    for (unsigned depth : {0, 4096, 32768, 131072, 262144}) {
+      const auto q4 =
+          qfn::MtpCycleCosts(depth, c, false, qfn::MtpCostProfile::kQwen4);
+      const auto fn = qfn::MtpCycleCosts(depth, c);
+      Require(q4[0] > 0 && q4[0] < fn[0],
+              "Qwen4's single-row cycle is not cheaper than Flash-Next's");
+      for (std::size_t i = 1; i < q4.size(); ++i)
+        Require(std::isfinite(q4[i]) && q4[i] > q4[i - 1],
+                "Qwen4 costs do not increase with verification work");
+    }
+  for (unsigned context : {0, 4096, 32768}) {
+    const auto full =
+        qfn::MtpCycleCosts(context, 1, false, qfn::MtpCostProfile::kQwen4);
+    const auto subset =
+        qfn::MtpCycleCosts(context, 1, true, qfn::MtpCostProfile::kQwen4);
+    for (unsigned width = 1; width < subset.size(); ++width)
+      Require(subset[width] / subset[0] < full[width] / full[0],
+              "Qwen4 sampled-head cost lost its relative saving");
+  }
+  // The profile reaches the policy: with the same acceptance history the two
+  // models need not choose the same length, and a controller built for one
+  // keeps using that model's curve.
+  qfn::MtpLengthController flash(7), qwen4(7, 1, qfn::MtpCostProfile::kQwen4);
+  auto state = flash.State();
+  state.successes.fill(3.0F);
+  state.failures.fill(2.0F);
+  state.explored_depth = 7;
+  state.failed_depths = 127;
+  Require(flash.Restore(state) && qwen4.Restore(state),
+          "controller state rejected");
+  const auto a = flash.Choose(7, 4096), b = qwen4.Choose(7, 4096);
+  Require(a >= 1 && a <= 7 && b >= 1 && b <= 7,
+          "a profitable chain was not drafted");
+}
+
 void CheckSampledSubsetCosts() {
   qfn::MtpLengthController single(7), configured_8(7, 8);
   Require(single.Choose(7, 4096, 0, true) == single.Choose(7, 4096),
@@ -623,6 +662,7 @@ int main() {
     CheckPolicyConcurrency();
     CheckCalibratedCosts();
     CheckSampledSubsetCosts();
+    CheckQwen4Costs();
     CheckBatchProfitability();
     CheckCompactProposals();
     CheckSampledOutputFrequencies();

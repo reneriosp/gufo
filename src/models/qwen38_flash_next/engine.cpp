@@ -31,6 +31,16 @@
 #include "src/models/qwen38_flash_next/weights.hpp"
 
 namespace gufo::models::qwen38_flash_next {
+
+namespace {
+/// The MTP cost tables that describe this model (mtp_costs.hpp).
+MtpCostProfile CostProfileOf(const Config& config) {
+  return config.Profile() == ModelProfile::kQwen4_35B_A3B
+             ? MtpCostProfile::kQwen4
+             : MtpCostProfile::kFlashNext;
+}
+}  // namespace
+
 namespace {
 
 // Fork: the narrow prompt chunk may be overridden. Used for the layer split's
@@ -325,6 +335,7 @@ std::shared_ptr<Model> Model::Load(
     m->weights_->config.rope_scaling = *options.rope_scaling;
   }
   const Config& c = m->weights_->config;
+  m->batch_policy_.SetProfile(CostProfileOf(c));
   if (options.max_context == 0 || options.max_context > c.MaxContextLength()) {
     AssignError(error_msg, "context exceeds the model's " +
                                std::to_string(c.MaxContextLength()) +
@@ -820,7 +831,8 @@ Session::Session(std::shared_ptr<Model> model,
     : model_(std::move(model)),
       session_(std::move(session)),
       draft_length_(model_->options_.max_draft_tokens,
-                    model_->DecodeConcurrency()),
+                    model_->DecodeConcurrency(),
+                    CostProfileOf(model_->config())),
       draft_vocab_(speculative::kDraftVocabExtraRows -
                    model_->draft_specials_) {
   logits_.resize(model_->VocabSize());
