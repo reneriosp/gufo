@@ -3113,6 +3113,44 @@ void IdleSpillWritesEvenNearAQueuedCheckpoint() {
   platform::SetEnv("GUFO_PAGED_KV_IDLE_SPILL_S", "");
   std::filesystem::remove_all(directory);
 }
+// A spill whose capture finds no room reads nothing out of the session, so the
+// conversation must stay live instead of being dropped.
+void RefusedSpillKeepsTheConversation() {
+  const TemporaryDirectory temp("gufo-component-refused-spill-test");
+  const std::filesystem::path directory = temp.path();
+  const TextRunnerDiskCacheOptions disk{.directory = directory.string(),
+                                        .capacity_bytes = 1 << 24,
+                                        .min_checkpoint_step_tokens = 1000};
+  std::vector<TextRunnerToken> prompt(2432);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  auto runner = std::make_shared<Runner>();
+  runner->accounts = true;
+  runner->rows_per_chunk = 128;
+  runner->row_bytes = 1024;
+  // The backing holds 128 rows: the conversation cannot be staged.
+  runner->row_backing_bytes = 128 * 1024;
+  runner->total_row_bytes = runner->row_backing_bytes;
+  platform::SetEnv("GUFO_PAGED_KV_IDLE_SPILL_S", "1");
+  TextRunnerToken generated{};
+  TextRunnerPool pool(runner, 1, disk,
+                      TextRunnerRamCacheOptions{.enabled = false});
+  {
+    auto first = pool.Acquire(prompt);
+    Prefill(first);
+    generated = Generate(first);
+    (void)first.Commit();
+  }
+  const auto released = pool.ReleaseIdleSessions(std::chrono::seconds(0), 1);
+  Expect(released == 0, "a conversation that cannot be saved is not released");
+  auto next = prompt;
+  next.push_back(generated);
+  next.push_back(77);
+  auto again = pool.Acquire(next);
+  Expect(again.cache_hit() && again.cached_prompt_tokens() == prompt.size() + 1,
+         "a refused spill leaves the conversation live");
+  again.Invalidate();
+  platform::SetEnv("GUFO_PAGED_KV_IDLE_SPILL_S", "");
+}
 void UnpersistedRequestStaysOffDisk() {
   const TemporaryDirectory temp("gufo-component-unpersisted-test");
   const std::filesystem::path directory = temp.path();
@@ -6668,6 +6706,7 @@ int main() {
   LoweredDiskBudgetEvictsOldestAtStartup();
   ColdAssignmentSavesAnUncoveredFrontier();
   IdleSpillWritesEvenNearAQueuedCheckpoint();
+  RefusedSpillKeepsTheConversation();
   UnpersistedRequestStaysOffDisk();
   UnpersistedOverRamCaptureIsRefused();
   OrphansLeaveBeforeCheckpoints();

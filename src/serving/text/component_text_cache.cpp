@@ -2820,6 +2820,12 @@ bool ComponentTextCache::SpillLiveFrontier(
                          " bytes=" + std::to_string(bytes));
       }
     }
+  } catch (const cache::ResourceExhausted& error) {
+    // A capture that found no room read nothing out of the session: fall
+    // through and keep the frontier live, as for a refused reservation.
+    Logger::Info("cache", std::string("schema=component-cache-v1 "
+                                      "event=slot_spill_failed reason=") +
+                              error.what());
   } catch (const std::exception& error) {
     Logger::Info("cache", std::string("schema=component-cache-v1 "
                                       "event=slot_spill_failed reason=") +
