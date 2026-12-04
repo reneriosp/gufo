@@ -666,7 +666,9 @@ public:
   static constexpr std::uint32_t kHookParkedRows = kWideRows;
   [[nodiscard]] std::uint32_t max_copy_rows() const noexcept {
     // Wide verification runs through the batch path, which a split lacks.
-    return speculative() && back_ == nullptr
+    // (Nor with experts freed from this device: the expert helper serves
+    // only passes of up to kMaxRows rows through the ordinary batch route.)
+    return speculative() && back_ == nullptr && !main_freed_
                ? std::min({kWideRows, options_.max_batch, copy_rows_cap_})
                : 0;
   }
@@ -1462,6 +1464,8 @@ private:
   /// Rows of the pending wide verification, or 0.
   mutable std::uint32_t wide_rows_{0};
   std::uint32_t copy_rows_cap_{kWideRows};
+  /// Some layer's routed experts live only on the expert helper's device.
+  bool main_freed_{false};
   /// DFlash2 feature rows (Options::dflash2_layers): decode, verification
   /// and batched passes (at most kWideRows rows), and prompt passes (their
   /// last kDflashPrefillRows rows), separate so a decode step between a

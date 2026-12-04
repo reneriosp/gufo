@@ -1975,6 +1975,8 @@ bool Executor::SetExpertHelper(std::unique_ptr<ExpertHelper> helper,
       !helper->EnableWide(options_.max_batch, error_msg))
     return false;
   helper_ = std::move(helper);
+  for (const auto& layer : model_->layers())
+    main_freed_ = main_freed_ || layer.cold_only;
   return true;
 }
 
@@ -2979,7 +2981,9 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
   // catch-up reads the counts of the whole batch it follows.
   const std::uint64_t slots =
       static_cast<std::uint64_t>(n_tokens) * c.num_experts_used;
-  if (counts_tokens_ == n_tokens && routed != slots) {
+  // (With the expert helper the counts leave out the experts it computes, so
+  // they add up to fewer slots by design.)
+  if (helper_layer_ < 0 && counts_tokens_ == n_tokens && routed != slots) {
     AssignError(error_msg, "router selected no expert for " +
                                std::to_string(slots - routed) + " of " +
                                std::to_string(slots) +
@@ -4594,7 +4598,15 @@ bool Executor::DefaultMoeFfn(const DeviceLayer& l,
   if (l.cold_only && helper_layer_ < 0) {
     AssignError(error_msg,
                 "this layer's hot experts live on the other device and this "
-                "pass has no route to it");
+                "pass has no route to it (rows " +
+                    std::to_string(n_tokens) + ", prefill " +
+                    std::to_string(prefill_phase) + ", last_only " +
+                    std::to_string(last_only) + ", helper rows " +
+                    std::to_string(helper_pass_.rows) + " [" +
+                    std::to_string(helper_pass_.lo) + "," +
+                    std::to_string(helper_pass_.hi) + ") wide " +
+                    std::to_string(helper_pass_.wide) + ", layer " +
+                    std::to_string(&l - model_->layers().data()) + ")");
     return false;
   }
   // Restore the launch stream and publish any queued side work even when a
