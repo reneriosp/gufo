@@ -2765,8 +2765,16 @@ bool ComponentTextCache::SpillLiveFrontier(
         if (disk_only) {
           impl_->queue->Drain();
           const auto final_stats = impl_->queue->Stats();
+          // The chunk store shares chunks earlier checkpoints already wrote,
+          // so a complete spill can write fewer bytes than the state holds:
+          // it also counts when its job was accepted and completed with
+          // nothing failed or superseded meanwhile.
           written = final_stats.timing.bytes - stats_before.timing.bytes >=
-                    bytes;
+                        bytes ||
+                    (final_stats.accepted > stats_before.accepted &&
+                     final_stats.completed > stats_before.completed &&
+                     final_stats.failed == stats_before.failed &&
+                     final_stats.superseded == stats_before.superseded);
           // Where the write time goes (milliseconds, this spill only).
           const auto after = final_stats.timing;
           const auto& before = stats_before.timing;
