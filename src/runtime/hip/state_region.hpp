@@ -171,6 +171,8 @@ private:
                                         std::size_t segment) const noexcept;
 
   std::shared_ptr<PagePool> pool_;
+  /// base_ is pinned host memory (GUFO_STATE_HOST_MIB).
+  bool host_{false};
   std::shared_ptr<StateAccount> account_;
   std::size_t tokens_per_row_{1};
   RegionShape shape_{};

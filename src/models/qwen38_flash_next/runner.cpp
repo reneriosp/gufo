@@ -426,6 +426,9 @@ public:
       const auto deferred = model_->DeferredScratchBytes();
       capacity =
           memory->free_bytes > deferred ? memory->free_bytes - deferred : 0;
+      // State that does not fit on the device may spill to pinned host memory.
+      if (const char* v = std::getenv("GUFO_STATE_HOST_MIB"))
+        *capacity += std::strtoull(v, nullptr, 10) << 20;
       gufo::hip::LogStateCapacity(*memory, *capacity, session_bytes, deferred);
     }
     // Admission charges complete snapshot payloads. Flash-Next can retain

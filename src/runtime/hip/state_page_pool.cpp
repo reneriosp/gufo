@@ -168,6 +168,9 @@ std::shared_ptr<PagePool> PagePool::ForDevice(int device) {
   if (const char* v = std::getenv("GUFO_STATE_DEMAND_MAPPING");
       v != nullptr && v[0] == '0')
     return nullptr;
+  // Host spill places whole buffers, in device or pinned host memory.
+  if (std::getenv("GUFO_STATE_HOST_MIB") != nullptr)
+    return nullptr;
   static auto* unsupported = new std::map<int, bool>();
   std::lock_guard lock(pools_mutex);
   // Registered after the HIP runtime initialized, so it runs before the

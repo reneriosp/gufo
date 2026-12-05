@@ -1,5 +1,7 @@
 #include "src/runtime/hip/state_region.hpp"
 
+#include <cstdlib>
+#include <cstdio>
 #include <algorithm>
 #include <limits>
 #include <map>
@@ -130,16 +132,37 @@ std::shared_ptr<Region> Region::Create(
   // No virtual memory management, or no address range: the whole buffer,
   // zeroed like the demand-mapped pages and the buffers regions replace.
   void* data = nullptr;
-  if (hipMalloc(&data, region->bytes_) != hipSuccess) {
+  // GUFO_STATE_HOST_MIB: a large buffer that would leave the device less than
+  // GUFO_STATE_DEVICE_RESERVE_MIB free goes to pinned host memory instead.
+  if (std::getenv("GUFO_STATE_HOST_MIB") != nullptr &&
+      region->bytes_ >= (std::size_t{16} << 20)) {
+    const char* const v = std::getenv("GUFO_STATE_DEVICE_RESERVE_MIB");
+    const std::size_t reserve =
+        (v != nullptr ? std::strtoull(v, nullptr, 10) : 2048) << 20;
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    region->host_ =
+        hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess &&
+        free_bytes < region->bytes_ + reserve;
+  }
+  const hipError_t allocated =
+      region->host_
+          ? hipHostMalloc(&data, region->bytes_,
+                          hipHostMallocMapped | hipHostMallocNonCoherent)
+          : hipMalloc(&data, region->bytes_);
+  if (allocated != hipSuccess) {
     (void)hipGetLastError();
     SetError(error, "state region allocation failed");
     return nullptr;
   }
+  if (region->host_)
+    std::fprintf(stderr, "state region in host memory: %zu MiB\n",
+                 region->bytes_ >> 20);
   // Finish the default-stream clear before a non-blocking stream can write.
   if (hipMemset(data, 0, region->bytes_) != hipSuccess ||
       hipStreamSynchronize(nullptr) != hipSuccess) {
     (void)hipGetLastError();
-    (void)hipFree(data);
+    (void)(region->host_ ? hipFreeHost(data) : hipFree(data));
     SetError(error, "state region clear failed");
     return nullptr;
   }
@@ -154,7 +177,7 @@ Region::~Region() {
   if (base_ == nullptr)
     return;
   if (!pool_) {
-    (void)hipFree(base_);
+    (void)(host_ ? hipFreeHost(base_) : hipFree(base_));
     return;
   }
   {

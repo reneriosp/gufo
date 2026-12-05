@@ -529,6 +529,7 @@ if [ $NPU = 1 ]; then
     -e GUFO_NPU_DIR=/npu -e GUFO_NPU_WHOLE=1 -e GUFO_TWO_BANK=1 -e "GUFO_PREFILL_CHUNK=$CHUNK"
 fi
 if [ $DETACH = 1 ]; then set -- "$@" -d; else set -- "$@" --rm; fi
+for v in GUFO_STATE_HOST_MIB GUFO_STATE_DEVICE_RESERVE_MIB; do eval "x=\${$v:-}"; [ -n "$x" ] && set -- "$@" -e "$v=$x"; done
 [ -n "${CACHE_DISK_BACKING_MIB:-}" ] && set -- "$@" -e "GUFO_CACHE_DISK_BACKING_MIB=$CACHE_DISK_BACKING_MIB"
 [ -n "${PREFILL_LAYER_GROUPS:-}" ] && set -- "$@" -e "GUFO_PREFILL_LAYER_GROUPS=$PREFILL_LAYER_GROUPS"
 # CONTAINER_ENV="A=1 B=2": extra environment variables for the server (debugging, e.g. AMD_LOG_LEVEL=1)
@@ -558,7 +559,7 @@ set -- "$@" "$IMAGE" /g/gufo serve --host 0.0.0.0 --port 8080 -j "$SESSIONS"
 [ -n "${SERVER_ARGS:-}" ] && set -- "$@" $SERVER_ARGS
 set -- "$@" llm --model "/models/$MODEL" --context "$CONTEXT" --served-model-name "$SERVED_NAME" \
   --cache-ram-bytes "$CACHE_RAM" --speculative "$SPECULATIVE"
-[ "$CONTEXT" -gt 262144 ] 2>/dev/null && set -- "$@" --enable-yarn
+[ "${MODEL_FAMILY:-}" != qwen4 ] && [ "$CONTEXT" -gt 262144 ] 2>/dev/null && set -- "$@" --enable-yarn
 if [ -z "${MMPROJ:-}" ] && [ -f "$MODEL_DIR/mmproj-BF16.gguf" ]; then MMPROJ=mmproj-BF16.gguf; fi
 [ -n "${MMPROJ:-}" ] && [ "$MMPROJ" != off ] && set -- "$@" --mmproj "/models/$MMPROJ"
 [ "$SPECULATIVE" = mtp ] && set -- "$@" --mtp-model "/models/$MTP_MODEL"
