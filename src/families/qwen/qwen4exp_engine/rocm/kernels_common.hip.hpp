@@ -8,6 +8,7 @@
 
 #include <gufo/ext/hip_wmma.hpp>
 #include <gufo/ext/experimental/ggml_dequant.hpp>
+#include "src/families/qwen/hip_common/gufo_portable.hpp"
 #include "src/families/qwen/hip_common/quant_ops.hpp"
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
@@ -95,7 +96,7 @@ static_assert(sizeof(Q8_1Block) == 36);
 /// Keeps fast-math from folding a stored value's arithmetic into what
 /// follows: the quantization must see exactly the float that was stored.
 __device__ __forceinline__ float Materialize(float v) {
-  asm volatile("" : "+v"(v));
+  GUFO_PIN(v);
   return v;
 }
 
@@ -524,7 +525,7 @@ __device__ __forceinline__ float SsmConv4Value(float4 w, float x0, float x1,
 __device__ __forceinline__ float YarnFrequency(float freq, std::uint32_t pair,
                                                const YarnRope& yarn) {
   float scaled = freq * YarnPairMultiplier(yarn, pair);
-  asm volatile("" : "+v"(scaled));
+  GUFO_PIN(scaled);
   return scaled;
 }
 
@@ -535,7 +536,7 @@ __device__ __forceinline__ void YarnScale(float& sine, float& cosine,
                                           const YarnRope& yarn) {
   sine *= yarn.mscale;
   cosine *= yarn.mscale;
-  asm volatile("" : "+v"(sine), "+v"(cosine));
+  GUFO_PIN2(sine, cosine);
 }
 
 // F16 WMMA fragments (wave32): sixteen halves per lane, eight F32
@@ -590,9 +591,13 @@ inline unsigned Blocks(std::size_t count) {
 // L0 cache, which serializes register prefetches behind the barrier. The
 // global inputs are read-only here, so completing LDS traffic is enough.
 __device__ __forceinline__ __attribute__((convergent)) void SyncLds() {
+#if defined(GUFO_CUDA)
+  __syncthreads();  // bar.sync also orders shared memory; there is no cheaper LDS-only barrier
+#else
   asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
   __builtin_amdgcn_s_barrier();
   asm volatile("" ::: "memory");
+#endif
 }
 
 // W8A8 int8 WMMA GEMM over the GGUF Q8_0 weights, ported from the Qwen 27B

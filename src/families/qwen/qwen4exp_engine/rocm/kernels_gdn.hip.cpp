@@ -144,9 +144,14 @@ __global__ void GdnPrepKernel(const float* conv_out, float* qn, float* kn,
 
 template<int kMask>
 __device__ __forceinline__ float GdnXorAddDpp(float x) {
+#if defined(GUFO_CUDA)
+  // DPP row_xmask(kMask) = lane ^ kMask within a row of 16; kMask < 16, so the same as a shuffle.
+  return x + __shfl_xor_sync(0xffffffffu, x, kMask);
+#else
   const int y = __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, x),
                                             0x160 | kMask, 0xF, 0xF, false);
   return x + __builtin_bit_cast(float, y);
+#endif
 }
 
 __device__ __forceinline__ void GdnRowReduce(float& u, float& p) {
@@ -192,6 +197,12 @@ constexpr unsigned kGdnRowsPerBlock = 32;
 __device__ __forceinline__ float GdnLastUpdate(float state, float decay,
                                                float error, float key,
                                                float beta) {
+#if defined(GUFO_CUDA)
+  // The same three operations in the same order, each rounded once: (error*key)*beta, then
+  // fma(state, decay, .). `asm volatile` is not needed: the _rn intrinsics are not contracted or
+  // reassociated.
+  return __fmaf_rn(state, decay, __fmul_rn(__fmul_rn(error, key), beta));
+#else
   float value;
   asm volatile(
       "v_mul_f32 %0, %1, %2\n\t"
@@ -200,6 +211,7 @@ __device__ __forceinline__ float GdnLastUpdate(float state, float decay,
       : "=&v"(value)
       : "v"(error), "v"(key), "v"(beta), "v"(state), "v"(decay));
   return value;
+#endif
 }
 
 template<bool kBatch>
@@ -852,9 +864,13 @@ __launch_bounds__(kGdnPrefillWaves * 32) __global__
   // Only LDS needs ordering at the window barriers; a full __syncthreads
   // would also drain the loads still in flight for later windows.
   const auto lds_barrier = [] {
+#if defined(GUFO_CUDA)
+    __syncthreads();
+#else
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
     __builtin_amdgcn_s_barrier();
     asm volatile("" ::: "memory");
+#endif
   };
 
   load_window(0, r0);
@@ -921,7 +937,7 @@ __launch_bounds__(kGdnPrefillWaves * 32) __global__
         // (v - u * inv_k) * beta with the product fused into the subtract.
         float delta = __builtin_fmaf(-u[rr], inv_k, v) * beta;
         // Keeps fast-math from folding beta * inv_k across the two products.
-        asm volatile("" : "+v"(delta));
+        GUFO_PIN(delta);
         const float update = delta * inv_k;
         // The row's four lanes hold the same reduced value and store it
         // together: a branch here would split the rows' code into separate
@@ -1339,7 +1355,7 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
     std::uint32_t ab_lane = 0;
     if constexpr (ab_tokens != 0) {
       FusedWait(&st->ab_done, ab_blocks);
-      asm volatile("" : "+v"(ab_lane));
+      GUFO_PIN(ab_lane);
     }
     const float q_scale = rsqrtf(static_cast<float>(d));
     for (std::uint32_t t = 0; t < n_tokens; ++t) {

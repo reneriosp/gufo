@@ -100,9 +100,9 @@ __device__ __forceinline__ int32x8_t WmmaI8(int32x4_t a, int32x4_t b,
 // Without these compiler boundaries, fused F16 output can round differently.
 __device__ __forceinline__ float HcScaledSilu(float value) {
   float scaled = value * 0.25F;
-  asm volatile("" : "+v"(scaled));
+  GUFO_PIN(scaled);
   float result = SiluF(scaled);
-  asm volatile("" : "+v"(result));
+  GUFO_PIN(result);
   return result;
 }
 
@@ -478,11 +478,15 @@ __device__ __forceinline__ std::uint32_t SpreadHighBits(std::uint32_t bits) {
 /// result to v: every lane is active, so the instruction's old operand is
 /// never read and needs no copy of v.
 __device__ __forceinline__ std::uint32_t SwapHalves(std::uint32_t v) {
+#if defined(GUFO_CUDA)
+  return __shfl_xor_sync(0xffffffffu, v, 16);
+#else
   std::uint32_t old;
   asm("" : "=v"(old));
   return static_cast<std::uint32_t>(
       __builtin_amdgcn_permlanex16(static_cast<int>(old), static_cast<int>(v),
                                    0x76543210, 0xfedcba98, false, false));
+#endif
 }
 
 /// Four halves from four code bytes: 1024 + q as F16, minus `magic` (1024,
@@ -1652,9 +1656,9 @@ __launch_bounds__(256) __global__
       const float gate = half_id == 0 ? acc[j][l] : other;
       const float up = half_id == 0 ? other : acc[j][l];
       float product = up * gate;
-      asm volatile("" : "+v"(product));
+      GUFO_PIN(product);
       float value = product * SigmoidF(gate);
-      asm volatile("" : "+v"(value));
+      GUFO_PIN(value);
       if ((l >> 2) == half_id)
         scratch[(j * 16 + sub_lane) * kPairStride + wave_id * 8 + l] =
             __float2half(value);
@@ -1663,9 +1667,9 @@ __launch_bounds__(256) __global__
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
       float product = acc[j][l + 4] * acc[j][l];
-      asm volatile("" : "+v"(product));
+      GUFO_PIN(product);
       float value = product * SigmoidF(acc[j][l]);
-      asm volatile("" : "+v"(value));
+      GUFO_PIN(value);
       scratch[(j * 16 + sub_lane) * kPairStride + wave_id * 8 + 2 * l +
               half_id] = __float2half(value);
     }
@@ -1883,11 +1887,13 @@ bool W8A8Gemm(const void* w, const void* x_tiled, float* out, std::size_t batch,
   }
   // Qwen's wave64 matrix kernel with four row groups improves the model's
   // large output projections while preserving every K32 accumulator update.
+#if !defined(GUFO_CUDA)  // wave64 (gfx11 WMMA) kernel: no NVIDIA equivalent
   if (batch >= 1024 && m == 2560 && k == 6144 &&
       ::gufo::ext::wmma::Wave64Supported()) {
     W8A8GemmWave64(w, x_tiled, out, batch, m, k, stream);
     return true;
   }
+#endif
   // A 128-token macro tile is the throughput configuration; short chunks
   // would leave most of it idle and take the 64-token variant. A narrow
   // projection (the 320-row mixer down over K = 10240) gets 64-row tiles so
@@ -2161,7 +2167,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
                                    36 * sizeof(float) / sizeof(uint4);
   constexpr int kLdsStorage =
       kLdsChunks < kTransposeChunks ? kTransposeChunks : kLdsChunks;
-  __shared__ __attribute__((aligned(16))) uint4 s_lds[kLdsStorage];
+  GUFO_SHARED_ARRAY(uint4, s_lds, kLdsStorage);
   auto* s_a = reinterpret_cast<uint4(*)[BM][4]>(s_lds);
   auto* s_b = reinterpret_cast<uint4(*)[BN][4]>(
       s_lds + (kRegisterWeights ? 0 : BK * BM * 4));
@@ -2526,20 +2532,20 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
               // Match the separate norm: round each square and each wave sum
               // before accumulating the eight partials in their original order.
               float sq = v[c] * v[c];
-              asm volatile("" : "+v"(sq));
+              GUFO_PIN(sq);
               float ss = WaveSum(sq);
-              asm volatile("" : "+v"(ss));
+              GUFO_PIN(ss);
               total += ss;
-              asm volatile("" : "+v"(total));
+              GUFO_PIN(total);
             }
             const float scale = rsqrtf(total / 256.0F + attention.eps);
             const float* gamma = query ? attention.q_gamma : attention.k_gamma;
 #pragma unroll
             for (unsigned c = 0; c < 8; ++c) {
               v[c] = v[c] * scale;
-              asm volatile("" : "+v"(v[c]));
+              GUFO_PIN(v[c]);
               v[c] = v[c] * gamma[c * 32 + lane_id];
-              asm volatile("" : "+v"(v[c]));
+              GUFO_PIN(v[c]);
             }
             float freq = powf(attention.theta,
                               -2.0F * static_cast<float>(lane_id) / 64.0F);

@@ -5,7 +5,7 @@
 #include <optional>
 #include <string>
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(GUFO_CUDA)
 #define QWEN4EXP_HOST_DEVICE __host__ __device__
 #else
 #define QWEN4EXP_HOST_DEVICE

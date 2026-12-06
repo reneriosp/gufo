@@ -9,7 +9,7 @@ struct DeviceRope {
   std::int32_t delta{0};
 };
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(GUFO_CUDA)
 /// [11,11,10] interleaved mRoPE, shared by both Qwen3.8 language trunks.
 /// Physical positions continue to index KV, SSM, PLE and causal masks.
 __device__ inline float RopePosition(const DeviceRope* rope,

@@ -64,7 +64,7 @@ __global__ void PrepareAttentionKernel(
     float ss = values[j] * values[j];
     // Match the separate RMS kernel's rounded square before its reduction.
     // Otherwise fast-math can contract it with the first shuffle addition.
-    asm volatile("" : "+v"(ss));
+    GUFO_PIN(ss);
     ss = WaveSum(ss);
     if (lane == 0)
       partial[j][wave] = ss;
@@ -1901,7 +1901,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     for (std::uint32_t rb = 0; rb < kRowBlocks; ++rb)
 #pragma unroll
       for (std::uint32_t t = 0; t < 2; ++t)
-        asm volatile("" : "+v"(o_acc[rb][t]));
+        GUFO_PIN(o_acc[rb][t]);
     SyncLds();
     // Phase B.
     if (next.count != 0)

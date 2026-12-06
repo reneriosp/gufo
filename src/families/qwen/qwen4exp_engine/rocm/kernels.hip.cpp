@@ -724,7 +724,7 @@ __global__ void HcCombineMoeF16Kernel(
                      __fmaf_rn(prior.z, pw, r.z), __fmaf_rn(prior.w, pw, r.w)};
           // Retain the previous combine's F32 rounding boundary without
           // storing and reloading the intermediate residual.
-          asm volatile("" : "+v"(r.x), "+v"(r.y), "+v"(r.z), "+v"(r.w));
+          GUFO_PIN4(r.x, r.y, r.z, r.w);
         }
         v[s][c] = float4{r.x + b.x * w[s], r.y + b.y * w[s], r.z + b.z * w[s],
                          r.w + b.w * w[s]};

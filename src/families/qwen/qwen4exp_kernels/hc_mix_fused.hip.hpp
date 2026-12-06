@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/families/qwen/hip_common/gufo_portable.hpp"
 #include "src/families/qwen/qwen4exp_kernels/hc_mix.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 
@@ -41,7 +42,7 @@ static_assert(sizeof(Q8_1Block) == 36);
 /// Keeps fast-math from folding a stored value's arithmetic into what
 /// follows: the quantization must see exactly the float that was stored.
 __device__ __forceinline__ float Materialize(float v) {
-  asm volatile("" : "+v"(v));
+  GUFO_PIN(v);
   return v;
 }
 
@@ -472,7 +473,7 @@ __launch_bounds__(kThreads) __global__
             const float product =
                 __fmul_rn(__half2float(dw[j]), static_cast<float>(dot));
             sum[t] = __fmaf_rn(product, __half2float(dx[j][t]), sum[t]);
-            asm volatile("" : "+v"(sum[t]));
+            GUFO_PIN(sum[t]);
           } else {
             const float product =
                 __fmul_rn(__half2float(dw[j]), static_cast<float>(dot));
@@ -703,7 +704,7 @@ __launch_bounds__(kThreads) __global__
         }
       }
     }
-    asm volatile("" : : "v"(acc));  // keeps the loads
+    GUFO_KEEP(acc);  // keeps the loads
   }
   __syncthreads();
   if (threadIdx.x == 0 &&
