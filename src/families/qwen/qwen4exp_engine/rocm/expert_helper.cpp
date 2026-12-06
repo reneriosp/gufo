@@ -845,7 +845,8 @@ bool ExpertHelper::MakePlanImpl(
     hot = static_cast<std::uint32_t>(
         std::min<std::size_t>(c.num_experts, budget / per_expert_all));
   }
-  hot = std::min(hot, c.num_experts);
+  const std::uint32_t skip = std::min(options.skip_per_layer, c.num_experts);
+  hot = std::min(hot, c.num_experts - skip);
   if (hot == 0)
     return Fail(error_msg, "no expert fits the helper's memory");
   plan->hot = hot;
@@ -877,11 +878,12 @@ bool ExpertHelper::MakePlanImpl(
           [&](std::uint32_t a, std::uint32_t b) { return row[a] > row[b]; });
       for (std::uint32_t e = 0; e < c.num_experts; ++e) {
         total_picks += static_cast<double>(row[e]);
-        if (std::find(order.begin(), order.begin() + hot, e) !=
-            order.begin() + hot)
+        if (std::find(order.begin() + skip, order.begin() + skip + hot, e) !=
+            order.begin() + skip + hot)
           covered += static_cast<double>(row[e]);
       }
     }
+    order.erase(order.begin(), order.begin() + skip);
     order.resize(hot);
     std::sort(order.begin(), order.end());
     for (std::uint32_t j = 0; j < hot; ++j)

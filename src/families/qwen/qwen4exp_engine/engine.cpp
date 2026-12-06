@@ -22,6 +22,7 @@
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/qwen4exp_continuation_hooks.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/expert_chain.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/expert_helper.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/expert_helper_cuda.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
@@ -433,17 +434,16 @@ std::shared_ptr<Model> Model::Load(
       helper_options.reserve_bytes = std::uint64_t(std::atoll(v)) << 20;
   }
   // Expert split with an NVIDIA card as the helper (GUFO_EXPERT_CUDA=1, CUDA
-  // plugin): the same hot-set knobs; the card is GUFO_CUDA_DEVICE.
+  // plugin): the same hot-set knobs; the card is GUFO_CUDA_DEVICE. Together
+  // with GUFO_EXPERT_DEVICE both helpers run as a chain on disjoint hot sets
+  // (the HIP helper takes the top-ranked experts, the CUDA card the next
+  // ones); the CUDA card's own knobs are then GUFO_EXPERT_CUDA_COUNT and
+  // GUFO_EXPERT_CUDA_RESERVE_MIB (the unprefixed ones belong to the HIP
+  // helper).
   bool expert_cuda = false;
+  rocm::ExpertHelper::Options cuda_options;
   if (const char* cuda = std::getenv("GUFO_EXPERT_CUDA");
       cuda != nullptr && std::atoi(cuda) != 0) {
-    if (expert_split) {
-      AssignError(error_msg,
-                  "GUFO_EXPERT_CUDA and GUFO_EXPERT_DEVICE are alternatives "
-                  "(the helper is either a second HIP device or an NVIDIA "
-                  "card)");
-      return nullptr;
-    }
     if (split.valid) {
       AssignError(error_msg,
                   "GUFO_EXPERT_CUDA and GUFO_SPLIT_DEVICE are alternatives");
@@ -453,20 +453,33 @@ std::shared_ptr<Model> Model::Load(
         f != nullptr && std::atoi(f) != 0) {
       AssignError(error_msg,
                   "GUFO_EXPERT_FREE=1 is not supported with GUFO_EXPERT_CUDA "
-                  "(the CUDA helper only holds a copy of the hot experts)");
+                  "(the CUDA helper only holds a copy of the hot experts; "
+                  "this includes the GUFO_EXPERT_DEVICE + GUFO_EXPERT_CUDA "
+                  "chain)");
+      return nullptr;
+    }
+    if (const char* a = std::getenv("GUFO_EXPERT_ADAPT");
+        expert_split && a != nullptr && std::atoi(a) != 0) {
+      AssignError(error_msg,
+                  "GUFO_EXPERT_ADAPT=1 is not supported with the "
+                  "GUFO_EXPERT_DEVICE + GUFO_EXPERT_CUDA chain (re-ranking "
+                  "would break the disjoint hot sets)");
       return nullptr;
     }
     expert_cuda = true;
-    helper_options.reserve_bytes = std::uint64_t{1536} << 20;
-    if (const char* v = std::getenv("GUFO_EXPERT_COUNT");
-        v != nullptr && v[0] != '\0')
-      helper_options.hot_per_layer = static_cast<std::uint32_t>(std::atoi(v));
+    cuda_options.reserve_bytes = std::uint64_t{1536} << 20;
+    const char* count_name =
+        expert_split ? "GUFO_EXPERT_CUDA_COUNT" : "GUFO_EXPERT_COUNT";
+    const char* reserve_name = expert_split ? "GUFO_EXPERT_CUDA_RESERVE_MIB"
+                                            : "GUFO_EXPERT_RESERVE_MIB";
+    if (const char* v = std::getenv(count_name); v != nullptr && v[0] != '\0')
+      cuda_options.hot_per_layer = static_cast<std::uint32_t>(std::atoi(v));
     if (const char* v = std::getenv("GUFO_EXPERT_HOT");
         v != nullptr && v[0] != '\0')
-      helper_options.hot_file = v;
-    if (const char* v = std::getenv("GUFO_EXPERT_RESERVE_MIB");
+      cuda_options.hot_file = v;
+    if (const char* v = std::getenv(reserve_name);
         v != nullptr && v[0] != '\0')
-      helper_options.reserve_bytes = std::uint64_t(std::atoll(v)) << 20;
+      cuda_options.reserve_bytes = std::uint64_t(std::atoll(v)) << 20;
   }
   const char* free_env = std::getenv("GUFO_EXPERT_FREE");
   const bool free_main =
@@ -644,6 +657,7 @@ std::shared_ptr<Model> Model::Load(
   // (default: what fits, less GUFO_EXPERT_RESERVE_MIB, default 4096).
   // GUFO_EXPERT_FREE=1 leaves those copies out of the main device altogether
   // (the wide route then serves prefill too).
+  std::unique_ptr<rocm::IExpertHelper> chain_first;  // HIP helper of a chain
   if (expert_split) {
     auto helper = rocm::ExpertHelper::Create(
         *m->device_, helper_options, error_msg,
@@ -652,34 +666,55 @@ std::shared_ptr<Model> Model::Load(
       return nullptr;
     if (free_main && !helper->EnableWide(exec.max_batch, error_msg))
       return nullptr;
-    if (!m->executor_->SetExpertHelper(std::move(helper), error_msg))
-      return nullptr;
-    const rocm::IExpertHelper* h = m->executor_->expert_helper();
-    std::fprintf(stderr,
-                 "expert split: %u hot experts per layer on device %d "
-                 "(%.1f GiB), expected share of picks %.0f%%%s\n",
-                 h->hot_per_layer(), h->device(),
-                 static_cast<double>(h->resident_bytes()) / (1 << 30),
-                 100.0 * h->expected_share(),
-                 free_main ? ", main-device copies freed" : "");
+    const auto log_helper = [&](const rocm::IExpertHelper* h) {
+      std::fprintf(stderr,
+                   "expert split: %u hot experts per layer on device %d "
+                   "(%.1f GiB), expected share of picks %.0f%%%s\n",
+                   h->hot_per_layer(), h->device(),
+                   static_cast<double>(h->resident_bytes()) / (1 << 30),
+                   100.0 * h->expected_share(),
+                   free_main ? ", main-device copies freed" : "");
+    };
+    if (expert_cuda) {
+      log_helper(helper.get());
+      // The CUDA card takes the experts ranked right after these.
+      cuda_options.skip_per_layer = helper->hot_per_layer();
+      chain_first = std::move(helper);
+    } else {
+      if (!m->executor_->SetExpertHelper(std::move(helper), error_msg))
+        return nullptr;
+      log_helper(m->executor_->expert_helper());
+    }
   }
   // CUDA expert helper: hot experts on the NVIDIA card, served from the
   // model's host tensors; the main device keeps the whole model.
   if (expert_cuda) {
     std::string cuda_name;
-    auto helper = rocm::CreateCudaExpertHelper(*m->weights_, helper_options,
+    auto helper = rocm::CreateCudaExpertHelper(*m->weights_, cuda_options,
                                                error_msg, &cuda_name);
     if (!helper)
       return nullptr;
-    if (!m->executor_->SetExpertHelper(std::move(helper), error_msg))
-      return nullptr;
-    const rocm::IExpertHelper* h = m->executor_->expert_helper();
     std::fprintf(stderr,
                  "expert split (CUDA): %u hot experts per layer on %s "
                  "(%.1f GiB), expected share of picks %.0f%%\n",
-                 h->hot_per_layer(), cuda_name.c_str(),
-                 static_cast<double>(h->resident_bytes()) / (1 << 30),
-                 100.0 * h->expected_share());
+                 helper->hot_per_layer(), cuda_name.c_str(),
+                 static_cast<double>(helper->resident_bytes()) / (1 << 30),
+                 100.0 * helper->expected_share());
+    if (chain_first) {
+      std::vector<std::unique_ptr<rocm::IExpertHelper>> helpers;
+      helpers.push_back(std::move(chain_first));
+      helpers.push_back(std::move(helper));
+      helper = std::make_unique<rocm::ChainedExpertHelper>(std::move(helpers));
+    }
+    if (!m->executor_->SetExpertHelper(std::move(helper), error_msg))
+      return nullptr;
+    if (expert_split) {
+      const rocm::IExpertHelper* h = m->executor_->expert_helper();
+      std::fprintf(stderr,
+                   "expert split (chain): %u hot experts per layer over 2 "
+                   "helpers, expected share of picks %.0f%%\n",
+                   h->hot_per_layer(), 100.0 * h->expected_share());
+    }
   }
   return m;
 }

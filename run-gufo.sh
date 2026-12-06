@@ -2,7 +2,7 @@
 # run-gufo.sh - launcher for the Gufo text server (Qwen3.8 Flash-Next Q4_K_XL, MTP drafting) in a container.
 #
 # USAGE
-#   run-gufo.sh [--gpu igpu|r9700|both|split|expert|r9700+cuda|expert-cuda] [--npu|--no-npu] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
+#   run-gufo.sh [--gpu igpu|r9700|both|split|expert|r9700+cuda|expert-cuda|expert+cuda] [--npu|--no-npu] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
 #
 #   The old form `run-gufo.sh [--npu] [context] [sessions]` still works (the context default is unchanged; sessions now default to 3).
 #   Every setting is an environment variable with the default shown below; a variable that is unset is simply
@@ -68,6 +68,10 @@
 #           free. expert-cuda sets GUFO_EXPERT_CUDA=1 (only the iGPU is visible to HIP; EXPERT_HOT, EXPERT_COUNT, EXPERT_RESERVE_MIB,
 #           EXPERT_DECODE_STATS work as for `expert`; EXPERT_FREE is not supported; the plugin libgufo_cuda.so must sit next to the
 #           gufo binary, a GUFO_ENABLE_CUDA=ON build puts it there). r9700+cuda still appends `--cuda-mode <name>`: its server side is NOT implemented yet.
+#   expert+cuda   EXPERIMENTAL: `expert` and `expert-cuda` at once, one chain of two helpers on disjoint hot sets: the R9700 holds the top-ranked
+#           experts (exactly as `expert`), the NVIDIA card the next-ranked ones, the iGPU computes the rest. Sets GUFO_EXPERT_DEVICE=1 and
+#           GUFO_EXPERT_CUDA=1 plus the CUDA device nodes/libcuda like expert-cuda. EXPERT_COUNT / EXPERT_RESERVE_MIB size the R9700's set;
+#           EXPERT_CUDA_COUNT / EXPERT_CUDA_RESERVE_MIB (GUFO_EXPERT_CUDA_*) size the NVIDIA card's. EXPERT_FREE and GUFO_EXPERT_ADAPT are refused.
 #   DRY_RUN=1 (any mode) prints the final `podman run` command, one argument per line, and exits without running anything.
 #   The HIP device of each card is looked up by its KFD gfx_target_version (gfx1151 = 110501, gfx1201 = 120001),
 #   never by position, because adding a card renumbers the others.
@@ -250,16 +254,18 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-case "$GPU" in igpu|r9700|both|split|expert|r9700+cuda|expert-cuda) ;; *) echo "bad --gpu: '$GPU' (igpu, r9700, both, split, expert, r9700+cuda or expert-cuda)" >&2; exit 2 ;; esac
+case "$GPU" in igpu|r9700|both|split|expert|r9700+cuda|expert-cuda|expert+cuda) ;; *) echo "bad --gpu: '$GPU' (igpu, r9700, both, split, expert, r9700+cuda, expert-cuda or expert+cuda)" >&2; exit 2 ;; esac
 # CUDA modes (experimental, see GPU SELECTION): the AMD side is the plain r9700 or expert server, CUDA_MODE adds the NVIDIA card.
 # CUDA_MODE is exported so the re-run as RUN_AS keeps it.
 CUDA_MODE=${CUDA_MODE:-}
 case "$GPU" in
   r9700+cuda) CUDA_MODE=r9700+cuda; GPU=r9700; ;;
   expert-cuda) CUDA_MODE=expert-cuda; GPU=igpu ;;
+  expert+cuda) CUDA_MODE=expert+cuda; GPU=expert ;;   # becomes igpu + EXPERT_GPU=r9700 below
 esac
 export CUDA_MODE
-[ "$CUDA_MODE" = expert-cuda ] && [ "${MODEL_FAMILY:-}" = qwen4 ] && { echo "--gpu expert-cuda: the expert helper is for Flash-Next only" >&2; exit 2; }
+case "$CUDA_MODE" in expert-cuda|expert+cuda) [ "${MODEL_FAMILY:-}" = qwen4 ] && { echo "--gpu $CUDA_MODE: the expert helper is for Flash-Next only" >&2; exit 2; } ;; esac
+[ "$CUDA_MODE" = expert+cuda ] && [ -n "${EXPERT_FREE:-}" ] && [ "$EXPERT_FREE" != 0 ] && { echo "--gpu expert+cuda: EXPERT_FREE is not supported with two helpers" >&2; exit 2; }
 # DRY_RUN=1: no NPU power handling and no root re-run, the command is only printed (see below)
 [ -n "${DRY_RUN:-}" ] && NPU_POWER_DONE=${NPU_POWER_DONE:-1}
 APP_DIR_FOR_QWEN4=$(dirname "$(readlink -f "$0")")
@@ -540,6 +546,7 @@ if [ -n "$GPU_DEVICE" ] && [ "$GPU_DEVICE" != all ]; then
   elif [ -n "$EXPERT_GPU" ]; then
     expert_idx=$(hip_index_of 120001) || { echo "--gpu expert: no R9700 found" >&2; exit 1; }
     set -- "$@" -e "HIP_VISIBLE_DEVICES=$GPU_DEVICE,$expert_idx" -e GUFO_EXPERT_DEVICE=1
+    [ "$CUDA_MODE" = expert+cuda ] && set -- "$@" -e GUFO_EXPERT_CUDA=1
     EXPERT_HOT=${EXPERT_HOT:-$(cd "$(dirname "$0")" && pwd)/tools/expert-hot/qwen38-flash-next.txt}
     if [ -f "$EXPERT_HOT" ]; then
       set -- "$@" -v "$EXPERT_HOT":/expert-hot.txt:ro,Z -e GUFO_EXPERT_HOT=/expert-hot.txt
@@ -553,8 +560,13 @@ if [ -n "$GPU_DEVICE" ] && [ "$GPU_DEVICE" != all ]; then
     [ -n "${EXPERT_FREE:-}" ] && set -- "$@" -e "GUFO_EXPERT_FREE=$EXPERT_FREE"
     [ -n "${EXPERT_COUNT:-}" ] && set -- "$@" -e "GUFO_EXPERT_COUNT=$EXPERT_COUNT"
     [ -n "${EXPERT_RESERVE_MIB:-}" ] && set -- "$@" -e "GUFO_EXPERT_RESERVE_MIB=$EXPERT_RESERVE_MIB"
+    if [ "$CUDA_MODE" = expert+cuda ]; then
+      [ -n "${EXPERT_CUDA_COUNT:-}" ] && set -- "$@" -e "GUFO_EXPERT_CUDA_COUNT=$EXPERT_CUDA_COUNT"
+      [ -n "${EXPERT_CUDA_RESERVE_MIB:-}" ] && set -- "$@" -e "GUFO_EXPERT_CUDA_RESERVE_MIB=$EXPERT_CUDA_RESERVE_MIB"
+    fi
     [ "${VISION_GPU:-same}" = r9700 ] && echo "note: VISION_GPU=r9700 ignored with --gpu expert (the R9700 holds experts)" >&2
     echo "GPU: whole model on the iGPU (HIP device $GPU_DEVICE), hot experts on the R9700 (HIP device $expert_idx)" >&2
+    [ "$CUDA_MODE" = expert+cuda ] && echo "GPU: plus the next-ranked experts on the NVIDIA card (CUDA plugin), a chain of two helpers" >&2
   elif [ "${VISION_GPU:-same}" = r9700 ] && [ "$GPU" = igpu ]; then
     vision_idx=$(hip_index_of 120001) || { echo "VISION_GPU=r9700: no R9700 found" >&2; exit 1; }
     set -- "$@" -e "HIP_VISIBLE_DEVICES=$GPU_DEVICE,$vision_idx" -e GUFO_VISION_DEVICE=1
@@ -591,7 +603,7 @@ if [ -n "$CUDA_MODE" ]; then
   done
   set -- "$@" -v "$cuda_lib":/usr/lib/x86_64-linux-gnu/libcuda.so.1:ro -e "GUFO_CUDA_DEVICE=$cuda_pci" -e CUDA_DEVICE_ORDER=PCI_BUS_ID
   echo "CUDA: $CUDA_MODE on NVIDIA GPU $cuda_pci ($cuda_free MiB free, driver $cuda_drv), libcuda $cuda_lib" >&2
-  [ "$CUDA_MODE" = expert-cuda ] || echo "note: the server side of --gpu $CUDA_MODE is not implemented yet: the server will not understand --cuda-mode $CUDA_MODE" >&2
+  [ "$CUDA_MODE" = expert-cuda ] || [ "$CUDA_MODE" = expert+cuda ] || echo "note: the server side of --gpu $CUDA_MODE is not implemented yet: the server will not understand --cuda-mode $CUDA_MODE" >&2
 fi
 if [ $DETACH = 1 ]; then set -- "$@" -d; else set -- "$@" --rm; fi
 for v in GUFO_STATE_HOST_MIB GUFO_STATE_DEVICE_RESERVE_MIB; do eval "x=\${$v:-}"; [ -n "$x" ] && set -- "$@" -e "$v=$x"; done
@@ -662,7 +674,7 @@ if [ $PREEMPT = 1 ]; then
   set -- "$@" --paged-kv-preempt on
   [ $PARTIAL = 1 ] && set -- "$@" --paged-kv-preempt-partial on
 fi
-[ -n "$CUDA_MODE" ] && [ "$CUDA_MODE" != expert-cuda ] && set -- "$@" --cuda-mode "$CUDA_MODE"
+[ -n "$CUDA_MODE" ] && [ "$CUDA_MODE" != expert-cuda ] && [ "$CUDA_MODE" != expert+cuda ] && set -- "$@" --cuda-mode "$CUDA_MODE"
 # shellcheck disable=SC2086
 [ -n "${EXTRA_ARGS:-}" ] && set -- "$@" $EXTRA_ARGS
 

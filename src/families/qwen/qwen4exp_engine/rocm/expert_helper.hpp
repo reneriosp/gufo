@@ -47,6 +47,11 @@ public:
     /// experts; without one the lowest expert ids are taken.
     std::string hot_file;
     std::uint64_t reserve_bytes{std::uint64_t{4} << 30};
+    /// Planner only (MakePlan / MakePlanForBudget): leave out each layer's
+    /// `skip_per_layer` top-ranked experts (the ones an earlier helper in a
+    /// chain holds) and take the next `hot_per_layer` by the same ranking.
+    /// 0 = plain top-ranked sets (single helper; plans unchanged).
+    std::uint32_t skip_per_layer{0};
   };
 
   /// Copies the hot experts of every layer of `model` (resident on the
