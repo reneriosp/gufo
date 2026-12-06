@@ -114,7 +114,9 @@
         "deepseek4/off",
         "deepseek4/dspark",
         "inkling-2-mini/off",
-        "inkling-2-mini/dflash2"
+        "inkling-2-mini/dflash2",
+        "qwen4-35b-a3b-q4/off",
+        "qwen4-35b-a3b-q4/mtp"
       ],
       "affects": [
         "*"
@@ -142,7 +144,9 @@
         "deepseek4/off",
         "deepseek4/dspark",
         "inkling-2-mini/off",
-        "inkling-2-mini/dflash2"
+        "inkling-2-mini/dflash2",
+        "qwen4-35b-a3b-q4/off",
+        "qwen4-35b-a3b-q4/mtp"
       ],
       "affects": [
         "*"
@@ -173,7 +177,9 @@
         "deepseek4/off",
         "deepseek4/dspark",
         "inkling-2-mini/off",
-        "inkling-2-mini/dflash2"
+        "inkling-2-mini/dflash2",
+        "qwen4-35b-a3b-q4/off",
+        "qwen4-35b-a3b-q4/mtp"
       ],
       "affects": [
         "*"
@@ -197,7 +203,9 @@
         "qwen27-q8/off",
         "qwen27-q8/dflash2",
         "flash-next-q4/off",
-        "flash-next-q4/dflash2"
+        "flash-next-q4/dflash2",
+        "qwen4-35b-a3b-q4/off",
+        "qwen4-35b-a3b-q4/mtp"
       ],
       "affects": [
         "*"
@@ -219,7 +227,9 @@
         "qwen27-q8/off",
         "qwen27-q8/dflash2",
         "flash-next-q4/off",
-        "flash-next-q4/dflash2"
+        "flash-next-q4/dflash2",
+        "qwen4-35b-a3b-q4/off",
+        "qwen4-35b-a3b-q4/mtp"
       ],
       "affects": [
         "vision"
@@ -246,7 +256,9 @@
         "deepseek4/off",
         "deepseek4/dspark",
         "inkling-2-mini/off",
-        "inkling-2-mini/dflash2"
+        "inkling-2-mini/dflash2",
+        "qwen4-35b-a3b-q4/off",
+        "qwen4-35b-a3b-q4/mtp"
       ],
       "affects": [
         "continuation"
@@ -271,7 +283,9 @@
         "deepseek4/off",
         "deepseek4/dspark",
         "inkling-2-mini/off",
-        "inkling-2-mini/dflash2"
+        "inkling-2-mini/dflash2",
+        "qwen4-35b-a3b-q4/off",
+        "qwen4-35b-a3b-q4/mtp"
       ],
       "affects": [
         "structured",
@@ -299,7 +313,9 @@
         "deepseek4/off",
         "deepseek4/dspark",
         "inkling-2-mini/off",
-        "inkling-2-mini/dflash2"
+        "inkling-2-mini/dflash2",
+        "qwen4-35b-a3b-q4/off",
+        "qwen4-35b-a3b-q4/mtp"
       ],
       "affects": [
         "sampling"
@@ -325,7 +341,9 @@
         "deepseek4/off",
         "deepseek4/dspark",
         "inkling-2-mini/off",
-        "inkling-2-mini/dflash2"
+        "inkling-2-mini/dflash2",
+        "qwen4-35b-a3b-q4/off",
+        "qwen4-35b-a3b-q4/mtp"
       ],
       "affects": [
         "framing",
@@ -368,7 +386,9 @@
       "deepseek4/off",
       "deepseek4/dspark",
       "inkling-2-mini/off",
-      "inkling-2-mini/dflash2"
+      "inkling-2-mini/dflash2",
+      "qwen4-35b-a3b-q4/off",
+      "qwen4-35b-a3b-q4/mtp"
     ],
     "affects": [
       "*"

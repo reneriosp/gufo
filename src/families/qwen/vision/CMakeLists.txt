@@ -22,5 +22,5 @@ if (ENGINE_ENABLE_HIP)
     ${ROCPRIM_INCLUDE_DIR})
   # encoder.hip reaches the shared GEMM launcher, which only exists with HIP;
   # the manifest declares the dependency because the include graph does.
-  target_link_libraries(gufo_qwen_vision PUBLIC gufo_qwen_kernels)
+  target_link_libraries(gufo_qwen_vision PUBLIC gufo_qwen_kernels gufo_logging)
 endif()

@@ -19,7 +19,7 @@
 #include <thread>
 #include <vector>
 
-#include "qfn_mmq.h"
+#include "qwen4exp_mmq.h"
 
 namespace {
 constexpr int kExperts = 512, kUsed = 10, kHidden = 2560, kFf = 640, kRows = 8;
@@ -36,7 +36,7 @@ struct Dev {
     id = device;
     experts = n_experts;
     CK(hipSetDevice(id));
-    if (qfn_mmq_init(id) != 0) { std::printf("mmq init failed\n"); std::exit(1); }
+    if (qwen4exp_mmq_init(id) != 0) { std::printf("mmq init failed\n"); std::exit(1); }
     CK(hipStreamCreate(&stream));
     const std::size_t g = std::size_t{n_experts} * kFf * (kHidden / 256) * 144 + 4096;
     const std::size_t d = std::size_t{n_experts} * kHidden * (kFf / 32) * 24 + 4096;
@@ -60,8 +60,8 @@ struct Dev {
   }
   // The routed experts of `tokens` rows with `used` picks each (ids on the device).
   void Layer(int tokens, int used) const {
-    if (qfn_mmq_moe_gated_vec(static_cast<int>(12) /*Q4_K*/, gate, up, x, ids, gout, kFf, kHidden, tokens, experts, used, stream) != 0 ||
-        qfn_mmq_moe_vec(static_cast<int>(7) /*Q5_1*/, down, gout, ids, dout, kHidden, kFf, tokens * used, experts, 1, stream) != 0) {
+    if (qwen4exp_mmq_moe_gated_vec(static_cast<int>(12) /*Q4_K*/, gate, up, x, ids, gout, kFf, kHidden, tokens, experts, used, stream) != 0 ||
+        qwen4exp_mmq_moe_vec(static_cast<int>(7) /*Q5_1*/, down, gout, ids, dout, kHidden, kFf, tokens * used, experts, 1, stream) != 0) {
       std::printf("kernel call failed\n"); std::exit(1);
     }
   }

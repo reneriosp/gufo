@@ -6,10 +6,10 @@
 #include <stdexcept>
 #include <string>
 
-#include "src/models/qwen38_flash_next/kernels/rocm/npu_xrt_runtime.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/npu_xrt_runtime.hpp"
 
 namespace {
-using namespace gufo::models::qwen38_flash_next::rocm::npu_platform;
+using namespace gufo::models::qwen4exp::rocm::npu_platform;
 
 class FakeRuntime final : public detail::RuntimeOperations {
 public:

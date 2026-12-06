@@ -1,8 +1,9 @@
 // The abliteration adapter is applied as a projection of one direction out of
-// each adapted block output (src/models/qwen38_flash_next/abliteration.hpp).
+// each adapted block output (src/families/qwen/qwen4exp_engine/abliteration.hpp).
 // These checks cover the arithmetic that equivalence rests on, on small
 // synthetic matrices: no model weights or GPU needed.
-#include "src/models/qwen38_flash_next/abliteration.hpp"
+#include "src/models/qwen38_flash_next/traits.hpp"
+#include "src/families/qwen/qwen4exp_engine/abliteration.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -12,9 +13,9 @@
 #include <stdexcept>
 #include <vector>
 
-#include "src/models/qwen38_flash_next/continuation_identity.hpp"
+#include "src/families/qwen/qwen4exp_engine/continuation_identity.hpp"
 
-namespace qfn = gufo::models::qwen38_flash_next;
+namespace qfn = gufo::models::qwen4exp;
 
 namespace {
 
@@ -115,14 +116,14 @@ void LoraEqualsProjection() {
 
 void CacheIdentity() {
   const std::string artifact(64, 'a'), draft(64, 'b');
-  const auto plain = qfn::QwenFlashNextCompatibilityIdentity(
-      artifact, draft, true, 4096, 4, 1, "absolute-v1");
-  const auto with = qfn::QwenFlashNextCompatibilityIdentity(
-      artifact, draft, true, 4096, 4, 1, "absolute-v1",
+  const auto plain = qfn::Qwen4expCompatibilityIdentity(
+      gufo::models::qwen38_flash_next::Traits(), artifact, draft, true, 4096, 4, 1, "absolute-v1");
+  const auto with = qfn::Qwen4expCompatibilityIdentity(
+      gufo::models::qwen38_flash_next::Traits(), artifact, draft, true, 4096, 4, 1, "absolute-v1",
       gufo::ext::kGgufIdentityScheme, gufo::ext::kGgufIdentityScheme,
       "abliterate-v1:" + std::string(64, 'c') + ":scale=1.000000");
-  const auto other = qfn::QwenFlashNextCompatibilityIdentity(
-      artifact, draft, true, 4096, 4, 1, "absolute-v1",
+  const auto other = qfn::Qwen4expCompatibilityIdentity(
+      gufo::models::qwen38_flash_next::Traits(), artifact, draft, true, 4096, 4, 1, "absolute-v1",
       gufo::ext::kGgufIdentityScheme, gufo::ext::kGgufIdentityScheme,
       "abliterate-v1:" + std::string(64, 'd') + ":scale=1.000000");
   const std::string p(plain.begin(), plain.end()), w(with.begin(), with.end());
