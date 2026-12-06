@@ -2,7 +2,7 @@
 # run-gufo.sh - launcher for the Gufo text server (Qwen3.8 Flash-Next Q4_K_XL, MTP drafting) in a container.
 #
 # USAGE
-#   run-gufo.sh [--gpu igpu|r9700|both|split|expert|r9700+cuda|expert-cuda|expert+cuda] [--npu|--no-npu] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
+#   run-gufo.sh [--gpu igpu|r9700|both|split|expert] [--helper-gpu r9700|cuda|r9700,cuda] [--stage-gpu cuda] [--npu|--no-npu] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
 #
 #   The old form `run-gufo.sh [--npu] [context] [sessions]` still works (the context default is unchanged; sessions now default to 3).
 #   Every setting is an environment variable with the default shown below; a variable that is unset is simply
@@ -60,18 +60,17 @@
 #           experts; default tools/expert-hot/qwen38-flash-next.txt: decode picks over 46 varied prompts, thinking on and off), EXPERT_DECODE_STATS=<file> (the server rewrites it
 #           with how often each expert was picked in decode passes: the same format, to use as EXPERT_HOT; its log
 #           line "[expert-split] ... hot experts took N% of decode picks" shows how well the hot sets fit the workload).
-#   r9700+cuda, expert-cuda   EXPERIMENTAL: also use the NVIDIA RTX 50 card (CUDA plugin, docs/internal/cuda-backend-plan.md). r9700+cuda is
-#           the R9700 server (name gufo-r9700-cuda, port 8081) with a CUDA layer stage; expert-cuda is the iGPU server with a CUDA expert
-#           helper (Flash-Next only). The launcher passes the /dev/nvidia* nodes, a read-only bind of the host's libcuda
-#           (LIBCUDA=<file> overrides the lookup), GUFO_CUDA_DEVICE=<PCI address from nvidia-smi> (CUDA_PCI=<address> picks
-#           the card) and CUDA_DEVICE_ORDER=PCI_BUS_ID, refuses when nvidia-smi or the card is missing or it has under 4 GiB
-#           free. expert-cuda sets GUFO_EXPERT_CUDA=1 (only the iGPU is visible to HIP; EXPERT_HOT, EXPERT_COUNT, EXPERT_RESERVE_MIB,
-#           EXPERT_DECODE_STATS work as for `expert`; EXPERT_FREE is not supported; the plugin libgufo_cuda.so must sit next to the
-#           gufo binary, a GUFO_ENABLE_CUDA=ON build puts it there). r9700+cuda still appends `--cuda-mode <name>`: its server side is NOT implemented yet.
-#   expert+cuda   EXPERIMENTAL: `expert` and `expert-cuda` at once, one chain of two helpers on disjoint hot sets: the R9700 holds the top-ranked
-#           experts (exactly as `expert`), the NVIDIA card the next-ranked ones, the iGPU computes the rest. Sets GUFO_EXPERT_DEVICE=1 and
-#           GUFO_EXPERT_CUDA=1 plus the CUDA device nodes/libcuda like expert-cuda. EXPERT_COUNT / EXPERT_RESERVE_MIB size the R9700's set;
-#           EXPERT_CUDA_COUNT / EXPERT_CUDA_RESERVE_MIB (GUFO_EXPERT_CUDA_*) size the NVIDIA card's. EXPERT_FREE and GUFO_EXPERT_ADAPT are refused.
+#   --helper-gpu LIST   (with --gpu expert; EXPERIMENTAL for cuda) which GPUs hold the hot experts: r9700 (default, as before), cuda (the NVIDIA
+#           RTX 50 card through the CUDA plugin, docs/internal/cuda-backend-plan.md; the iGPU server then has only the NVIDIA card as helper),
+#           or r9700,cuda (both, one chain of two helpers on disjoint hot sets: the R9700 holds the top-ranked experts exactly as before, the NVIDIA
+#           card the next-ranked ones, the iGPU computes the rest). Flash-Next only. With cuda the launcher passes the /dev/nvidia* nodes, a
+#           read-only bind of the host's libcuda (LIBCUDA=<file> overrides the lookup), GUFO_CUDA_DEVICE=<PCI address from nvidia-smi> (CUDA_PCI=<address>
+#           picks the card) and CUDA_DEVICE_ORDER=PCI_BUS_ID, and refuses when nvidia-smi or the card is missing or it has under 4 GiB free. It sets
+#           GUFO_EXPERT_CUDA=1 (EXPERT_HOT, EXPERT_COUNT, EXPERT_RESERVE_MIB, EXPERT_DECODE_STATS work as for `expert`; with r9700,cuda EXPERT_COUNT /
+#           EXPERT_RESERVE_MIB size the R9700's set and EXPERT_CUDA_COUNT / EXPERT_CUDA_RESERVE_MIB (GUFO_EXPERT_CUDA_*) the NVIDIA card's; EXPERT_FREE
+#           and GUFO_EXPERT_ADAPT are refused). The plugin libgufo_cuda.so must sit next to the gufo binary (a GUFO_ENABLE_CUDA=ON build puts it there).
+#   --stage-gpu cuda    (with --gpu r9700; EXPERIMENTAL) a CUDA layer stage next to the R9700 (container gufo-r9700-cuda, port 8081). The launcher
+#           side is done (same device handling as above); the server side is NOT implemented yet: it appends `--cuda-mode r9700+cuda`.
 #   DRY_RUN=1 (any mode) prints the final `podman run` command, one argument per line, and exits without running anything.
 #   The HIP device of each card is looked up by its KFD gfx_target_version (gfx1151 = 110501, gfx1201 = 120001),
 #   never by position, because adding a card renumbers the others.
@@ -237,6 +236,10 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --gpu) shift; GPU=${1:-} ;;
     --gpu=*) GPU=${1#--gpu=} ;;
+    --helper-gpu) shift; HELPER_GPU=${1:-} ;;
+    --helper-gpu=*) HELPER_GPU=${1#--helper-gpu=} ;;
+    --stage-gpu) shift; STAGE_GPU=${1:-} ;;
+    --stage-gpu=*) STAGE_GPU=${1#--stage-gpu=} ;;
     --model) shift; MODEL_FAMILY=${1:-} ;;
     --model=*) MODEL_FAMILY=${1#--model=} ;;
     --detach|-d) DETACH=1 ;;
@@ -254,18 +257,32 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-case "$GPU" in igpu|r9700|both|split|expert|r9700+cuda|expert-cuda|expert+cuda) ;; *) echo "bad --gpu: '$GPU' (igpu, r9700, both, split, expert, r9700+cuda, expert-cuda or expert+cuda)" >&2; exit 2 ;; esac
-# CUDA modes (experimental, see GPU SELECTION): the AMD side is the plain r9700 or expert server, CUDA_MODE adds the NVIDIA card.
-# CUDA_MODE is exported so the re-run as RUN_AS keeps it.
+case "$GPU" in igpu|r9700|both|split|expert) ;; *) echo "bad --gpu: '$GPU' (igpu, r9700, both, split or expert)" >&2; exit 2 ;; esac
+# The NVIDIA card (experimental, CUDA plugin, docs/internal/cuda-backend-plan.md) is chosen with a GPU parameter of the mode, not a mode name:
+#   --gpu expert --helper-gpu LIST   LIST = r9700 (default), cuda, or r9700,cuda (both, as a chain on disjoint hot sets)
+#   --gpu r9700  --stage-gpu cuda    a CUDA layer stage next to the R9700 (server side not implemented yet)
+# CUDA_MODE is the internal result; it is exported so the re-run as RUN_AS keeps it (that re-run passes no --helper-gpu).
 CUDA_MODE=${CUDA_MODE:-}
-case "$GPU" in
-  r9700+cuda) CUDA_MODE=r9700+cuda; GPU=r9700; ;;
-  expert-cuda) CUDA_MODE=expert-cuda; GPU=igpu ;;
-  expert+cuda) CUDA_MODE=expert+cuda; GPU=expert ;;   # becomes igpu + EXPERT_GPU=r9700 below
-esac
+HELPER_GPU=${HELPER_GPU:-}; STAGE_GPU=${STAGE_GPU:-}
+if [ -n "$HELPER_GPU" ]; then
+  [ "$GPU" = expert ] || { echo "--helper-gpu needs --gpu expert" >&2; exit 2; }
+  h_r9700=0; h_cuda=0
+  for h in $(printf '%s' "$HELPER_GPU" | tr ',' ' '); do
+    case "$h" in r9700) h_r9700=1 ;; cuda) h_cuda=1 ;; *) echo "bad --helper-gpu entry: '$h' (r9700 or cuda, comma separated)" >&2; exit 2 ;; esac
+  done
+  [ $h_r9700 = 0 ] && [ $h_cuda = 0 ] && { echo "--helper-gpu needs at least one of r9700, cuda" >&2; exit 2; }
+  if [ $h_cuda = 1 ] && [ $h_r9700 = 1 ]; then CUDA_MODE=expert+cuda          # GPU stays expert: becomes igpu + EXPERT_GPU=r9700 below
+  elif [ $h_cuda = 1 ]; then CUDA_MODE=expert-cuda; GPU=igpu                   # the iGPU server with only the NVIDIA card as helper
+  fi
+fi
+if [ -n "$STAGE_GPU" ]; then
+  [ "$GPU" = r9700 ] || { echo "--stage-gpu needs --gpu r9700" >&2; exit 2; }
+  [ "$STAGE_GPU" = cuda ] || { echo "bad --stage-gpu: '$STAGE_GPU' (cuda)" >&2; exit 2; }
+  CUDA_MODE=r9700+cuda
+fi
 export CUDA_MODE
-case "$CUDA_MODE" in expert-cuda|expert+cuda) [ "${MODEL_FAMILY:-}" = qwen4 ] && { echo "--gpu $CUDA_MODE: the expert helper is for Flash-Next only" >&2; exit 2; } ;; esac
-[ "$CUDA_MODE" = expert+cuda ] && [ -n "${EXPERT_FREE:-}" ] && [ "$EXPERT_FREE" != 0 ] && { echo "--gpu expert+cuda: EXPERT_FREE is not supported with two helpers" >&2; exit 2; }
+case "$CUDA_MODE" in expert-cuda|expert+cuda) [ "${MODEL_FAMILY:-}" = qwen4 ] && { echo "NVIDIA GPU ($CUDA_MODE): the expert helper (--helper-gpu) is for Flash-Next only" >&2; exit 2; } ;; esac
+[ "$CUDA_MODE" = expert+cuda ] && [ -n "${EXPERT_FREE:-}" ] && [ "$EXPERT_FREE" != 0 ] && { echo "--helper-gpu r9700,cuda: EXPERT_FREE is not supported with two helpers" >&2; exit 2; }
 # DRY_RUN=1: no NPU power handling and no root re-run, the command is only printed (see below)
 [ -n "${DRY_RUN:-}" ] && NPU_POWER_DONE=${NPU_POWER_DONE:-1}
 APP_DIR_FOR_QWEN4=$(dirname "$(readlink -f "$0")")
@@ -537,11 +554,11 @@ if [ -n "$GPU_DEVICE" ] && [ "$GPU_DEVICE" != all ]; then
       [ -e "$EXPERT_DECODE_STATS" ] || : > "$EXPERT_DECODE_STATS"
       set -- "$@" -v "$EXPERT_DECODE_STATS":/expert-decode-stats.txt:Z -e GUFO_EXPERT_DECODE_STATS=/expert-decode-stats.txt
     fi
-    [ -n "${EXPERT_FREE:-}" ] && echo "note: EXPERT_FREE is not supported with --gpu expert-cuda (the server will refuse GUFO_EXPERT_FREE=1)" >&2
+    [ -n "${EXPERT_FREE:-}" ] && echo "note: EXPERT_FREE is not supported with --helper-gpu cuda (the server will refuse GUFO_EXPERT_FREE=1)" >&2
     [ -n "${EXPERT_FREE:-}" ] && set -- "$@" -e "GUFO_EXPERT_FREE=$EXPERT_FREE"
     [ -n "${EXPERT_COUNT:-}" ] && set -- "$@" -e "GUFO_EXPERT_COUNT=$EXPERT_COUNT"
     [ -n "${EXPERT_RESERVE_MIB:-}" ] && set -- "$@" -e "GUFO_EXPERT_RESERVE_MIB=$EXPERT_RESERVE_MIB"
-    [ "${VISION_GPU:-same}" = r9700 ] && echo "note: VISION_GPU=r9700 ignored with --gpu expert-cuda" >&2
+    [ "${VISION_GPU:-same}" = r9700 ] && echo "note: VISION_GPU=r9700 ignored with --helper-gpu cuda" >&2
     echo "GPU: whole model on the iGPU (HIP device $GPU_DEVICE), hot experts on the NVIDIA card (CUDA plugin)" >&2
   elif [ -n "$EXPERT_GPU" ]; then
     expert_idx=$(hip_index_of 120001) || { echo "--gpu expert: no R9700 found" >&2; exit 1; }
@@ -583,27 +600,27 @@ if [ $NPU = 1 ]; then
 fi
 # CUDA modes: the NVIDIA card and the host's libcuda go into the container (nothing is installed; the plugin dlopens libcuda.so.1)
 if [ -n "$CUDA_MODE" ]; then
-  command -v nvidia-smi >/dev/null 2>&1 || { echo "--gpu $CUDA_MODE: nvidia-smi not found (NVIDIA driver not installed?)" >&2; exit 1; }
+  command -v nvidia-smi >/dev/null 2>&1 || { echo "NVIDIA GPU ($CUDA_MODE): nvidia-smi not found (NVIDIA driver not installed?)" >&2; exit 1; }
   cuda_row=$(nvidia-smi --query-gpu=pci.bus_id,memory.free,driver_version --format=csv,noheader,nounits 2>/dev/null | { if [ -n "${CUDA_PCI:-}" ]; then grep -i -- "${CUDA_PCI#0000}" || true; else head -1; fi; } | head -1)
-  [ -n "$cuda_row" ] || { echo "--gpu $CUDA_MODE: no NVIDIA GPU found by nvidia-smi${CUDA_PCI:+ at $CUDA_PCI}" >&2; exit 1; }
+  [ -n "$cuda_row" ] || { echo "NVIDIA GPU ($CUDA_MODE): no NVIDIA GPU found by nvidia-smi${CUDA_PCI:+ at $CUDA_PCI}" >&2; exit 1; }
   cuda_pci=$(echo "$cuda_row" | awk -F', *' '{print $1}'); cuda_free=$(echo "$cuda_row" | awk -F', *' '{print $2}'); cuda_drv=$(echo "$cuda_row" | awk -F', *' '{print $3}')
   case "$cuda_pci" in ????????:*) cuda_pci=${cuda_pci#????} ;; esac   # nvidia-smi: 00000000:03:00.0 -> 0000:03:00.0
   cuda_pci=$(echo "$cuda_pci" | tr 'A-F' 'a-f')
-  case "$cuda_free" in ''|*[!0-9]*) echo "--gpu $CUDA_MODE: cannot read the free memory of $cuda_pci (got '$cuda_free')" >&2; exit 1 ;; esac
-  [ "$cuda_free" -ge 4096 ] || { echo "--gpu $CUDA_MODE: the NVIDIA GPU $cuda_pci has only $cuda_free MiB free (need at least 4096); stop whatever uses it" >&2; exit 1; }
+  case "$cuda_free" in ''|*[!0-9]*) echo "NVIDIA GPU ($CUDA_MODE): cannot read the free memory of $cuda_pci (got '$cuda_free')" >&2; exit 1 ;; esac
+  [ "$cuda_free" -ge 4096 ] || { echo "NVIDIA GPU ($CUDA_MODE): the NVIDIA GPU $cuda_pci has only $cuda_free MiB free (need at least 4096); stop whatever uses it" >&2; exit 1; }
   cuda_lib=${LIBCUDA:-}
   if [ -z "$cuda_lib" ]; then
     [ -e "/usr/lib/x86_64-linux-gnu/libcuda.so.$cuda_drv" ] && cuda_lib=/usr/lib/x86_64-linux-gnu/libcuda.so.$cuda_drv
     [ -n "$cuda_lib" ] || cuda_lib=$(ls /usr/lib/x86_64-linux-gnu/libcuda.so.*.* 2>/dev/null | head -1)
   fi
-  [ -n "$cuda_lib" ] && [ -e "$cuda_lib" ] || { echo "--gpu $CUDA_MODE: no host libcuda.so.<driver> found under /usr/lib/x86_64-linux-gnu (set LIBCUDA=<file>)" >&2; exit 1; }
+  [ -n "$cuda_lib" ] && [ -e "$cuda_lib" ] || { echo "NVIDIA GPU ($CUDA_MODE): no host libcuda.so.<driver> found under /usr/lib/x86_64-linux-gnu (set LIBCUDA=<file>)" >&2; exit 1; }
   cuda_lib=$(readlink -f "$cuda_lib")
   for n in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools; do
     [ -e "$n" ] && set -- "$@" --device "$n"
   done
   set -- "$@" -v "$cuda_lib":/usr/lib/x86_64-linux-gnu/libcuda.so.1:ro -e "GUFO_CUDA_DEVICE=$cuda_pci" -e CUDA_DEVICE_ORDER=PCI_BUS_ID
   echo "CUDA: $CUDA_MODE on NVIDIA GPU $cuda_pci ($cuda_free MiB free, driver $cuda_drv), libcuda $cuda_lib" >&2
-  [ "$CUDA_MODE" = expert-cuda ] || [ "$CUDA_MODE" = expert+cuda ] || echo "note: the server side of --gpu $CUDA_MODE is not implemented yet: the server will not understand --cuda-mode $CUDA_MODE" >&2
+  [ "$CUDA_MODE" = expert-cuda ] || [ "$CUDA_MODE" = expert+cuda ] || echo "note: the server side of --stage-gpu cuda is not implemented yet: the server will not understand --cuda-mode $CUDA_MODE" >&2
 fi
 if [ $DETACH = 1 ]; then set -- "$@" -d; else set -- "$@" --rm; fi
 for v in GUFO_STATE_HOST_MIB GUFO_STATE_DEVICE_RESERVE_MIB; do eval "x=\${$v:-}"; [ -n "$x" ] && set -- "$@" -e "$v=$x"; done

@@ -171,7 +171,7 @@ Code
 - E-V5 Soak: 1 h of mixed requests with random aborts and one injected CUDA fault (kill via `cudaDeviceReset` in a test hook) -> server stays responsive; memory (host and device) does not leak (compare `nvidia-smi`/`mem_info` before/after).
 - E-V6 Negative tests: no GPU, wrong driver, full VRAM (another process holds 15 GiB), host memory pressure, plugin missing, ABI mismatch; every mode that does not use CUDA must be unaffected (run the existing smoke on ROCm-only builds with `GUFO_ENABLE_CUDA=OFF` in CI).
 ### E-L Launcher (`run-gufo.sh`)
-- E-L1 New values: `--gpu r9700+cuda` (Track L: R9700 front/back + CUDA mid; model Qwen4), `--gpu igpu+cuda` and `--gpu expert-cuda` (Track E: Flash-Next on the iGPU, CUDA expert helper); existing modes and defaults unchanged; `--gpu both` still means one server per card for the two AMD cards.
+- E-L1 New values: `--gpu r9700 --stage-gpu cuda` (Track L: R9700 front/back + CUDA mid; model Qwen4), `--gpu igpu+cuda` and `--gpu expert --helper-gpu cuda` (Track E: Flash-Next on the iGPU, CUDA expert helper); existing modes and defaults unchanged; `--gpu both` still means one server per card for the two AMD cards.
 - E-L2 Device lookup by PCI id/UUID (like the KFD target lookup): CUDA index of the 5070 Ti may change when cards are added; use `nvidia-smi -L` UUID or `CUDA_DEVICE_ORDER=PCI_BUS_ID` + PCI address `03:00.0`, not an ordinal.
 - E-L3 Container flags (E-T4) added only for CUDA modes; the container must never see a GPU it was not asked to use; rootless podman device permissions (nodes are 0666, OK).
 - E-L4 Memory sanity before start: `podman ps`, `nvidia-smi` free memory, `mem_info_gtt_used`, as CLAUDE.md requires for GPU runs; refuse if another server holds the 5070 Ti.
@@ -197,8 +197,8 @@ Code
 - [ ] 1b. For Track E: time the helper's expert GEMVs for the real hot-set sizes on the 5070 Ti vs the R9700.
 - **Gate G1: continue only if the model predicts a net gain (decode or capacity) that the user accepts (section 7). Otherwise stop with the numbers documented.**
 **Phase 2 -- infrastructure (1 week)**: `cuda_compat` headers, plugin skeleton + C ABI + host services table, `GUFO_ENABLE_CUDA` CMake, CUDA WMMA backend in `hip_wmma.hpp`, CUDA vendor shim for mmq, budget calculator, error classification (E-R6/E-T).
-**Phase 3 -- Track E (1-2 weeks)**: `IExpertHelper` extraction (no behaviour change; ROCm-only tests must stay identical), CUDA helper kernels (mmvq Q4_K/Q5_K/Q8_0/Q5_1 from the vendored ggml-cuda), hot-set loading, handover, `--gpu expert-cuda`, tests E-V1/E-V2 on Flash-Next (expert split unit test needs both cards: `HIP_VISIBLE_DEVICES=<igpu>,<r9700>` + CUDA), A/B vs `--gpu expert` with the R9700.
-**Phase 4 -- Track L (3-5 weeks)**: stage chain generalisation of `SetBack`, CUDA stage host class (state, rollback, scratch), kernel ports in dependency order (RMSNorm/quantize/small GEMMs -> mmq GEMV/GEMM -> attention -> GDN -> router/MoE -> HcMix -> prefill GEMMs), per-kernel op tests, layer checksums, then `--gpu r9700+cuda`, 1 session, goldens + smoke.
+**Phase 3 -- Track E (1-2 weeks)**: `IExpertHelper` extraction (no behaviour change; ROCm-only tests must stay identical), CUDA helper kernels (mmvq Q4_K/Q5_K/Q8_0/Q5_1 from the vendored ggml-cuda), hot-set loading, handover, `--gpu expert --helper-gpu cuda`, tests E-V1/E-V2 on Flash-Next (expert split unit test needs both cards: `HIP_VISIBLE_DEVICES=<igpu>,<r9700>` + CUDA), A/B vs `--gpu expert` with the R9700.
+**Phase 4 -- Track L (3-5 weeks)**: stage chain generalisation of `SetBack`, CUDA stage host class (state, rollback, scratch), kernel ports in dependency order (RMSNorm/quantize/small GEMMs -> mmq GEMV/GEMM -> attention -> GDN -> router/MoE -> HcMix -> prefill GEMMs), per-kernel op tests, layer checksums, then `--gpu r9700 --stage-gpu cuda`, 1 session, goldens + smoke.
 **Phase 5 -- performance (1-2 weeks)**: CUDA graphs for decode, in-graph spin handover, pipelined prefill, stage-count tuning, multi-session overlap.
 **Phase 6 -- hardening**: soak (E-V5), negative tests (E-V6), docs, CLAUDE.md/handoff update, publish only after the user approves.
 
@@ -243,12 +243,12 @@ Whole-engine CUDA port; paged KV, preemption, idle spill, prefix cache, NPU, vis
 
 ## 10. Phase 2 work package D: plugin skeleton (2026-12-06)
 - ABI `include/gufo/cuda_plugin_abi.h`; loader + budget `src/runtime/cuda/{plugin_loader,budget}.{hpp,cpp}` (`gufo_cuda_host`); plugin `src/runtime/cuda/plugin/` (one exported symbol, version script `plugin.map`);
-  `cmake/CudaPlugin.cmake` (`-DGUFO_ENABLE_CUDA=ON`, tests in `tests/runtime/cuda`, `-DGUFO_CUDA_TESTS=ON` builds them without BUILD_TESTING); launcher modes `--gpu r9700+cuda|expert-cuda` and `DRY_RUN=1` in `run-gufo.sh`.
+  `cmake/CudaPlugin.cmake` (`-DGUFO_ENABLE_CUDA=ON`, tests in `tests/runtime/cuda`, `-DGUFO_CUDA_TESTS=ON` builds them without BUILD_TESTING); launcher parameters `--helper-gpu r9700|cuda|r9700,cuda` (with `--gpu expert`) and `--stage-gpu cuda` (with `--gpu r9700`), plus `DRY_RUN=1`, in `run-gufo.sh` (the GPUs are parameters of a mode, not mode names).
   The server does not yet call the loader nor understand `--cuda-mode`.
 
 ## 11. Track E results (2026-12-06, first end-to-end run) [measured]
 - Setup: Flash-Next UD-Q4_K_XL on the iGPU (no NPU, ctx 32768, 1 session), 4 greedy prompts x N rounds on one server (`gufo-merge-040/fn_soak.sh`, `fn_regress.sh`), tokens/s from the server timings.
-- **CUDA helper works end to end**: `run-gufo.sh --gpu expert-cuda` (`GUFO_EXPERT_CUDA=1`): plugin loaded from `/g/libgufo_cuda.so`, 98 hot experts per layer on the RTX 5070 Ti (13.7 GiB), expected share of picks 48% (measured 43.9% over 513k decode picks).
+- **CUDA helper works end to end**: `run-gufo.sh --gpu expert --helper-gpu cuda` (`GUFO_EXPERT_CUDA=1`): plugin loaded from `/g/libgufo_cuda.so`, 98 hot experts per layer on the RTX 5070 Ti (13.7 GiB), expected share of picks 48% (measured 43.9% over 513k decode picks).
   5 rounds on one server: **identical text every round** (deterministic), no crash, no fault in the container log.
 - Speed, warm rounds (code / prose / JSON / B-tree): CUDA helper 76 / 48 / 104 / 71; the R9700 helper (197 experts, share 73%) 87 / 50 / 108 / 71; cold first round: CUDA 50 / 38 / 90 / 54, R9700 68 / 41 / 84 / 55.
   So the 5070 Ti with half the experts delivers 88-100% of the R9700 helper's decode speed.
