@@ -38,3 +38,13 @@ foreach(t cuda_budget_test cuda_plugin_util_test cuda_loader_test cuda_isolation
   set_tests_properties(${t} PROPERTIES LABELS "cpu;cuda" TIMEOUT 60)
 endforeach()
 set_tests_properties(cuda_plugin_test PROPERTIES LABELS "gpu;cuda;sm120" SKIP_RETURN_CODE 77)
+
+# GPU test of the CUDA expert helper (plays the main device from the CPU; skips with exit 77 without an NVIDIA device).
+add_executable(cuda_expert_helper_test cuda_expert_helper_test.cpp)
+target_include_directories(cuda_expert_helper_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(cuda_expert_helper_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+target_compile_options(cuda_expert_helper_test PRIVATE -UNDEBUG)
+add_dependencies(cuda_expert_helper_test gufo_cuda_plugin)
+add_test(NAME cuda_expert_helper_test COMMAND cuda_expert_helper_test)
+set_tests_properties(cuda_expert_helper_test PROPERTIES LABELS "gpu;cuda;sm120" SKIP_RETURN_CODE 77 TIMEOUT 600
+  ENVIRONMENT "PLUGIN_PATH=$<TARGET_FILE:gufo_cuda_plugin>")
