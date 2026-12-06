@@ -15,6 +15,7 @@
 
 #include "gufo/cuda_plugin_abi.h"
 #include "src/runtime/cuda/plugin/expert_helper.hpp"
+#include "src/runtime/cuda/plugin/layer_stage.hpp"
 #include "src/runtime/cuda/plugin/plugin_util.hpp"
 
 namespace gufo::cuda::plugin_internal {
@@ -274,6 +275,15 @@ gufo_cuda_status CreateExpertHelperEntry(const gufo_cuda_expert_helper_config* c
   });
 }
 
+gufo_cuda_status CreateLayerStageEntry(const void* config, void** out_stage) {
+  return Guard([&]() -> gufo_cuda_status {
+    std::string err;
+    const gufo_cuda_status s = CreateLayerStage(config, out_stage, &err);
+    if (s != GUFO_CUDA_OK) SetError(s, err);
+    return s;
+  });
+}
+
 const char* GetLastError() {
   return t_error.c_str();
 }
@@ -291,7 +301,7 @@ const gufo_cuda_plugin_v1 kPlugin = {
     /*query_memory*/ &QueryMemory,
     /*get_last_error*/ &GetLastError,
     /*create_expert_helper*/ &CreateExpertHelperEntry,
-    /*create_layer_stage*/ nullptr,
+    /*create_layer_stage*/ &CreateLayerStageEntry,
     /*isolation_probe*/ &IsolationProbe,
     /*reserved*/ {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr},
 };

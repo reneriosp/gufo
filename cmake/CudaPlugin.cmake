@@ -77,17 +77,27 @@ set_target_properties(gufo_cuda_host PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # Expert helper (Track E): kernels + host side, and the CUDA build of the quantized decode tier it calls
 # (the HIP sources compiled through the shim in src/runtime/cuda_compat; symbols renamed qwen4exp_mmq_cuda_*).
 set(GUFO_CUDA_MMQ_DIR ${CMAKE_SOURCE_DIR}/src/families/qwen/qwen4exp_mmq)
+set(GUFO_CUDA_ENGINE_DIR ${CMAKE_SOURCE_DIR}/src/families/qwen/qwen4exp_engine/cuda)
 add_library(gufo_cuda_plugin MODULE
   src/runtime/cuda/plugin/plugin.cu
   src/runtime/cuda/plugin/expert_helper.cu
-  ${GUFO_CUDA_MMQ_DIR}/cuda/qwen4exp_mmq_cuda.cu)
+  ${GUFO_CUDA_MMQ_DIR}/cuda/qwen4exp_mmq_cuda.cu
+  # Layer stage (Track L): host code plus the ROCm engine's device kernels through the HIP->CUDA shim.
+  src/runtime/cuda/plugin/layer_stage.cu
+  ${GUFO_CUDA_ENGINE_DIR}/engine_kernels_core.cu
+  ${GUFO_CUDA_ENGINE_DIR}/engine_kernels_gemm.cu
+  ${GUFO_CUDA_ENGINE_DIR}/engine_kernels_gdn.cu
+  ${GUFO_CUDA_ENGINE_DIR}/engine_kernels_attention.cu
+  ${GUFO_CUDA_ENGINE_DIR}/engine_kernels_moe.cu)
 set_target_properties(gufo_cuda_plugin PROPERTIES
   OUTPUT_NAME gufo_cuda PREFIX lib SUFFIX .so
   CUDA_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
   POSITION_INDEPENDENT_CODE ON CUDA_SEPARABLE_COMPILATION OFF)
 # The shim directory comes first: <hip/...> must resolve to src/runtime/cuda_compat/hip.
 target_include_directories(gufo_cuda_plugin PRIVATE ${CMAKE_SOURCE_DIR}/src/runtime/cuda_compat ${CMAKE_SOURCE_DIR}
-  ${CMAKE_SOURCE_DIR}/include ${GUFO_CUDA_MMQ_DIR} ${GUFO_CUDA_MMQ_DIR}/cuda "${GUFO_CUDA_TOOLKIT_ROOT}/include")
+  ${CMAKE_SOURCE_DIR}/include ${GUFO_CUDA_MMQ_DIR} ${GUFO_CUDA_MMQ_DIR}/cuda "${GUFO_CUDA_TOOLKIT_ROOT}/include"
+  ${GUFO_CUDA_ENGINE_DIR}/compat ${GUFO_CUDA_ENGINE_DIR} "${GUFO_CUDA_TOOLKIT_ROOT}/include/cccl")
+target_compile_definitions(gufo_cuda_plugin PRIVATE GUFO_CUDA_ENGINE=1)
 # Rounding is spelled out in the kernels (explicit fma/mul/add): never contract or fast-math.
 target_compile_options(gufo_cuda_plugin PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-ffp-contract=off -fvisibility=hidden -Wno-unused-value -Wno-unused-command-line-argument>)
 target_link_libraries(gufo_cuda_plugin PRIVATE "${GUFO_CUDART_STATIC}" ${CMAKE_DL_LIBS} Threads::Threads rt)
