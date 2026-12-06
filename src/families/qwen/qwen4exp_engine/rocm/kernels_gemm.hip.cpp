@@ -67,6 +67,17 @@ __device__ __forceinline__ v8f WmmaF(v8h a, v8h b, v8f c) {
 }
 #endif
 
+using v8h = __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16;
+
+#if defined(__GFX12__)
+/// F16 WMMA on gfx12's native fragments (eight k per lane).
+__device__ __forceinline__ v8f WmmaNative(v8h a, v8h b, v8f c) {
+  using V8 = __attribute__((ext_vector_type(8))) _Float16;
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+      __builtin_bit_cast(V8, a), __builtin_bit_cast(V8, b), c);
+}
+#endif
+
 __device__ __forceinline__ v8f WmmaBf16Dup(v16h a, v16h b, v8f c) {
   return ::gufo::ext::wmma::Bf16Dup(a, b, c);
 }
@@ -1202,6 +1213,43 @@ __launch_bounds__(256) __global__
       using v8u = __attribute__((__vector_size__(32))) std::uint32_t;
       v8u own;
       __builtin_memcpy(&own, &h[0], 32);
+#if defined(__GFX12__)
+      // gfx12 operands (eight k per lane, half-wave h: k 8h..8h+7). The
+      // gfx11 lane rules give row m's a_lo from lane m (even m) or m + 16
+      // (odd m) and its a_hi from the other lane, so this lane needs words
+      // 4h..4h+3 of its own and of its partner's decode: it keeps its own
+      // and receives the partner's.
+      using v4u = __attribute__((__vector_size__(16))) std::uint32_t;
+      v4u keep, recv;
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        keep[q] = half_id ? own[4 + q] : own[q];
+        recv[q] = SwapHalves(half_id ? own[q] : own[4 + q]);
+      }
+      const bool own_first = half_id == (sub_lane & 1);
+      const v4u a_lo4 = own_first ? keep : recv;
+      const v4u a_hi4 = own_first ? recv : keep;
+      v8h a_lo;
+      v8h a_hi;
+      __builtin_memcpy(&a_lo, &a_lo4, 16);
+      __builtin_memcpy(&a_hi, &a_hi4, 16);
+#pragma unroll
+      for (int j = 0; j < kTokTiles; ++j) {
+        asm volatile("" ::: "memory");
+        if (j >= live_tok_tiles)
+          continue;
+        const uint4* frag =
+            s_act + ((kb * 4) * kActStride) + (j * 16) + sub_lane;
+        const uint4 b0 = frag[half_id * kActStride];
+        const uint4 b1 = frag[(2 + half_id) * kActStride];
+        v8h b_lo;
+        v8h b_hi;
+        __builtin_memcpy(&b_lo, &b0, 16);
+        __builtin_memcpy(&b_hi, &b1, 16);
+        acc[j] = WmmaNative(a_lo, b_lo, acc[j]);
+        acc[j] = WmmaNative(a_hi, b_hi, acc[j]);
+      }
+#else
       v8u peer;
 #pragma unroll
       for (int i = 0; i < 8; ++i)
@@ -1228,6 +1276,7 @@ __launch_bounds__(256) __global__
         acc[j] = Wmma(a_lo, b_lo, acc[j]);
         acc[j] = Wmma(a_hi, b_hi, acc[j]);
       }
+#endif
     }
   };
 
@@ -1499,6 +1548,43 @@ __launch_bounds__(256) __global__
       using v8u = __attribute__((__vector_size__(32))) std::uint32_t;
       v8u own;
       __builtin_memcpy(&own, &h[0], 32);
+#if defined(__GFX12__)
+      // gfx12 operands (eight k per lane, half-wave h: k 8h..8h+7). The
+      // gfx11 lane rules give row m's a_lo from lane m (even m) or m + 16
+      // (odd m) and its a_hi from the other lane, so this lane needs words
+      // 4h..4h+3 of its own and of its partner's decode: it keeps its own
+      // and receives the partner's.
+      using v4u = __attribute__((__vector_size__(16))) std::uint32_t;
+      v4u keep, recv;
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        keep[q] = half_id ? own[4 + q] : own[q];
+        recv[q] = SwapHalves(half_id ? own[q] : own[4 + q]);
+      }
+      const bool own_first = half_id == (sub_lane & 1);
+      const v4u a_lo4 = own_first ? keep : recv;
+      const v4u a_hi4 = own_first ? recv : keep;
+      v8h a_lo;
+      v8h a_hi;
+      __builtin_memcpy(&a_lo, &a_lo4, 16);
+      __builtin_memcpy(&a_hi, &a_hi4, 16);
+#pragma unroll
+      for (int j = 0; j < kTokTiles; ++j) {
+        asm volatile("" ::: "memory");
+        if (j >= live_tok_tiles)
+          continue;
+        const uint4* frag =
+            s_act + ((kb * 4) * kActStride) + (j * 16) + sub_lane;
+        const uint4 b0 = frag[half_id * kActStride];
+        const uint4 b1 = frag[(2 + half_id) * kActStride];
+        v8h b_lo;
+        v8h b_hi;
+        __builtin_memcpy(&b_lo, &b0, 16);
+        __builtin_memcpy(&b_hi, &b1, 16);
+        acc[j] = WmmaNative(a_lo, b_lo, acc[j]);
+        acc[j] = WmmaNative(a_hi, b_hi, acc[j]);
+      }
+#else
       v8u peer;
 #pragma unroll
       for (int i = 0; i < 8; ++i)
@@ -1525,6 +1611,7 @@ __launch_bounds__(256) __global__
         acc[j] = Wmma(a_lo, b_lo, acc[j]);
         acc[j] = Wmma(a_hi, b_hi, acc[j]);
       }
+#endif
     }
   };
 
