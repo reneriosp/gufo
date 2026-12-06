@@ -20,7 +20,11 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(GUFO_CUDA)
+#include "vendors/cuda.h"
+#else
 #include "vendors/hip.h"
+#endif
 
 #define STRINGIZE_IMPL(...) #__VA_ARGS__
 #define STRINGIZE(...) STRINGIZE_IMPL(__VA_ARGS__)
@@ -495,6 +499,8 @@ static __device__ __forceinline__ int ggml_hip_dp4a(const int a, const int b, in
     c = __builtin_amdgcn_sdot4(a, b, c, false);
 #elif defined(RDNA3) || defined(RDNA4)
     c = __builtin_amdgcn_sudot4( true, a, true, b, c, false);
+#elif defined(GUFO_CUDA)
+    c = __dp4a(a, b, c);
 #elif defined(RDNA1) || defined(__gfx900__)
     int tmp1;
     int tmp2;

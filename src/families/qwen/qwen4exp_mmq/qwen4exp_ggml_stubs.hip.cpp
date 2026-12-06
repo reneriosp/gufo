@@ -1,5 +1,7 @@
 #include "qwen4exp_mmq_prelude.h"
+#if !defined(GUFO_CUDA)
 #include <gufo/ext/experimental/managed_alloc.hpp>
+#endif
 namespace qwen4exp_mmq {
 // SPDX-License-Identifier: MIT
 // Implementations of the ggml-API stubs declared in qwen4exp_ggml_stubs.h plus
@@ -11,7 +13,9 @@ namespace qwen4exp_mmq {
 #include "common.hpp"   // pulls in qwen4exp_ggml_stubs.h via redirect headers
 
 #include <hip/hip_runtime.h>
+#if !defined(GUFO_CUDA)
 #include <hipblas/hipblas.h>
+#endif
 
 #include <chrono>
 #include <cstdio>
@@ -47,6 +51,24 @@ const ggml_hip_device_info & ggml_hip_info() {
         for (int i = 0; i < count; i++) {
             hipDeviceProp_t p;
             HIP_CHECK(hipGetDeviceProperties(&p, i));
+#if defined(GUFO_CUDA)
+            // NVIDIA: cc = major * 100 + minor * 10 (sm_120 -> 1200); never an AMD offset.
+            info.devices[i].cc                          = p.major * 100 + p.minor * 10;
+            info.devices[i].nsm                         = p.multiProcessorCount;
+            info.devices[i].smpb                        = p.sharedMemPerBlock;
+            info.devices[i].smpbo                       = p.sharedMemPerBlock;
+            {
+                int optin = 0;
+                if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, i) == cudaSuccess)
+                    info.devices[i].smpbo = (size_t) optin;
+            }
+            info.devices[i].integrated                  = p.integrated != 0;
+            info.devices[i].vmm                         = false;
+            info.devices[i].vmm_granularity             = 0;
+            info.devices[i].total_vram                  = p.totalGlobalMem;
+            info.devices[i].warp_size                   = p.warpSize;
+            info.devices[i].supports_cooperative_launch = false;
+#else
             unsigned arch = 0;
             if (sscanf(p.gcnArchName, "gfx%x", &arch) != 1) {
                 fprintf(stderr, "ggml_hip_info: unsupported HIP architecture '%s'\n", p.gcnArchName);
@@ -61,6 +83,7 @@ const ggml_hip_device_info & ggml_hip_info() {
             info.devices[i].total_vram                  = p.totalGlobalMem;
             info.devices[i].warp_size                   = p.warpSize;
             info.devices[i].supports_cooperative_launch = p.cooperativeLaunch != 0;
+#endif
         }
     });
     return info;
@@ -151,7 +174,11 @@ struct qwen4exp_stack_pool : public ggml_hip_pool {
          * are only added by eager passes, never during capture. */
         (void)hipDeviceSynchronize();
         char *base = nullptr;
+#if defined(GUFO_CUDA)
+        HIP_CHECK(hipMalloc(&base, bytes));
+#else
         HIP_CHECK(gufo::hip::AllocateDevice(&base, bytes));
+#endif
         blocks.push_back({base, bytes, 0});
     }
 

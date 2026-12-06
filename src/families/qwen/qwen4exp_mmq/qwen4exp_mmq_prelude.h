@@ -7,8 +7,10 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_bf16.h>
+#if !defined(GUFO_CUDA)
 #include <hip/hip_fp8.h>
 #include <hipblas/hipblas.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -31,3 +33,8 @@
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
+#if defined(GUFO_CUDA)
+// Host code of the tier calls the unqualified min/max that HIP's headers provide.
+using std::max;
+using std::min;
+#endif

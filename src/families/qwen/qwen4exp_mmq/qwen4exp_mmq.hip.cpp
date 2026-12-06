@@ -4,7 +4,9 @@
 namespace qwen4exp_mmq {
 #include "qwen4exp_mmq.h"
 #include "common.hpp"
+#if !defined(GUFO_CUDA)
 #include "mmq.hpp"
+#endif
 #include "mmvq.hpp"
 #include "quantize.hpp"
 #include "mmid.hpp"
@@ -87,6 +89,7 @@ ggml_backend_hip_context * get_ctx_for_device(int device) {
     return cached[device].get();
 }
 
+#if !defined(GUFO_CUDA)
 template <ggml_type type>
 int qwen4exp_mmq_dense_impl(
         const char  * tag,
@@ -352,6 +355,15 @@ int qwen4exp_mmq_moe_impl(
     return 0;
 }
 
+#else
+// CUDA: the large-batch matrix-tile (mmq) kernels are not enabled; these entry points report an error.
+extern "C" int qwen4exp_mmq_q8_0_dense(const void*, const float*, float*, int, int, int,
+                                       hipStream_t) {
+  fprintf(stderr, "qwen4exp_mmq_q8_0_dense: not supported on CUDA\n");
+  return -1;
+}
+#endif
+
 static int moe_vector_projection(int weight_type, const void* W,
                                  const float* X_f32, const int32_t* ids,
                                  float* out_f32, int M, int K, int n_tokens,
@@ -583,6 +595,7 @@ extern "C" int qwen4exp_mmq_moe_gated_vec_preq(int weight_type, const void* gate
                                nullptr, true, x_q8);
 }
 
+#if !defined(GUFO_CUDA)
 extern "C" int qwen4exp_mmq_q8_0_moe_raw(const void* W, const float* X,
                                     const int32_t* ids, float* out, int M,
                                     int K, int n_tokens, int n_experts,
@@ -628,6 +641,27 @@ extern "C" int qwen4exp_mmq_q4_K_moe_pair_unique(
         W_a, X, ids, out_a, M, K, n_tokens, n_experts, n_expert_used, stream,
         W_b, out_b);
 }
+
+#else
+// CUDA: matrix-tile routed kernels are not enabled (decode vector paths only).
+#define QWEN4EXP_CUDA_UNSUPPORTED_RAW(name)                                              \
+  extern "C" int name(const void*, const float*, const int32_t*, float*, int, int, int, \
+                      int, int, hipStream_t) {                                          \
+    fprintf(stderr, #name ": not supported on CUDA\n");                                 \
+    return -1;                                                                           \
+  }
+QWEN4EXP_CUDA_UNSUPPORTED_RAW(qwen4exp_mmq_q8_0_moe_raw)
+QWEN4EXP_CUDA_UNSUPPORTED_RAW(qwen4exp_mmq_q4_K_moe_raw)
+QWEN4EXP_CUDA_UNSUPPORTED_RAW(qwen4exp_mmq_q5_1_moe_raw)
+QWEN4EXP_CUDA_UNSUPPORTED_RAW(qwen4exp_mmq_q5_K_moe_raw)
+#undef QWEN4EXP_CUDA_UNSUPPORTED_RAW
+extern "C" int qwen4exp_mmq_q4_K_moe_pair_unique(const void*, const void*, const float*,
+                                                 const int32_t*, float*, float*, int, int, int,
+                                                 int, int, hipStream_t) {
+  fprintf(stderr, "qwen4exp_mmq_q4_K_moe_pair_unique: not supported on CUDA\n");
+  return -1;
+}
+#endif
 
 extern "C" size_t qwen4exp_mmq_q8_1_bytes(int N, int K) {
     const int64_t ne10_padded = GGML_PAD((int64_t)K, MATRIX_ROW_PADDING);
@@ -800,6 +834,7 @@ extern "C" int qwen4exp_mmq_q8_0_dense_vec_preq(const void* W, const void* W_gat
                           out_f32, K, M, N, input_stride, stream);
   return hipGetLastError() == hipSuccess ? 0 : -3;
 }
+#if !defined(GUFO_CUDA)
 template void mul_mat_q_case<GGML_TYPE_Q8_0>(
     ggml_backend_hip_context&, const mmq_args&, hipStream_t);
 template void mul_mat_q_case<GGML_TYPE_Q4_K>(
@@ -808,4 +843,5 @@ template void mul_mat_q_case<GGML_TYPE_Q5_1>(
     ggml_backend_hip_context&, const mmq_args&, hipStream_t);
 template void mul_mat_q_case<GGML_TYPE_Q5_K>(
     ggml_backend_hip_context&, const mmq_args&, hipStream_t);
+#endif
 } // namespace qwen4exp_mmq

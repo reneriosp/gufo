@@ -77,7 +77,11 @@ __launch_bounds__(32 * token_waves, 1) static __global__
 }
 
 __device__ __forceinline__ float Q8Materialize(float v) {
+#if defined(GUFO_CUDA)
+  asm volatile("" : "+f"(v));
+#else
   asm volatile("" : "+v"(v));
+#endif
   return v;
 }
 
