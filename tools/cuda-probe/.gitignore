@@ -1,0 +1,3 @@
+tools/cuda-probe/probe_cuda
+tools/cuda-probe/coexist
+tools/cuda-probe/*.o
