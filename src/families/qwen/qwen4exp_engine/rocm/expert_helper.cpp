@@ -12,6 +12,7 @@
 
 #include "qwen4exp_mmq.h"
 #include "src/families/qwen/qwen4exp_engine/rocm/expert_helper_kernels.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/expert_mailbox_layout.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -48,11 +49,7 @@ private:
   bool restore_{false};
 };
 
-constexpr std::size_t kLine = 64;
-
-std::size_t RoundUp(std::size_t v, std::size_t to) {
-  return (v + to - 1) / to * to;
-}
+constexpr std::size_t kLine = kMailboxLine;
 
 /// Bytes of one expert's matrix in `t`.
 std::size_t SlabBytes(const DeviceTensor& t) {
@@ -141,7 +138,7 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
   // Which layers have routed experts the kernels can read, and what one
   // expert costs across all of them.
   h->served_.assign(h->layers_, false);
-  h->wide_ok_.assign(h->layers_, false);
+  std::vector<bool> wide_ok(h->layers_, false);
   std::size_t per_expert_all = 0;
   for (std::uint32_t l = 0; l < h->layers_; ++l) {
     const Info& I = info[l];
@@ -152,7 +149,7 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
     if (I.present && types_ok && I.experts == h->experts_ &&
         I.gate_rows == h->ff_ && I.down_rows == h->hidden_) {
       h->served_[l] = true;
-      h->wide_ok_[l] = I.gate == core::GgmlType::kQ4_K;
+      wide_ok[l] = I.gate == core::GgmlType::kQ4_K;
       per_expert_all += I.slab[0] + I.slab[1] + I.slab[2];
     }
   }
@@ -247,91 +244,54 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
   h->share_ = plan != nullptr ? plan->share
                               : (total_picks > 0 ? covered / total_picks : 0.0);
 
-  // Pinned memory shared by both devices: counters, then per-layer mailboxes.
-  const std::size_t in_bytes =
-      RoundUp(std::size_t{kMaxRows} * (h->hidden_ + 2 * h->used_) * 4, kLine);
-  const std::size_t out_bytes =
-      RoundUp(std::size_t{kMaxRows} * h->hidden_ * 4, kLine);
-  h->flags_offset_ = 0;
-  h->fault_offset_ = RoundUp(std::size_t{h->layers_} * 2 * kLine, kLine);
-  h->picks_offset_ = h->fault_offset_ + kLine;
-  h->waited_offset_ =
-      h->picks_offset_ +
-      RoundUp(std::size_t{h->layers_} * h->experts_ * sizeof(std::uint32_t),
-              kLine);
-  h->wide_waited_offset_ = h->waited_offset_ + kLine;
-  h->mailbox_offset_ = h->wide_waited_offset_ + kLine;
-  h->mailbox_stride_ = in_bytes;
-  h->out_offset_ = h->mailbox_offset_ + std::size_t{h->layers_} * in_bytes;
-  const std::size_t pinned_bytes =
-      h->out_offset_ + std::size_t{h->layers_} * out_bytes;
-  void* pinned = nullptr;
-  if (const auto err = hipHostMalloc(
-          &pinned, pinned_bytes,
-          hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent);
-      err != hipSuccess) {
-    Fail(error_msg, "pinned exchange memory", err);
+  // Pinned memory shared by both devices (counters, then per-layer
+  // mailboxes) and the main-device side of the exchange.
+  h->owned_mailbox_ = ExpertMailbox::Create(
+      ExpertMailboxLayout::Compute(h->layers_, h->experts_, h->used_,
+                                   h->hidden_, kMaxRows),
+      ExpertMailbox::Mode::kHipPinned, error_msg);
+  if (!h->owned_mailbox_)
     return nullptr;
-  }
-  h->pinned_ = static_cast<char*>(pinned);
-  std::memset(h->pinned_, 0, pinned_bytes);
-  if (const auto err = hipHostGetDevicePointer(
-          reinterpret_cast<void**>(&h->pinned_helper_), h->pinned_, 0);
-      err != hipSuccess) {
-    Fail(error_msg, "mapped exchange memory (helper)", err);
-    return nullptr;
-  }
+  h->mailbox_ = h->owned_mailbox_.get();
   {
-    DeviceScope main_scope(h->main_device_);
-    if (const auto err = hipHostGetDevicePointer(
-            reinterpret_cast<void**>(&h->pinned_main_), h->pinned_, 0);
-        err != hipSuccess) {
-      Fail(error_msg, "mapped exchange memory (main)", err);
+    // Wall-clock rate of the helper (the spin timeout counts in ticks of the
+    // slower device's clock); < 0: unknown.
+    int khz_helper = 0;
+    if (hipDeviceGetAttribute(&khz_helper, hipDeviceAttributeWallClockRate,
+                              h->device_) != hipSuccess ||
+        khz_helper <= 0)
+      khz_helper = -1;
+    ExpertExchangeConfig xc;
+    xc.main_device = h->main_device_;
+    xc.layers = h->layers_;
+    xc.experts = h->experts_;
+    xc.used = h->used_;
+    xc.hidden = h->hidden_;
+    xc.hot = hot;
+    xc.served = h->served_;
+    xc.wide_ok = wide_ok;
+    if (plan != nullptr) {
+      xc.freed.assign(h->layers_, false);
+      for (std::uint32_t l = 0; l < h->layers_; ++l)
+        xc.freed[l] = plan->Freed(l);
+    }
+    xc.local.resize(h->layers_);
+    for (std::uint32_t l = 0; l < h->layers_; ++l)
+      xc.local[l].assign(map.begin() + std::size_t{l} * h->experts_,
+                         map.begin() + std::size_t{l + 1} * h->experts_);
+    xc.helper_khz = khz_helper;
+    h->owned_exchange_ = ExpertExchange::Create(*h->mailbox_, xc, error_msg);
+    if (!h->owned_exchange_)
       return nullptr;
-    }
-    const std::size_t map_bytes = map.size() * sizeof(std::int32_t);
-    if (const auto err =
-            hipMalloc(reinterpret_cast<void**>(&h->map_main_), map_bytes);
-        err != hipSuccess) {
-      Fail(error_msg, "main expert map", err);
-      return nullptr;
-    }
-    if (const auto err = hipMemcpy(h->map_main_, map.data(), map_bytes,
-                                   hipMemcpyHostToDevice);
-        err != hipSuccess) {
-      Fail(error_msg, "main expert map upload", err);
-      return nullptr;
-    }
-    if (hipMalloc(reinterpret_cast<void**>(&h->arrived_main_), 64) !=
-            hipSuccess ||
-        hipMemset(h->arrived_main_, 0, 64) != hipSuccess) {
-      Fail(error_msg, "main arrival counter");
-      return nullptr;
-    }
-    // The main device's numbering: the experts it keeps, in order, in a layer
-    // whose upload left the hot ones out; the expert's own id elsewhere.
-    std::vector<std::int32_t> cold(map.size());
-    for (std::uint32_t l = 0; l < h->layers_; ++l) {
-      std::int32_t next = 0;
-      for (std::uint32_t e = 0; e < h->experts_; ++e) {
-        const bool freed = plan != nullptr && plan->Freed(l);
-        const bool is_hot = map[std::size_t{l} * h->experts_ + e] >= 0;
-        cold[std::size_t{l} * h->experts_ + e] =
-            freed ? (is_hot ? -1 : next++) : static_cast<std::int32_t>(e);
-      }
-      if (plan != nullptr && plan->Freed(l) && !h->served_[l]) {
-        Fail(error_msg, "a freed layer cannot be served by the helper");
-        return nullptr;
-      }
-    }
-    const std::size_t cold_bytes = cold.size() * sizeof(std::int32_t);
-    if (hipMalloc(reinterpret_cast<void**>(&h->cold_main_), cold_bytes) !=
-            hipSuccess ||
-        hipMemcpy(h->cold_main_, cold.data(), cold_bytes,
-                  hipMemcpyHostToDevice) != hipSuccess) {
-      Fail(error_msg, "main cold-expert map");
-      return nullptr;
-    }
+    h->exchange_ = h->owned_exchange_.get();
+  }
+  h->timeout_ticks_ = h->exchange_->timeout_ticks();
+  h->ticks_per_us_ = h->exchange_->ticks_per_us();
+  h->pinned_helper_ = static_cast<char*>(
+      h->mailbox_->DevicePointer(h->device_, h->mailbox_->host()));
+  if (h->pinned_helper_ == nullptr) {
+    Fail(error_msg, "mapped exchange memory (helper)");
+    return nullptr;
   }
   {
     const std::size_t map_bytes = map.size() * sizeof(std::int32_t);
@@ -368,23 +328,6 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
     Fail(error_msg, "helper stream");
     return nullptr;
   }
-  int khz_main = 0;
-  int khz_helper = 0;
-  if (hipDeviceGetAttribute(&khz_helper, hipDeviceAttributeWallClockRate,
-                            h->device_) != hipSuccess ||
-      hipDeviceGetAttribute(&khz_main, hipDeviceAttributeWallClockRate,
-                            h->main_device_) != hipSuccess ||
-      khz_main <= 0 || khz_helper <= 0) {
-    khz_main = khz_helper = 100000;
-  }
-  // The timeout is in each device's own wall-clock ticks.
-  // GUFO_EXPERT_TIMEOUT_MS: how long a spin may wait for the other device.
-  std::uint64_t timeout_ms = 4000;
-  if (const char* v = std::getenv("GUFO_EXPERT_TIMEOUT_MS");
-      v != nullptr && std::atoll(v) > 0)
-    timeout_ms = static_cast<std::uint64_t>(std::atoll(v));
-  h->timeout_ticks_ = timeout_ms * std::min(khz_main, khz_helper);
-  h->ticks_per_us_ = khz_main / 1000.0;
 
   // Copy the hot experts: from the main device's tensors, through a pinned
   // staging buffer (a direct copy between the two cards faults).
@@ -494,7 +437,7 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
     while (first < h->layers_ && !h->served_[first])
       ++first;
     std::uint32_t first_wide = 0;
-    while (first_wide < h->layers_ && !h->wide_ok_[first_wide])
+    while (first_wide < h->layers_ && !wide_ok[first_wide])
       ++first_wide;
     for (std::uint32_t n = 1; n <= kMaxRows; ++n) {
       if (n > kNarrowRows && first_wide == h->layers_)
@@ -537,16 +480,10 @@ ExpertHelper::~ExpertHelper() {
     if (stream_ != nullptr)
       (void)hipStreamDestroy(stream_);
   }
-  if (map_main_ != nullptr) {
-    DeviceScope scope(main_device_);
-    (void)hipFree(map_main_);
-    if (arrived_main_ != nullptr)
-      (void)hipFree(arrived_main_);
-    if (cold_main_ != nullptr)
-      (void)hipFree(cold_main_);
-  }
-  if (pinned_ != nullptr)
-    (void)hipHostFree(pinned_);
+  // The exchange (main-device tables) and the mailbox go with the members,
+  // in that order, after the helper's own resources.
+  owned_exchange_.reset();
+  owned_mailbox_.reset();
   if (swap_staging_ != nullptr)
     (void)hipHostFree(swap_staging_);
 }
@@ -555,53 +492,30 @@ void ExpertHelper::Post(std::uint32_t layer, const float* x,
                         const std::int32_t* ids, const float* weights,
                         std::int32_t* ids_cold, std::uint32_t n,
                         hipStream_t stream) const {
-  auto* counters = reinterpret_cast<std::uint32_t*>(
-      pinned_main_ + flags_offset_ + std::size_t{layer} * 2 * kLine);
-  auto* mailbox = reinterpret_cast<float*>(
-      pinned_main_ + mailbox_offset_ + std::size_t{layer} * mailbox_stride_);
-  expert_helper::PostKernelLaunch(
-      x, ids, weights, map_main_ + std::size_t{layer} * experts_,
-      cold_main_ + std::size_t{layer} * experts_, ids_cold, mailbox, counters,
-      reinterpret_cast<std::uint32_t*>(pinned_main_ + picks_offset_) +
-          std::size_t{layer} * experts_,
-      arrived_main_, n, hidden_, used_, stream);
+  exchange_->Post(layer, x, ids, weights, ids_cold, n, stream);
 }
 
 void ExpertHelper::WaitAdd(std::uint32_t layer, float* out, std::uint32_t n,
                            hipStream_t stream) const {
-  auto* counters = reinterpret_cast<std::uint32_t*>(
-      pinned_main_ + flags_offset_ + std::size_t{layer} * 2 * kLine);
-  const std::size_t out_stride =
-      RoundUp(std::size_t{kMaxRows} * hidden_ * 4, kLine);
-  const auto* partial = reinterpret_cast<const float*>(
-      pinned_main_ + out_offset_ + std::size_t{layer} * out_stride);
-  auto* fault = reinterpret_cast<std::uint32_t*>(pinned_main_ + fault_offset_);
-  expert_helper::WaitAddKernelLaunch(
-      out, partial, counters,
-      reinterpret_cast<const std::uint32_t*>(
-          reinterpret_cast<const char*>(counters) + kLine),
-      fault,
-      reinterpret_cast<unsigned long long*>(pinned_main_ + waited_offset_),
-      layer, n, hidden_, timeout_ticks_, stream);
+  exchange_->WaitAdd(layer, out, n, stream);
 }
 
 bool ExpertHelper::Body(std::uint32_t n, std::uint32_t lo, std::uint32_t hi,
                         std::string* error_msg) {
-  const std::size_t out_stride =
-      RoundUp(std::size_t{kMaxRows} * hidden_ * 4, kLine);
+  const auto& lay = mailbox_->layout();
   auto* fault =
-      reinterpret_cast<std::uint32_t*>(pinned_helper_ + fault_offset_);
+      reinterpret_cast<std::uint32_t*>(pinned_helper_ + lay.fault_offset);
   for (std::uint32_t l = lo; l < hi; ++l) {
     if (!Serves(l, n))
       continue;
     auto* counters = reinterpret_cast<std::uint32_t*>(
-        pinned_helper_ + flags_offset_ + std::size_t{l} * 2 * kLine);
+        pinned_helper_ + lay.RequestsOffset(l));
     auto* answers = reinterpret_cast<std::uint32_t*>(
         reinterpret_cast<char*>(counters) + kLine);
-    const auto* mailbox = reinterpret_cast<const float*>(
-        pinned_helper_ + mailbox_offset_ + std::size_t{l} * mailbox_stride_);
-    auto* partial = reinterpret_cast<float*>(pinned_helper_ + out_offset_ +
-                                             std::size_t{l} * out_stride);
+    const auto* mailbox =
+        reinterpret_cast<const float*>(pinned_helper_ + lay.RowsOffset(l));
+    auto* partial =
+        reinterpret_cast<float*>(pinned_helper_ + lay.PartialOffset(l));
     expert_helper::BeginKernelLaunch(mailbox, counters, answers, fault,
                                      map_helper_ + std::size_t{l} * experts_,
                                      x_, ids_hot_, w_, l, n, hidden_, used_,
@@ -644,7 +558,7 @@ bool ExpertHelper::Launch(std::uint32_t n, std::uint32_t lo, std::uint32_t hi,
                  lo, hi, static_cast<unsigned long long>(launched_ + 1));
     for (std::uint32_t l = 0; l < layers_; ++l) {
       const auto* c = reinterpret_cast<const volatile std::uint32_t*>(
-          pinned_ + flags_offset_ + std::size_t{l} * 2 * kLine);
+          mailbox_->host() + mailbox_->layout().RequestsOffset(l));
       std::fprintf(stderr, " L%u:%u/%u", l, c[0], c[kLine / 4]);
     }
     std::fprintf(stderr, "\n");
@@ -688,8 +602,7 @@ bool ExpertHelper::Synchronize(std::string* error_msg) {
 void ExpertHelper::NotePass() {
   if (++passes_ % 256 != 0)
     return;
-  const auto* picks =
-      reinterpret_cast<const volatile std::uint32_t*>(pinned_ + picks_offset_);
+  const volatile std::uint32_t* picks = mailbox_->picks();
   std::uint64_t hot = 0;
   std::uint64_t all = 0;
   for (std::size_t i = 0; i < logged_.size(); ++i) {
@@ -701,8 +614,7 @@ void ExpertHelper::NotePass() {
     if (hot_flags_[i] >= 0)
       hot += delta;
   }
-  const std::uint64_t waited = *reinterpret_cast<const volatile std::uint64_t*>(
-      pinned_ + waited_offset_);
+  const std::uint64_t waited = *mailbox_->waited();
   const double wait_us =
       static_cast<double>(waited - waited_logged_) / ticks_per_us_ / 256.0;
   waited_logged_ = waited;
@@ -830,16 +742,8 @@ int ExpertHelper::Rebalance(std::span<const double> scores,
       ++swapped;
     }
     const std::size_t row_bytes = experts_ * sizeof(std::int32_t);
-    {
-      DeviceScope main_scope(main_device_);
-      if (const auto err =
-              hipMemcpy(map_main_ + std::size_t{plan.layer} * experts_, local,
-                        row_bytes, hipMemcpyHostToDevice);
-          err != hipSuccess) {
-        Fail(error_msg, "rebalance map (main)", err);
-        return -1;
-      }
-    }
+    if (!exchange_->SetLayerMap(plan.layer, local, error_msg))
+      return -1;
     DeviceScope helper_scope(device_);
     if (const auto err =
             hipMemcpy(map_helper_ + std::size_t{plan.layer} * experts_, local,
@@ -961,43 +865,19 @@ bool ExpertHelper::MakePlan(const ModelWeights& weights, const Options& options,
 }
 
 bool ExpertHelper::EnableWide(std::uint32_t rows, std::string* error_msg) {
-  if (rows == 0 || wide_cap_ != 0)
+  if (rows == 0 || exchange_->wide_rows() != 0)
     return true;
   DeviceScope scope(device_);
   const std::size_t slots = std::size_t{rows} * used_;
-  const std::size_t in_bytes =
-      RoundUp(std::size_t{rows} * hidden_ * sizeof(__half) + slots * 8, kLine);
   const std::size_t out_bytes = std::size_t{rows} * hidden_ * sizeof(float);
-  wide_tile_cap_ = slots / 128 + hot_ + 8;
-  void* pinned = nullptr;
-  if (const auto err = hipHostMalloc(
-          &pinned,
-          in_bytes + out_bytes + RoundUp(hot_ * sizeof(std::uint32_t), kLine) +
-              4 * wide_tile_cap_ * sizeof(std::int32_t),
-          hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent);
-      err != hipSuccess)
-    return Fail(error_msg, "wide exchange memory", err);
-  wide_in_ = static_cast<char*>(pinned);
-  wide_out_ = reinterpret_cast<float*>(wide_in_ + in_bytes);
-  wide_counts_ =
-      reinterpret_cast<std::uint32_t*>(wide_in_ + in_bytes + out_bytes);
-  wide_tiles_host_ = reinterpret_cast<std::int32_t*>(
-      wide_in_ + in_bytes + out_bytes +
-      RoundUp(hot_ * sizeof(std::uint32_t), kLine));
-  std::memset(wide_in_, 0, in_bytes);
-  if (hipHostGetDevicePointer(reinterpret_cast<void**>(&wide_in_helper_),
-                              wide_in_, 0) != hipSuccess)
+  // The wide mailbox (shared with the exchange; a no-op when it exists).
+  if (!mailbox_->EnableWide(rows, hot_, error_msg))
+    return false;
+  wide_tile_cap_ = mailbox_->wide_layout().tile_cap;
+  wide_in_helper_ = static_cast<char*>(
+      mailbox_->DevicePointer(device_, mailbox_->wide_host()));
+  if (wide_in_helper_ == nullptr)
     return Fail(error_msg, "wide mapped memory (helper)");
-  {
-    DeviceScope main_scope(main_device_);
-    if (hipHostGetDevicePointer(reinterpret_cast<void**>(&wide_in_main_),
-                                wide_in_, 0) != hipSuccess ||
-        hipHostGetDevicePointer(reinterpret_cast<void**>(&wide_out_main_),
-                                wide_out_, 0) != hipSuccess ||
-        hipHostGetDevicePointer(reinterpret_cast<void**>(&wide_counts_main_),
-                                wide_counts_, 0) != hipSuccess)
-      return Fail(error_msg, "wide mapped memory (main)");
-  }
   const auto alloc = [&](void** p, std::size_t bytes, const char* what) {
     if (const auto err = hipMalloc(p, bytes); err != hipSuccess)
       return Fail(error_msg, what, err);
@@ -1033,24 +913,14 @@ bool ExpertHelper::EnableWide(std::uint32_t rows, std::string* error_msg) {
       hipMemset(wdown_, 0, slots * hidden_ * sizeof(__half)) != hipSuccess ||
       hipMemset(wup_, 0, slots * ff_ * sizeof(__half)) != hipSuccess)
     return Fail(error_msg, "wide scratch clear");
-  wide_cap_ = rows;
-  return true;
+  // The main device's view of the wide mailbox, and the wide route is on.
+  return exchange_->EnableWide(rows, error_msg);
 }
 
 void ExpertHelper::PostWide(std::uint32_t layer, const __half* x_half,
                             std::int32_t* ids, float* weights, std::uint32_t n,
                             hipStream_t stream) {
-  // The previous layer's tile map was built from these counts long ago.
-  std::memset(wide_counts_, 0, hot_ * sizeof(std::uint32_t));
-  auto* counters = reinterpret_cast<std::uint32_t*>(
-      pinned_main_ + flags_offset_ + std::size_t{layer} * 2 * kLine);
-  expert_helper::PostWideLaunch(
-      x_half, ids, weights, map_main_ + std::size_t{layer} * experts_,
-      cold_main_ + std::size_t{layer} * experts_, wide_counts_main_,
-      wide_in_main_, counters,
-      reinterpret_cast<std::uint32_t*>(pinned_main_ + picks_offset_) +
-          std::size_t{layer} * experts_,
-      arrived_main_, n, hidden_, used_, stream);
+  exchange_->PostWide(layer, x_half, ids, weights, n, stream);
 }
 
 bool ExpertHelper::LaunchWide(std::uint32_t layer, std::uint32_t n,
@@ -1059,13 +929,12 @@ bool ExpertHelper::LaunchWide(std::uint32_t layer, std::uint32_t n,
   const std::size_t slots = std::size_t{n} * used_;
   // Tile map: 128-row tiles over each local expert's rows.
   std::int32_t* tiles_host =
-      wide_tiles_host_ + std::size_t{wide_ring_++ % 4} * wide_tile_cap_;
+      mailbox_->wide_tiles() + std::size_t{wide_ring_++ % 4} * wide_tile_cap_;
   std::int32_t* tiles_dev =
       wtiles_ + std::size_t{(wide_ring_ - 1) % 4} * wide_tile_cap_;
   std::uint32_t n_tiles = 0;
   for (std::uint32_t j = 0; j < hot_; ++j) {
-    const std::uint32_t count =
-        reinterpret_cast<const volatile std::uint32_t*>(wide_counts_)[j];
+    const std::uint32_t count = mailbox_->wide_counts()[j];
     for (std::uint32_t t = 0; t < (count + 127) / 128; ++t)
       tiles_host[n_tiles++] = static_cast<std::int32_t>(j | (t << 16));
   }
@@ -1074,7 +943,7 @@ bool ExpertHelper::LaunchWide(std::uint32_t layer, std::uint32_t n,
   if (std::getenv("GUFO_EXPERT_TRACE") != nullptr) {
     std::uint64_t total = 0;
     for (std::uint32_t j = 0; j < hot_; ++j)
-      total += reinterpret_cast<const volatile std::uint32_t*>(wide_counts_)[j];
+      total += mailbox_->wide_counts()[j];
     std::fprintf(
         stderr,
         "[expert-trace] wide layer %u n=%u hot picks %llu of %u tiles %u\n",
@@ -1082,11 +951,11 @@ bool ExpertHelper::LaunchWide(std::uint32_t layer, std::uint32_t n,
   }
   const Layer& w = layer_[layer];
   auto* counters = reinterpret_cast<std::uint32_t*>(
-      pinned_helper_ + flags_offset_ + std::size_t{layer} * 2 * kLine);
+      pinned_helper_ + mailbox_->layout().RequestsOffset(layer));
   auto* answers = reinterpret_cast<std::uint32_t*>(
       reinterpret_cast<char*>(counters) + kLine);
-  auto* fault =
-      reinterpret_cast<std::uint32_t*>(pinned_helper_ + fault_offset_);
+  auto* fault = reinterpret_cast<std::uint32_t*>(
+      pinned_helper_ + mailbox_->layout().fault_offset);
   if (n_tiles != 0 &&
       hipMemcpyAsync(tiles_dev, tiles_host, n_tiles * sizeof(std::int32_t),
                      hipMemcpyHostToDevice, stream_) != hipSuccess)
@@ -1094,8 +963,7 @@ bool ExpertHelper::LaunchWide(std::uint32_t layer, std::uint32_t n,
   expert_helper::WaitOnlyLaunch(counters, answers, fault, nullptr, layer, true,
                                 timeout_ticks_, stream_);
   if (++wide_calls_ % 480 == 0) {
-    const auto waited_now = *reinterpret_cast<const volatile std::uint64_t*>(
-        pinned_ + wide_waited_offset_);
+    const auto waited_now = *mailbox_->wide_waited();
     std::fprintf(stderr,
                  "[expert-split] %llu wide layers so far (last n=%u): the main "
                  "device waited %.1f ms per layer for the helper\n",
@@ -1132,7 +1000,7 @@ bool ExpertHelper::LaunchWide(std::uint32_t layer, std::uint32_t n,
   (void)slots;
   MoeEpilogueVec4F16(wdown_, ww_, wzeros_, wzero_gate_, 0, wpartial_, n, used_,
                      hidden_, stream_);
-  if (hipMemcpyAsync(wide_out_, wpartial_,
+  if (hipMemcpyAsync(mailbox_->wide_out(), wpartial_,
                      std::size_t{n} * hidden_ * sizeof(float),
                      hipMemcpyDeviceToHost, stream_) != hipSuccess)
     return Fail(error_msg, "wide partial download");
@@ -1143,24 +1011,11 @@ bool ExpertHelper::LaunchWide(std::uint32_t layer, std::uint32_t n,
 
 void ExpertHelper::WaitAddWide(std::uint32_t layer, float* out, std::uint32_t n,
                                hipStream_t stream) const {
-  auto* counters = reinterpret_cast<std::uint32_t*>(
-      pinned_main_ + flags_offset_ + std::size_t{layer} * 2 * kLine);
-  auto* fault = reinterpret_cast<std::uint32_t*>(pinned_main_ + fault_offset_);
-  expert_helper::WaitOnlyLaunch(
-      counters,
-      reinterpret_cast<const std::uint32_t*>(
-          reinterpret_cast<const char*>(counters) + kLine),
-      fault,
-      reinterpret_cast<unsigned long long*>(pinned_main_ + wide_waited_offset_),
-      layer, false, timeout_ticks_, stream);
-  expert_helper::AddPartialLaunch(out, wide_out_main_, fault,
-                                  std::size_t{n} * hidden_, stream);
+  exchange_->WaitAddWide(layer, out, n, stream);
 }
 
 void ExpertHelper::Abandon() {
-  auto* fault =
-      reinterpret_cast<volatile std::uint32_t*>(pinned_ + fault_offset_);
-  *fault = kAbandoned;
+  mailbox_->MarkAbandoned();
   std::string ignored;
   (void)Synchronize(&ignored);
   (void)CheckFault(&ignored);
@@ -1169,25 +1024,10 @@ void ExpertHelper::Abandon() {
 bool ExpertHelper::CheckFault(std::string* error_msg) {
   // Both sides are drained: make every answer count equal its request count,
   // so a pass that ended early leaves nothing pending.
-  auto* fault =
-      reinterpret_cast<volatile std::uint32_t*>(pinned_ + fault_offset_);
-  bool clean = true;
-  for (std::uint32_t l = 0; l < layers_; ++l) {
-    auto* requests = reinterpret_cast<volatile std::uint32_t*>(
-        pinned_ + flags_offset_ + std::size_t{l} * 2 * kLine);
-    auto* answers = reinterpret_cast<volatile std::uint32_t*>(
-        pinned_ + flags_offset_ + std::size_t{l} * 2 * kLine + kLine);
-    if (*requests != *answers) {
-      *answers = *requests;
-      clean = false;
-    }
-  }
-  const std::uint32_t stuck = *fault;
-  *fault = 0;
+  const std::uint32_t stuck = mailbox_->ResolveFault();
   if (stuck != 0 && stuck != kAbandoned)
     return Fail(error_msg, "layer " + std::to_string(stuck - 1) +
                                " timed out waiting for the other device");
-  (void)clean;
   return true;
 }
 

@@ -92,7 +92,9 @@ add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
   rocm/executor.cpp
   rocm/executor_layers.cpp
   rocm/executor_passes.cpp
+  rocm/expert_exchange.cpp
   rocm/expert_helper.cpp
+  rocm/expert_mailbox.cpp
   rocm/kv_swap.cpp
   ${QFN_NPU_SOURCES}
   rocm/stages.cpp

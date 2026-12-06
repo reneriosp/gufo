@@ -15,7 +15,9 @@
 
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/expert_exchange.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/expert_helper_interface.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/expert_mailbox.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/expert_plan.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -75,9 +77,12 @@ public:
   /// True when `layer` has routed experts on the helper.
   [[nodiscard]] bool Serves(std::uint32_t layer,
                             std::uint32_t rows) const noexcept override {
-    return layer < served_.size() && served_[layer] &&
-           (rows <= kNarrowRows || wide_ok_[layer]);
+    return exchange_->Serves(layer, rows);
   }
+  /// The mailbox and the main-device exchange this helper works with (owned
+  /// by it when made by Create).
+  [[nodiscard]] ExpertMailbox& mailbox() const noexcept { return *mailbox_; }
+  [[nodiscard]] ExpertExchange& exchange() const noexcept { return *exchange_; }
 
   // ---- Main device (call with it current, on the executor's stream) ----
 
@@ -96,10 +101,10 @@ public:
   /// Sizes the wide route for passes of up to `rows` rows.
   bool EnableWide(std::uint32_t rows, std::string* error_msg) override;
   [[nodiscard]] std::uint32_t wide_rows() const noexcept override {
-    return wide_cap_;
+    return exchange_->wide_rows();
   }
   [[nodiscard]] bool ServesWide(std::uint32_t layer) const noexcept override {
-    return wide_cap_ != 0 && layer < served_.size() && served_[layer];
+    return exchange_->ServesWide(layer);
   }
   /// Main device: like Post, for `n` F16 rows; masks the helper's experts in
   /// `ids` and zeroes their `weights` in place.
@@ -156,11 +161,15 @@ private:
     const void* source[3]{nullptr, nullptr, nullptr};
     std::size_t slab[3]{0, 0, 0};
   };
-  struct Mailbox;  // pinned memory shared by both devices
 
   bool Body(std::uint32_t n, std::uint32_t lo, std::uint32_t hi,
             std::string* error_msg);
 
+  // Destroyed last-to-first: the exchange before the mailbox it points into.
+  std::unique_ptr<ExpertMailbox> owned_mailbox_;
+  std::unique_ptr<ExpertExchange> owned_exchange_;
+  ExpertMailbox* mailbox_{nullptr};
+  ExpertExchange* exchange_{nullptr};
   int device_{-1};
   int main_device_{-1};
   std::uint32_t hot_{0};
@@ -173,22 +182,10 @@ private:
   double share_{0};
   std::uint64_t timeout_ticks_{0};
   std::vector<bool> served_;
-  std::vector<bool> wide_ok_;  // Q4_K gate/up: more than 8 rows allowed
-  std::uint32_t* arrived_main_{nullptr};
   std::vector<Layer> layer_;
   hipStream_t stream_{nullptr};
-  // Pinned memory and its two device views.
-  char* pinned_{nullptr};
-  char* pinned_main_{nullptr};
+  // The mailbox as the helper device sees it.
   char* pinned_helper_{nullptr};
-  std::size_t flags_offset_{0};
-  std::size_t mailbox_offset_{0};
-  std::size_t mailbox_stride_{0};
-  std::size_t out_offset_{0};
-  std::size_t fault_offset_{0};
-  std::size_t picks_offset_{0};
-  std::size_t waited_offset_{0};
-  std::size_t wide_waited_offset_{0};
   std::uint64_t wide_waited_logged_{0};
   std::uint64_t wide_calls_{0};
   std::uint64_t waited_logged_{0};
@@ -202,10 +199,8 @@ private:
   void* swap_staging_{nullptr};
   std::vector<std::int32_t> hot_flags_;  // expert -> local index, per layer
   std::string decode_stats_path_;
-  // Expert -> local index (or -1) per layer, one copy per device.
-  std::int32_t* map_main_{nullptr};
-  /// Expert -> index in the main device's (possibly cold-only) tensors.
-  std::int32_t* cold_main_{nullptr};
+  // Expert -> local index (or -1) per layer (the main device's copy is the
+  // exchange's).
   std::int32_t* map_helper_{nullptr};
   // Helper scratch.
   float* x_{nullptr};
@@ -214,16 +209,8 @@ private:
   float* down_e_{nullptr};
   std::int32_t* ids_hot_{nullptr};
   std::uint32_t* arrived_{nullptr};
-  // Wide route: pinned mailboxes and the helper's scratch.
-  std::uint32_t wide_cap_{0};
-  char* wide_in_{nullptr};       // pinned host
-  char* wide_in_main_{nullptr};  // device views
+  // Wide route: the helper's view of the wide mailbox and its scratch.
   char* wide_in_helper_{nullptr};
-  float* wide_out_{nullptr};  // pinned host
-  float* wide_out_main_{nullptr};
-  std::uint32_t* wide_counts_{nullptr};  // pinned, one per local expert
-  std::uint32_t* wide_counts_main_{nullptr};
-  std::int32_t* wide_tiles_host_{nullptr};  // pinned ring of tile maps
   std::size_t wide_tile_cap_{0};
   unsigned wide_ring_{0};
   __half* wx_{nullptr};
