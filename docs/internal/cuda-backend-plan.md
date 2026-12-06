@@ -245,3 +245,14 @@ Whole-engine CUDA port; paged KV, preemption, idle spill, prefix cache, NPU, vis
 - ABI `include/gufo/cuda_plugin_abi.h`; loader + budget `src/runtime/cuda/{plugin_loader,budget}.{hpp,cpp}` (`gufo_cuda_host`); plugin `src/runtime/cuda/plugin/` (one exported symbol, version script `plugin.map`);
   `cmake/CudaPlugin.cmake` (`-DGUFO_ENABLE_CUDA=ON`, tests in `tests/runtime/cuda`, `-DGUFO_CUDA_TESTS=ON` builds them without BUILD_TESTING); launcher modes `--gpu r9700+cuda|expert-cuda` and `DRY_RUN=1` in `run-gufo.sh`.
   The server does not yet call the loader nor understand `--cuda-mode`.
+
+## 11. Track E results (2026-12-06, first end-to-end run) [measured]
+- Setup: Flash-Next UD-Q4_K_XL on the iGPU (no NPU, ctx 32768, 1 session), 4 greedy prompts x N rounds on one server (`gufo-merge-040/fn_soak.sh`, `fn_regress.sh`), tokens/s from the server timings.
+- **CUDA helper works end to end**: `run-gufo.sh --gpu expert-cuda` (`GUFO_EXPERT_CUDA=1`): plugin loaded from `/g/libgufo_cuda.so`, 98 hot experts per layer on the RTX 5070 Ti (13.7 GiB), expected share of picks 48% (measured 43.9% over 513k decode picks).
+  5 rounds on one server: **identical text every round** (deterministic), no crash, no fault in the container log.
+- Speed, warm rounds (code / prose / JSON / B-tree): CUDA helper 76 / 48 / 104 / 71; the R9700 helper (197 experts, share 73%) 87 / 50 / 108 / 71; cold first round: CUDA 50 / 38 / 90 / 54, R9700 68 / 41 / 84 / 55.
+  So the 5070 Ti with half the experts delivers 88-100% of the R9700 helper's decode speed.
+- Text vs the R9700-helper run: 1 of 4 prompts bit-identical; the others agree for 240-750 characters then diverge at near-tie wording (cross-vendor float differences, as predicted in E-K7); not a defect.
+- ROCm-only regression after the interface/mailbox/exchange refactor (E, E2, B) on the same 4 prompts: hashes identical to the pre-refactor build, speeds within noise.
+- Hand-over cost [measured, plugin test]: ~50 us per layer round trip (n=1) incl. helper wake-up and the expert GEMVs; the CUDA GEMV decode kernels reach 75-88% of the 5070 Ti's bandwidth bound.
+- Bugs found by the integration run: the plugin copy in a build tree can be stale relative to the helper sources (build `gufo_cuda_plugin` together with `gufo`; the CMake post-build step copies it next to `gufo`).
