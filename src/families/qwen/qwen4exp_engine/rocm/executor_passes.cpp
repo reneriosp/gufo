@@ -60,7 +60,10 @@ bool Executor::RunImpl(Session& session, std::uint64_t key, bool graph,
   key |= std::uint64_t{executor_id_} << 58;
   // A batch shape runs eagerly once before it is captured: the first pass
   // grows the GEMM tier's arena, which capture forbids.
-  if (graph && session.warmed_.contains(key)) {
+  // GUFO_NO_GRAPHS=1 runs every pass eagerly: the launch-timing shim
+  // (tools/kprof) needs plain launches to time them one by one.
+  static const bool no_graphs = std::getenv("GUFO_NO_GRAPHS") != nullptr;
+  if (graph && !no_graphs && session.warmed_.contains(key)) {
     hipGraphExec_t exec = nullptr;
     bool enqueued = false;
     if (const auto it = session.graphs_.find(key);
