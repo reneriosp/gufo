@@ -43,13 +43,42 @@ namespace gufo::hip {
   return status;
 }
 
+[[nodiscard]] inline bool CurrentDeviceIsDiscrete() {
+  int device = 0;
+  int integrated = 1;
+  if (hipGetDevice(&device) != hipSuccess ||
+      hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated,
+                            device) != hipSuccess) {
+    (void)hipGetLastError();
+    return false;
+  }
+  return integrated == 0;
+}
+
 /// Session state and scratch. On the gfx1151 APU the device heap is a cap
 /// below physical unified memory (ttm.pages_limit, half of RAM by default)
 /// while managed allocations draw on the whole system pool. Both are the
 /// same DRAM, so kernels see identical memory either way.
+///
+/// A discrete card is different: its managed memory is host RAM behind PCIe,
+/// so a kernel that reads session state or rollback rows there runs several
+/// times slower (on the R9700 the recurrent-state kernel ran 10x slower and
+/// the card drew half its power once the weights left less than
+/// kDispatchReserve free, which halved decode speed). Session state goes to
+/// the card whenever it fits above a 1 GiB reserve, and to managed memory
+/// otherwise.
 [[nodiscard]] inline hipError_t AllocateDevice(void** pointer,
                                                std::size_t bytes) {
   std::size_t free_bytes = 0;
+  if (CurrentDeviceIsDiscrete()) {
+    // Keep 1 GiB of the card's memory free for command submission.
+    constexpr std::uint64_t kDiscreteReserve = 1ull << 30;
+    std::size_t total = 0;
+    if (mem::MemGetInfo(&free_bytes, &total) == hipSuccess &&
+        !(bytes <= free_bytes && free_bytes - bytes >= kDiscreteReserve))
+      return AllocateManaged(pointer, bytes);
+    return AllocateDeviceOrManaged(pointer, bytes);
+  }
   std::size_t total_bytes = 0;
   if (mem::MemGetInfo(&free_bytes, &total_bytes) != hipSuccess ||
       !HeapFitsAboveReserve(free_bytes, bytes)) {
