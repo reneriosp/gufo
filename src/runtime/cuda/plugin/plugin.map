@@ -1,0 +1,7 @@
+/* Linker version script: the plugin exports exactly one symbol. */
+{
+  global:
+    gufo_cuda_plugin_entry_v1;
+  local:
+    *;
+};

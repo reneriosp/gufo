@@ -2,7 +2,7 @@
 # run-gufo.sh - launcher for the Gufo text server (Qwen3.8 Flash-Next Q4_K_XL, MTP drafting) in a container.
 #
 # USAGE
-#   run-gufo.sh [--gpu igpu|r9700|both|split|expert] [--npu|--no-npu] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
+#   run-gufo.sh [--gpu igpu|r9700|both|split|expert|r9700+cuda|expert-cuda] [--npu|--no-npu] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
 #
 #   The old form `run-gufo.sh [--npu] [context] [sessions]` still works (the context default is unchanged; sessions now default to 3).
 #   Every setting is an environment variable with the default shown below; a variable that is unset is simply
@@ -60,6 +60,13 @@
 #           experts; default tools/expert-hot/qwen38-flash-next.txt: decode picks over 46 varied prompts, thinking on and off), EXPERT_DECODE_STATS=<file> (the server rewrites it
 #           with how often each expert was picked in decode passes: the same format, to use as EXPERT_HOT; its log
 #           line "[expert-split] ... hot experts took N% of decode picks" shows how well the hot sets fit the workload).
+#   r9700+cuda, expert-cuda   EXPERIMENTAL: also use the NVIDIA RTX 50 card (CUDA plugin, docs/internal/cuda-backend-plan.md). r9700+cuda is
+#           the R9700 server (name gufo-r9700-cuda, port 8081) with a CUDA layer stage; expert-cuda is the iGPU server with a CUDA expert
+#           helper (Flash-Next only). The launcher passes the /dev/nvidia* nodes, a read-only bind of the host's libcuda
+#           (LIBCUDA=<file> overrides the lookup), GUFO_CUDA_DEVICE=<PCI address from nvidia-smi> (CUDA_PCI=<address> picks
+#           the card) and CUDA_DEVICE_ORDER=PCI_BUS_ID, refuses when nvidia-smi or the card is missing or it has under 4 GiB
+#           free, and appends `--cuda-mode <name>` to the server. The server side is NOT implemented yet.
+#   DRY_RUN=1 (any mode) prints the final `podman run` command, one argument per line, and exits without running anything.
 #   The HIP device of each card is looked up by its KFD gfx_target_version (gfx1151 = 110501, gfx1201 = 120001),
 #   never by position, because adding a card renumbers the others.
 #
@@ -241,7 +248,18 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-case "$GPU" in igpu|r9700|both|split|expert) ;; *) echo "bad --gpu: '$GPU' (igpu, r9700, both, split or expert)" >&2; exit 2 ;; esac
+case "$GPU" in igpu|r9700|both|split|expert|r9700+cuda|expert-cuda) ;; *) echo "bad --gpu: '$GPU' (igpu, r9700, both, split, expert, r9700+cuda or expert-cuda)" >&2; exit 2 ;; esac
+# CUDA modes (experimental, see GPU SELECTION): the AMD side is the plain r9700 or expert server, CUDA_MODE adds the NVIDIA card.
+# CUDA_MODE is exported so the re-run as RUN_AS keeps it.
+CUDA_MODE=${CUDA_MODE:-}
+case "$GPU" in
+  r9700+cuda) CUDA_MODE=r9700+cuda; GPU=r9700; ;;
+  expert-cuda) CUDA_MODE=expert-cuda; GPU=igpu ;;
+esac
+export CUDA_MODE
+[ "$CUDA_MODE" = expert-cuda ] && [ "${MODEL_FAMILY:-}" = qwen4 ] && { echo "--gpu expert-cuda: the expert helper is for Flash-Next only" >&2; exit 2; }
+# DRY_RUN=1: no NPU power handling and no root re-run, the command is only printed (see below)
+[ -n "${DRY_RUN:-}" ] && NPU_POWER_DONE=${NPU_POWER_DONE:-1}
 APP_DIR_FOR_QWEN4=$(dirname "$(readlink -f "$0")")
 
 # --model qwen4: one preset for the Qwen4-35B-A3B files (see QWEN4 above). Idempotent: the `both` mode re-runs this script.
@@ -332,7 +350,7 @@ fi
 if [ "$GPU" = r9700 ]; then
   if [ "$NPU" = 1 ]; then echo "--gpu r9700: the NPU belongs to the iGPU's server; ignoring --npu" >&2; fi
   NPU=0
-  : "${NAME:=gufo-r9700}" "${PORT:=8081}"
+  : "${NAME:=gufo-r9700${CUDA_MODE:+-cuda}}" "${PORT:=8081}"
   # Never the iGPU server's cache. The R9700's own directory is used only when the profile wants a disk cache
   # (preempt profiles, IDLE_SPILL_S) or CACHE_DISK_DIR names one; `plain` has none.
   CACHE_DEFAULT_DIR=$APP_DIR/cache/gufo-paged-r9700
@@ -454,7 +472,7 @@ if ss -ltn 2>/dev/null | awk '{print $4}' | grep -q "^127.0.0.1:$PORT\$" && ! po
 fi
 busy=$(cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null | sort -n | tail -1)
 [ "${busy:-0}" -gt 20 ] 2>/dev/null && echo "warning: GPU is ${busy}% busy; another server may be using it." >&2
-[ -n "$CACHE_DISK_DIR" ] && mkdir -p "$CACHE_DISK_DIR"
+[ -n "$CACHE_DISK_DIR" ] && [ -z "${DRY_RUN:-}" ] && mkdir -p "$CACHE_DISK_DIR"
 
 # ---- container arguments ----
 set -- podman run --name "$NAME" --device /dev/kfd --device /dev/dri --group-add keep-groups \
@@ -530,6 +548,30 @@ if [ $NPU = 1 ]; then
   set -- "$@" --device /dev/accel/accel0 -v "$NPU_DIR/tools/npu":/npu:ro,Z \
     -e GUFO_NPU_DIR=/npu -e GUFO_NPU_WHOLE=1 -e GUFO_TWO_BANK=1 -e "GUFO_PREFILL_CHUNK=$CHUNK"
 fi
+# CUDA modes: the NVIDIA card and the host's libcuda go into the container (nothing is installed; the plugin dlopens libcuda.so.1)
+if [ -n "$CUDA_MODE" ]; then
+  command -v nvidia-smi >/dev/null 2>&1 || { echo "--gpu $CUDA_MODE: nvidia-smi not found (NVIDIA driver not installed?)" >&2; exit 1; }
+  cuda_row=$(nvidia-smi --query-gpu=pci.bus_id,memory.free,driver_version --format=csv,noheader,nounits 2>/dev/null | { if [ -n "${CUDA_PCI:-}" ]; then grep -i -- "${CUDA_PCI#0000}" || true; else head -1; fi; } | head -1)
+  [ -n "$cuda_row" ] || { echo "--gpu $CUDA_MODE: no NVIDIA GPU found by nvidia-smi${CUDA_PCI:+ at $CUDA_PCI}" >&2; exit 1; }
+  cuda_pci=$(echo "$cuda_row" | awk -F', *' '{print $1}'); cuda_free=$(echo "$cuda_row" | awk -F', *' '{print $2}'); cuda_drv=$(echo "$cuda_row" | awk -F', *' '{print $3}')
+  case "$cuda_pci" in ????????:*) cuda_pci=${cuda_pci#????} ;; esac   # nvidia-smi: 00000000:03:00.0 -> 0000:03:00.0
+  cuda_pci=$(echo "$cuda_pci" | tr 'A-F' 'a-f')
+  case "$cuda_free" in ''|*[!0-9]*) echo "--gpu $CUDA_MODE: cannot read the free memory of $cuda_pci (got '$cuda_free')" >&2; exit 1 ;; esac
+  [ "$cuda_free" -ge 4096 ] || { echo "--gpu $CUDA_MODE: the NVIDIA GPU $cuda_pci has only $cuda_free MiB free (need at least 4096); stop whatever uses it" >&2; exit 1; }
+  cuda_lib=${LIBCUDA:-}
+  if [ -z "$cuda_lib" ]; then
+    [ -e "/usr/lib/x86_64-linux-gnu/libcuda.so.$cuda_drv" ] && cuda_lib=/usr/lib/x86_64-linux-gnu/libcuda.so.$cuda_drv
+    [ -n "$cuda_lib" ] || cuda_lib=$(ls /usr/lib/x86_64-linux-gnu/libcuda.so.*.* 2>/dev/null | head -1)
+  fi
+  [ -n "$cuda_lib" ] && [ -e "$cuda_lib" ] || { echo "--gpu $CUDA_MODE: no host libcuda.so.<driver> found under /usr/lib/x86_64-linux-gnu (set LIBCUDA=<file>)" >&2; exit 1; }
+  cuda_lib=$(readlink -f "$cuda_lib")
+  for n in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools; do
+    [ -e "$n" ] && set -- "$@" --device "$n"
+  done
+  set -- "$@" -v "$cuda_lib":/usr/lib/x86_64-linux-gnu/libcuda.so.1:ro -e "GUFO_CUDA_DEVICE=$cuda_pci" -e CUDA_DEVICE_ORDER=PCI_BUS_ID
+  echo "CUDA: $CUDA_MODE on NVIDIA GPU $cuda_pci ($cuda_free MiB free, driver $cuda_drv), libcuda $cuda_lib" >&2
+  echo "note: the server side of the CUDA modes is not implemented yet: the server will not understand --cuda-mode $CUDA_MODE" >&2
+fi
 if [ $DETACH = 1 ]; then set -- "$@" -d; else set -- "$@" --rm; fi
 for v in GUFO_STATE_HOST_MIB GUFO_STATE_DEVICE_RESERVE_MIB; do eval "x=\${$v:-}"; [ -n "$x" ] && set -- "$@" -e "$v=$x"; done
 [ -n "${CACHE_DISK_BACKING_MIB:-}" ] && set -- "$@" -e "GUFO_CACHE_DISK_BACKING_MIB=$CACHE_DISK_BACKING_MIB"
@@ -599,10 +641,13 @@ if [ $PREEMPT = 1 ]; then
   set -- "$@" --paged-kv-preempt on
   [ $PARTIAL = 1 ] && set -- "$@" --paged-kv-preempt-partial on
 fi
+[ -n "$CUDA_MODE" ] && set -- "$@" --cuda-mode "$CUDA_MODE"
 # shellcheck disable=SC2086
 [ -n "${EXTRA_ARGS:-}" ] && set -- "$@" $EXTRA_ARGS
 
 echo "profile=$PROFILE npu=$NPU context=$CONTEXT sessions=$SESSIONS port=127.0.0.1:$PORT cache-ram=$CACHE_RAM disk=${CACHE_DISK_DIR:-none} build=$GUFO_BUILD" >&2
+
+if [ -n "${DRY_RUN:-}" ]; then printf '%s\n' "$@"; exit 0; fi   # DRY_RUN=1: print the command, one argument per line
 
 podman rm -f "$NAME" >/dev/null 2>&1   # our own name only
 if [ $NPU = 1 ] && [ -z "${NPU_POWER_DONE:-}" ]; then

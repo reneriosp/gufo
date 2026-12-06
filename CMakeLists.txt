@@ -2259,6 +2259,7 @@ endfunction()
   endif()
 endif()
 
+include(cmake/CudaPlugin.cmake)
 include(cmake/TargetGraph.cmake)
 if (BUILD_TESTING)
   # Record the real link edges here, where every target

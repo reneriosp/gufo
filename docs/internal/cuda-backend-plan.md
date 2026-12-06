@@ -231,3 +231,17 @@ Whole-engine CUDA port; paged KV, preemption, idle spill, prefix cache, NPU, vis
   Teardown rule [measured]: unregister with CUDA first, then HIP, then free; a probe that unregistered in another order segfaulted at exit. Still to verify in phase 2: RTLD_LOCAL plugin with duplicate mangled symbols, signal handlers.
 - 0e Config: Qwen4 = 40 trunk layers (+1 MTP block), hidden 2048, 4 hc streams, 16 q heads / **2 kv heads x 256 dim** (K+V F16 = 2 KiB per token per attention layer; 400k tokens = 0.8 GB per attention layer), attention every 4th layer
   (10 layers), 256 experts / 8 used, expert ff 512, GDN 32 v heads x 128 state (2 MiB/layer), **`ple.layers = [1]`: PLE injection is in the front of the model, so a middle CUDA stage never needs PLE/n-gram**, context 1,048,576.
+
+## Track E interface (added with the ROCm-side extraction)
+- `src/families/qwen/qwen4exp_engine/rocm/expert_helper_interface.hpp`: `IExpertHelper` = `IExpertHelperDevice` (helper-device role, host side: device/hot_per_layer/resident_bytes/launches/expected_share,
+  EnableWide, Launch, LaunchWide, CheckFault, Abandon, Synchronize, NotePass, Rebalance) + `IExpertHelperExchange` (main-device role: Serves, Post, WaitAdd, wide_rows, ServesWide, PostWide,
+  WaitAddWide, constants kMaxRows/kNarrowRows/kAbandoned). `Executor` holds `unique_ptr<IExpertHelper>`; `ExpertHelper` (ROCm) implements both. Factories (`Create`, `MakePlan`) stay on the
+  concrete class and are called only from `engine.cpp` (the place that will pick the vendor).
+- A CUDA helper implements `IExpertHelperDevice`; the exchange kernels run on the main (ROCm) device against the shared pinned mailbox, so the CUDA path needs a ROCm-side class implementing
+  `IExpertHelperExchange` over a mailbox the CUDA side also maps, and a small composite `IExpertHelper` forwarding to both. The mailbox layout/ownership is currently inside `ExpertHelper::Mailbox`
+  (private members `pinned_*`, offsets); factoring it out is the first step of the CUDA work.
+
+## 10. Phase 2 work package D: plugin skeleton (2026-12-06)
+- ABI `include/gufo/cuda_plugin_abi.h`; loader + budget `src/runtime/cuda/{plugin_loader,budget}.{hpp,cpp}` (`gufo_cuda_host`); plugin `src/runtime/cuda/plugin/` (one exported symbol, version script `plugin.map`);
+  `cmake/CudaPlugin.cmake` (`-DGUFO_ENABLE_CUDA=ON`, tests in `tests/runtime/cuda`, `-DGUFO_CUDA_TESTS=ON` builds them without BUILD_TESTING); launcher modes `--gpu r9700+cuda|expert-cuda` and `DRY_RUN=1` in `run-gufo.sh`.
+  The server does not yet call the loader nor understand `--cuda-mode`.
