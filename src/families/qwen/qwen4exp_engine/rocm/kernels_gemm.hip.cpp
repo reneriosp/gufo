@@ -52,6 +52,10 @@ __device__ __forceinline__ v8f WmmaBf16(v16h a, v16h b, v8f c) {
   return ::gufo::ext::wmma::Bf16(a, b, c);
 }
 
+__device__ __forceinline__ v8f WmmaBf16Dup(v16h a, v16h b, v8f c) {
+  return ::gufo::ext::wmma::Bf16Dup(a, b, c);
+}
+
 /// W8A8TailKernel limits: tokens past the last full tile and K width.
 constexpr std::size_t kW8A8TailMaxTokens = 16;
 
@@ -63,7 +67,7 @@ using int32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
 
 __device__ __forceinline__ int32x8_t WmmaI8(int32x4_t a, int32x4_t b,
                                             int32x8_t c) {
-  return ::gufo::ext::wmma::Iu8<true>(a, b, c);
+  return ::gufo::ext::wmma::Iu8Dup<true>(a, b, c);
 }
 
 // Preserve the separate scale/SiLU kernel's F32 intermediates before narrowing.
@@ -2289,16 +2293,22 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
           __builtin_memcpy(&b_hi, &c[2], 32);
 #pragma unroll
           for (int i = 0; i < kWaveRowTiles; ++i) {
+            // The A and B fragments are read by lane % 16 (both half-waves
+            // hold the same data), except the register weights, whose peer
+            // halves differ.
             if constexpr (kBf16) {
               // One K16 chain in K order for every token.
-              acc[i][j] = WmmaBf16(a_lo[i], b_lo, acc[i][j]);
-              acc[i][j] = WmmaBf16(a_hi[i], b_hi, acc[i][j]);
+              acc[i][j] = WmmaBf16Dup(a_lo[i], b_lo, acc[i][j]);
+              acc[i][j] = WmmaBf16Dup(a_hi[i], b_hi, acc[i][j]);
             } else if constexpr (kHalfWeights) {
-              acc[i][j] = Wmma(a_lo[i], b_lo, acc[i][j]);
-              acc_high[i][j] = Wmma(a_hi[i], b_hi, acc_high[i][j]);
-            } else {
+              acc[i][j] = WmmaDup(a_lo[i], b_lo, acc[i][j]);
+              acc_high[i][j] = WmmaDup(a_hi[i], b_hi, acc_high[i][j]);
+            } else if constexpr (kRegisterWeights) {
               acc[i][j] = Wmma(a_lo[i], b_lo, acc[i][j]);
               acc[i][j] = Wmma(a_hi[i], b_hi, acc[i][j]);
+            } else {
+              acc[i][j] = WmmaDup(a_lo[i], b_lo, acc[i][j]);
+              acc[i][j] = WmmaDup(a_hi[i], b_hi, acc[i][j]);
             }
           }
         }

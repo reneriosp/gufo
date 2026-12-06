@@ -575,6 +575,12 @@ __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
   return ::gufo::ext::wmma::F16(a, b, c);
 }
 
+/// Wmma for fragments loaded by lane % 16 (both half-waves hold the same
+/// data): identical results, and gfx12 skips the cross-lane permutes.
+__device__ __forceinline__ v8f WmmaDup(v16h a, v16h b, v8f c) {
+  return ::gufo::ext::wmma::F16Dup(a, b, c);
+}
+
 inline unsigned Blocks(std::size_t count) {
   return static_cast<unsigned>((count + kThreads - 1) / kThreads);
 }

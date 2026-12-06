@@ -144,6 +144,53 @@ extern "C" hipError_t hipLaunchKernel(const void* f, dim3 grid, dim3 block,
   static std::once_flag started;
   std::call_once(started, [] { std::thread(Reporter).detach(); });
   static const bool noev = std::getenv("KPROF_NOEVENTS") != nullptr;
+  // KPROF_SKIP=substr[@gridx],substr...: do not launch matching kernels (also
+  // while a graph is captured), to measure what a kernel family really costs.
+  static const std::vector<std::string> skips = [] {
+    std::vector<std::string> v;
+    if (const char* e = std::getenv("KPROF_SKIP")) {
+      std::string s(e), cur;
+      for (char c : s + ",") {
+        if (c == ',') { if (!cur.empty()) v.push_back(cur); cur.clear(); }
+        else cur += c;
+      }
+    }
+    return v;
+  }();
+  if (!skips.empty()) {
+    std::string n;
+    { std::lock_guard lock(mu); n = NameOf(f, stream); }
+    for (const auto& k : skips) {
+      auto at = k.find('@');
+      if (n.find(k.substr(0, at)) == std::string::npos) continue;
+      if (at != std::string::npos && grid.x != std::stoul(k.substr(at + 1))) continue;
+      return hipSuccess;
+    }
+  }
+  // KPROF_DUP=substr[@gridx],...: launch matching (idempotent) kernels twice;
+  // the tg drop is their true marginal cost, with valid data.
+  static const std::vector<std::string> dups = [] {
+    std::vector<std::string> v;
+    if (const char* e = std::getenv("KPROF_DUP")) {
+      std::string cur;
+      for (char c : std::string(e) + ",") {
+        if (c == ',') { if (!cur.empty()) v.push_back(cur); cur.clear(); }
+        else cur += c;
+      }
+    }
+    return v;
+  }();
+  if (!dups.empty()) {
+    std::string n;
+    { std::lock_guard lock(mu); n = NameOf(f, stream); }
+    for (const auto& k : dups) {
+      auto at = k.find('@');
+      if (n.find(k.substr(0, at)) == std::string::npos) continue;
+      if (at != std::string::npos && grid.x != std::stoul(k.substr(at + 1))) continue;
+      real(f, grid, block, args, shmem, stream);
+      break;
+    }
+  }
   if (noev) {
     kprof_mark("hipLaunchKernel(eager)", 0);
     return real(f, grid, block, args, shmem, stream);

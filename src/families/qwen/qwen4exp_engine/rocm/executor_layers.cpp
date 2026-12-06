@@ -1711,8 +1711,6 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
     RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
                c.num_experts, used, stream_);
   }
-  RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
-             c.num_experts, used, stream_);
   // Expert split, prefill chunks: the helper takes the hot experts of every
   // row (F16 rows and routing through pinned memory); here they are masked
   // out of the routing before the expert counts are taken, so the tile map

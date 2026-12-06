@@ -150,7 +150,7 @@ __device__ __forceinline__ int AccRowQ8(int i, int half) {
 template <bool Clamp, typename Int4, typename Int8>
 __device__ __forceinline__ Int8 WmmaIu8(const Int4& a, const Int4& b,
                                         const Int8& c) {
-  return ::gufo::ext::wmma::Iu8<Clamp>(a, b, c);
+  return ::gufo::ext::wmma::Iu8Dup<Clamp>(a, b, c);
 }
 
 // Integer matrix products reuse each Q8 weight across up to 48 inputs.

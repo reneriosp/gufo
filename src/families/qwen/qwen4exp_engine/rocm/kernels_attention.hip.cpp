@@ -1651,7 +1651,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
         const std::uint32_t d0 = ((s_kh * kKStepsPerWave) + ks) * 16;
         const v16h k_frag =
             LoadFrag(&k_lds[(((s_kb * 16) + sub) * kWmmaKStride) + d0]);
-        s_acc = Wmma(q_frag[ks], k_frag, s_acc);
+        s_acc = WmmaDup(q_frag[ks], k_frag, s_acc);
         if constexpr (kPackHeads) {
           // Bound temporary K fragments without changing the dot-product
           // sequence. Hoisting all eight LDS fragments raises register use.
@@ -1818,7 +1818,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
 #pragma unroll
         for (std::uint32_t kb = 0; kb < kKeyBlocks; ++kb) {
           const v16h p_frag = LoadFrag(&p_lds[(rb * 16) + sub][kb * 16]);
-          v8f next = Wmma(p_frag, v_frag[kb], o_acc[rb][t]);
+          v8f next = WmmaDup(p_frag, v_frag[kb], o_acc[rb][t]);
           if constexpr (!kPackHeads) {
             const std::uint32_t first_key = tile.block[0] * ratio;
             // WMMA's dot accumulation can change its last bits when zero
