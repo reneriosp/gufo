@@ -52,6 +52,21 @@ __device__ __forceinline__ v8f WmmaBf16(v16h a, v16h b, v8f c) {
   return ::gufo::ext::wmma::Bf16(a, b, c);
 }
 
+using v8h = __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16;
+
+/// WmmaDup on the fragment type the kernel stages: eight k per lane on gfx12
+/// (native layout), sixteen elsewhere.
+__device__ __forceinline__ v8f WmmaF(v16h a, v16h b, v8f c) {
+  return WmmaDup(a, b, c);
+}
+#if defined(__GFX12__)
+__device__ __forceinline__ v8f WmmaF(v8h a, v8h b, v8f c) {
+  using V8 = __attribute__((ext_vector_type(8))) _Float16;
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+      __builtin_bit_cast(V8, a), __builtin_bit_cast(V8, b), c);
+}
+#endif
+
 __device__ __forceinline__ v8f WmmaBf16Dup(v16h a, v16h b, v8f c) {
   return ::gufo::ext::wmma::Bf16Dup(a, b, c);
 }
@@ -2031,6 +2046,12 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   // activations.
   constexpr bool kRawWeights = kHalfWeights || kBf16;
   constexpr bool kRegisterWeights = kSsmConv;
+#if defined(__GFX12__)
+  constexpr bool kNative = !kBf16;
+#else
+  constexpr bool kNative = false;
+#endif
+  using FragT = std::conditional_t<kNative, v8h, v16h>;
   static_assert(!kRegisterWeights ||
                 (BM == 256 && BK == 2 && WM == 8 && WN == 1));
   constexpr int kRowTiles = BM / 16;
@@ -2244,9 +2265,32 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
       __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
       for (int kb = 0; kb < BK; ++kb) {
-        v16h a_lo[kWaveRowTiles];
-        v16h a_hi[kWaveRowTiles];
-        if constexpr (kRegisterWeights) {
+        FragT a_lo[kWaveRowTiles];
+        FragT a_hi[kWaveRowTiles];
+        if constexpr (kRegisterWeights && kNative) {
+          // Row r of the wave's 32 is owned by lane r; tile i's row sub is
+          // lane sub + 16 i, which keeps its own half-wave's eight k of each
+          // K16 product and sends the other half-wave's to lane ^ 16.
+          using v4u = __attribute__((__vector_size__(16))) std::uint32_t;
+          using v8u = __attribute__((__vector_size__(32))) std::uint32_t;
+          const v8u own_lo = __builtin_bit_cast(v8u, own_a_lo[kb]);
+          const v8u own_hi = __builtin_bit_cast(v8u, own_a_hi[kb]);
+          v4u keep_lo, keep_hi, recv_lo, recv_hi;
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            keep_lo[q] = half_id ? own_lo[4 + q] : own_lo[q];
+            keep_hi[q] = half_id ? own_hi[4 + q] : own_hi[q];
+            recv_lo[q] = XorLane(half_id ? own_lo[q] : own_lo[4 + q], 16);
+            recv_hi[q] = XorLane(half_id ? own_hi[q] : own_hi[4 + q], 16);
+          }
+#pragma unroll
+          for (int i = 0; i < kWaveRowTiles; ++i) {
+            const v4u lo = half_id == i ? keep_lo : recv_lo;
+            const v4u hi = half_id == i ? keep_hi : recv_hi;
+            __builtin_memcpy(&a_lo[i], &lo, 16);
+            __builtin_memcpy(&a_hi[i], &hi, 16);
+          }
+        } else if constexpr (kRegisterWeights) {
           using v8u = __attribute__((__vector_size__(32))) std::uint32_t;
           const v8u own_lo = __builtin_bit_cast(v8u, own_a_lo[kb]);
           const v8u own_hi = __builtin_bit_cast(v8u, own_a_hi[kb]);
@@ -2261,6 +2305,17 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
           for (int i = 0; i < kWaveRowTiles; ++i) {
             a_lo[i] = __builtin_bit_cast(v16h, half_id == i ? own_lo : peer_lo);
             a_hi[i] = __builtin_bit_cast(v16h, half_id == i ? own_hi : peer_hi);
+          }
+        } else if constexpr (kNative) {
+          // gfx12: a lane holds eight k of a K16 product (half-wave h:
+          // k 8h..8h+7), so it reads just its two chunks, h and 2 + h.
+#pragma unroll
+          for (int i = 0; i < kWaveRowTiles; ++i) {
+            const int row = (((wave_row * kWaveRowTiles) + i) * 16) + sub_lane;
+            const uint4 c0 = s_a[kb][row][swizzle(row, half_id)];
+            const uint4 c1 = s_a[kb][row][swizzle(row, 2 + half_id)];
+            __builtin_memcpy(&a_lo[i], &c0, 16);
+            __builtin_memcpy(&a_hi[i], &c1, 16);
           }
         } else {
 #pragma unroll
@@ -2282,15 +2337,22 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
               continue;
           }
           const int t = (((wave_tok * kWaveTokTiles) + j) * 16) + sub_lane;
-          uint4 c[4];
+          FragT b_lo;
+          FragT b_hi;
+          if constexpr (kNative) {
+            const uint4 c0 = s_b[kb][t][swizzle(t, half_id)];
+            const uint4 c1 = s_b[kb][t][swizzle(t, 2 + half_id)];
+            __builtin_memcpy(&b_lo, &c0, 16);
+            __builtin_memcpy(&b_hi, &c1, 16);
+          } else {
+            uint4 c[4];
 #pragma unroll
-          for (int q = 0; q < 4; ++q) {
-            c[q] = s_b[kb][t][swizzle(t, q)];
+            for (int q = 0; q < 4; ++q) {
+              c[q] = s_b[kb][t][swizzle(t, q)];
+            }
+            __builtin_memcpy(&b_lo, &c[0], 32);
+            __builtin_memcpy(&b_hi, &c[2], 32);
           }
-          v16h b_lo;
-          v16h b_hi;
-          __builtin_memcpy(&b_lo, &c[0], 32);
-          __builtin_memcpy(&b_hi, &c[2], 32);
 #pragma unroll
           for (int i = 0; i < kWaveRowTiles; ++i) {
             // The A and B fragments are read by lane % 16 (both half-waves
@@ -2301,14 +2363,14 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
               acc[i][j] = WmmaBf16Dup(a_lo[i], b_lo, acc[i][j]);
               acc[i][j] = WmmaBf16Dup(a_hi[i], b_hi, acc[i][j]);
             } else if constexpr (kHalfWeights) {
-              acc[i][j] = WmmaDup(a_lo[i], b_lo, acc[i][j]);
-              acc_high[i][j] = WmmaDup(a_hi[i], b_hi, acc_high[i][j]);
-            } else if constexpr (kRegisterWeights) {
+              acc[i][j] = WmmaF(a_lo[i], b_lo, acc[i][j]);
+              acc_high[i][j] = WmmaF(a_hi[i], b_hi, acc_high[i][j]);
+            } else if constexpr (kRegisterWeights && !kNative) {
               acc[i][j] = Wmma(a_lo[i], b_lo, acc[i][j]);
               acc[i][j] = Wmma(a_hi[i], b_hi, acc[i][j]);
             } else {
-              acc[i][j] = WmmaDup(a_lo[i], b_lo, acc[i][j]);
-              acc[i][j] = WmmaDup(a_hi[i], b_hi, acc[i][j]);
+              acc[i][j] = WmmaF(a_lo[i], b_lo, acc[i][j]);
+              acc[i][j] = WmmaF(a_hi[i], b_hi, acc[i][j]);
             }
           }
         }
