@@ -60,8 +60,10 @@
 #           experts; default tools/expert-hot/qwen38-flash-next.txt: decode picks over 46 varied prompts, thinking on and off), EXPERT_DECODE_STATS=<file> (the server rewrites it
 #           with how often each expert was picked in decode passes: the same format, to use as EXPERT_HOT; its log
 #           line "[expert-split] ... hot experts took N% of decode picks" shows how well the hot sets fit the workload).
-#   --helper-gpu LIST   (with --gpu expert; EXPERIMENTAL for cuda) which GPUs hold the hot experts: r9700 (default, as before), cuda (the NVIDIA
-#           RTX 50 card through the CUDA plugin, docs/internal/cuda-backend-plan.md; the iGPU server then has only the NVIDIA card as helper),
+#   --helper-gpu LIST   (EXPERIMENTAL for cuda) with --gpu igpu, r9700 or expert: which GPUs hold copies of the hottest experts: r9700 (as `--gpu expert`; not with
+#           --gpu r9700, which is then the main GPU), cuda (the NVIDIA
+#           RTX 50 card through the CUDA plugin, docs/internal/cuda-backend-plan.md; the main GPU - the iGPU or the R9700 - then has only the NVIDIA card as helper;
+#           `--gpu r9700 --helper-gpu cuda` runs without the iGPU),
 #           or r9700,cuda (both, one chain of two helpers on disjoint hot sets: the R9700 holds the top-ranked experts exactly as before, the NVIDIA
 #           card the next-ranked ones, the iGPU computes the rest). Flash-Next only. With cuda the launcher passes the /dev/nvidia* nodes, a
 #           read-only bind of the host's libcuda (LIBCUDA=<file> overrides the lookup), GUFO_CUDA_DEVICE=<PCI address from nvidia-smi> (CUDA_PCI=<address>
@@ -258,21 +260,25 @@ while [ $# -gt 0 ]; do
 done
 
 case "$GPU" in igpu|r9700|both|split|expert) ;; *) echo "bad --gpu: '$GPU' (igpu, r9700, both, split or expert)" >&2; exit 2 ;; esac
-# The NVIDIA card (experimental, CUDA plugin, docs/internal/cuda-backend-plan.md) is chosen with a GPU parameter of the mode, not a mode name:
-#   --gpu expert --helper-gpu LIST   LIST = r9700 (default), cuda, or r9700,cuda (both, as a chain on disjoint hot sets)
-#   --gpu r9700  --stage-gpu cuda    a CUDA layer stage next to the R9700 (server side not implemented yet)
+# The NVIDIA card (experimental, CUDA plugin, docs/internal/cuda-backend-plan.md) is a GPU parameter, not a mode name:
+#   --gpu igpu|r9700 --helper-gpu LIST   the main GPU holds the model; LIST = GPUs that hold copies of the hottest experts:
+#                                        r9700 (only with igpu as main), cuda, or r9700,cuda (a chain on disjoint hot sets)
+#   --gpu expert                         legacy shorthand for --gpu igpu --helper-gpu r9700 (--helper-gpu may still add cuda)
+#   --gpu r9700  --stage-gpu cuda        a CUDA layer stage next to the R9700 (server side not implemented yet)
 # CUDA_MODE is the internal result; it is exported so the re-run as RUN_AS keeps it (that re-run passes no --helper-gpu).
 CUDA_MODE=${CUDA_MODE:-}
 HELPER_GPU=${HELPER_GPU:-}; STAGE_GPU=${STAGE_GPU:-}
 if [ -n "$HELPER_GPU" ]; then
-  [ "$GPU" = expert ] || { echo "--helper-gpu needs --gpu expert" >&2; exit 2; }
+  case "$GPU" in expert|igpu|r9700) ;; *) echo "--helper-gpu needs --gpu igpu, r9700 or expert (the main GPU that holds the model)" >&2; exit 2 ;; esac
   h_r9700=0; h_cuda=0
   for h in $(printf '%s' "$HELPER_GPU" | tr ',' ' '); do
     case "$h" in r9700) h_r9700=1 ;; cuda) h_cuda=1 ;; *) echo "bad --helper-gpu entry: '$h' (r9700 or cuda, comma separated)" >&2; exit 2 ;; esac
   done
   [ $h_r9700 = 0 ] && [ $h_cuda = 0 ] && { echo "--helper-gpu needs at least one of r9700, cuda" >&2; exit 2; }
-  if [ $h_cuda = 1 ] && [ $h_r9700 = 1 ]; then CUDA_MODE=expert+cuda          # GPU stays expert: becomes igpu + EXPERT_GPU=r9700 below
-  elif [ $h_cuda = 1 ]; then CUDA_MODE=expert-cuda; GPU=igpu                   # the iGPU server with only the NVIDIA card as helper
+  [ "$GPU" = r9700 ] && [ $h_r9700 = 1 ] && { echo "--gpu r9700 --helper-gpu r9700: the R9700 is the main GPU here, it cannot also be its own helper (use --helper-gpu cuda)" >&2; exit 2; }
+  if [ $h_cuda = 1 ] && [ $h_r9700 = 1 ]; then CUDA_MODE=expert+cuda; GPU=expert    # becomes igpu + EXPERT_GPU=r9700 below
+  elif [ $h_cuda = 1 ]; then CUDA_MODE=expert-cuda; [ "$GPU" = expert ] && GPU=igpu   # only the NVIDIA card helps; the main GPU is igpu or r9700
+  else GPU=expert                                                                    # r9700 helper: the existing expert split
   fi
 fi
 if [ -n "$STAGE_GPU" ]; then
@@ -542,7 +548,7 @@ if [ -n "$GPU_DEVICE" ] && [ "$GPU_DEVICE" != all ]; then
     done
     echo "GPU: layers split over the iGPU (HIP device $GPU_DEVICE, first layers) and the R9700 (HIP device $split_idx, last layers, head, MTP)" >&2
   elif [ "$CUDA_MODE" = expert-cuda ]; then
-    # Whole model on the iGPU, hot experts on the NVIDIA card (CUDA plugin). The R9700 is not involved: only the iGPU is visible.
+    # Whole model on the main GPU (iGPU or R9700), hot experts on the NVIDIA card (CUDA plugin). No other AMD card is involved: only the main GPU is visible.
     set -- "$@" -e "HIP_VISIBLE_DEVICES=$GPU_DEVICE" -e GUFO_EXPERT_CUDA=1
     EXPERT_HOT=${EXPERT_HOT:-$(cd "$(dirname "$0")" && pwd)/tools/expert-hot/qwen38-flash-next.txt}
     if [ -f "$EXPERT_HOT" ]; then
@@ -559,7 +565,7 @@ if [ -n "$GPU_DEVICE" ] && [ "$GPU_DEVICE" != all ]; then
     [ -n "${EXPERT_COUNT:-}" ] && set -- "$@" -e "GUFO_EXPERT_COUNT=$EXPERT_COUNT"
     [ -n "${EXPERT_RESERVE_MIB:-}" ] && set -- "$@" -e "GUFO_EXPERT_RESERVE_MIB=$EXPERT_RESERVE_MIB"
     [ "${VISION_GPU:-same}" = r9700 ] && echo "note: VISION_GPU=r9700 ignored with --helper-gpu cuda" >&2
-    echo "GPU: whole model on the iGPU (HIP device $GPU_DEVICE), hot experts on the NVIDIA card (CUDA plugin)" >&2
+    echo "GPU: whole model on the $([ "$GPU" = r9700 ] && echo R9700 || echo iGPU) (HIP device $GPU_DEVICE), hot experts on the NVIDIA card (CUDA plugin)" >&2
   elif [ -n "$EXPERT_GPU" ]; then
     expert_idx=$(hip_index_of 120001) || { echo "--gpu expert: no R9700 found" >&2; exit 1; }
     set -- "$@" -e "HIP_VISIBLE_DEVICES=$GPU_DEVICE,$expert_idx" -e GUFO_EXPERT_DEVICE=1

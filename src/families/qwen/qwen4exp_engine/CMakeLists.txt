@@ -98,6 +98,7 @@ add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
   rocm/expert_mailbox.cpp
   rocm/kv_swap.cpp
   ${QFN_NPU_SOURCES}
+  rocm/stage_observer.cpp
   rocm/stages.cpp
   runner.cpp
   weight_source.cpp

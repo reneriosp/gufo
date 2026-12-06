@@ -42,6 +42,7 @@
 
 namespace gufo::models::qwen4exp::rocm {
 class Executor;
+class StageObserver;
 }  // namespace gufo::models::qwen4exp::rocm
 
 namespace gufo::ext::qwen::qwen4exp {
@@ -1599,6 +1600,10 @@ private:
   /// Expert split: the device that computes the hot experts, and the pass in
   /// flight (rows and layers [lo, hi) it serves; rows 0 = none).
   std::unique_ptr<IExpertHelper> helper_;
+  /// GUFO_CUDA_STAGE_OBSERVE=a:b (stage_observer.hpp): a CUDA layer stage that
+  /// shadows layers [a,b). Null (the default) costs a pointer test per hook.
+  std::unique_ptr<StageObserver> observer_;
+  void ObserverForget(const Session* session) const;
   struct HelperPass {
     std::uint32_t rows{0};
     std::uint32_t lo{0};

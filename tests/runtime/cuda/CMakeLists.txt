@@ -48,3 +48,14 @@ add_dependencies(cuda_expert_helper_test gufo_cuda_plugin)
 add_test(NAME cuda_expert_helper_test COMMAND cuda_expert_helper_test)
 set_tests_properties(cuda_expert_helper_test PROPERTIES LABELS "gpu;cuda;sm120" SKIP_RETURN_CODE 77 TIMEOUT 600
   ENVIRONMENT "PLUGIN_PATH=$<TARGET_FILE:gufo_cuda_plugin>")
+
+# GPU test of the CUDA layer stage (Track L): creation errors, sessions, rollback bookkeeping, both layer kinds with zero
+# weights (skips with exit 77 without an NVIDIA device).
+add_executable(cuda_layer_stage_test cuda_layer_stage_test.cpp)
+target_include_directories(cuda_layer_stage_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(cuda_layer_stage_test PRIVATE gufo_cuda_host)
+target_compile_options(cuda_layer_stage_test PRIVATE -UNDEBUG)
+target_compile_definitions(cuda_layer_stage_test PRIVATE PLUGIN_PATH="$<TARGET_FILE:gufo_cuda_plugin>")
+add_dependencies(cuda_layer_stage_test gufo_cuda_plugin)
+add_test(NAME cuda_layer_stage_test COMMAND cuda_layer_stage_test)
+set_tests_properties(cuda_layer_stage_test PROPERTIES LABELS "gpu;cuda;sm120" SKIP_RETURN_CODE 77 TIMEOUT 600)

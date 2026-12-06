@@ -1,6 +1,7 @@
 #include <gufo/ext/platform/tuning.hpp>
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/stage_observer.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -584,7 +585,20 @@ bool Executor::ForwardStage(Session& session,
   // Decode-sized batches replay as graphs; a pooling backlog (the first
   // batch past the budget) needs the wider eager grid.
   const std::uint32_t graph_pool_grid = n / std::max(c.compress_ratio, 1u) + 1;
-  const bool graph = !prefill_phase && n <= kVecBatch &&
+  // GUFO_CUDA_STAGE_OBSERVE: an observed pass runs eagerly (its layers hand
+  // their residual rows to the shadow stage in between).
+  const bool observed =
+      observer_ != nullptr &&
+      observer_->Begin(session, start_pos, n, speculative, prefill_phase);
+  struct ObserverGuard {
+    StageObserver* observer;
+    bool done{false};
+    ~ObserverGuard() {
+      if (observer != nullptr && !done)
+        observer->Abort();
+    }
+  } observer_guard{observed ? observer_.get() : nullptr};
+  const bool graph = !prefill_phase && n <= kVecBatch && !observed &&
                      pool_grid <= graph_pool_grid &&
                      session.position_ >= session.VisionLayout().PrefixLength();
   const std::uint64_t key = static_cast<std::uint64_t>(n) |
@@ -644,6 +658,10 @@ bool Executor::ForwardStage(Session& session,
   helper_pass_ = {helper_rows, first_layer, layer_end(), helper_wide};
   if (!Run(session, key, graph, body, error_msg)) {
     return false;
+  }
+  if (observed) {
+    observer_->End(session);
+    observer_guard.done = true;
   }
   ProfReport(n);
   if (helper_wide) {
@@ -941,6 +959,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     }
   };
   check_step("embedding", first_layer);
+  // GUFO_CUDA_STAGE_OBSERVE: this pass hands residual rows to the CUDA stage.
+  const bool observing = observer_ != nullptr && observer_->Observing();
   for (std::uint32_t il = first_layer; il < end_layer; ++il) {
     if (!session.CheckCancellation(error_msg))
       return false;
@@ -949,6 +969,11 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         !PromptLayer(il, n, &view, error_msg))
       return false;
     const DeviceLayer& l = *view;
+    // The layers before the stage's first and at its last end with a plain
+    // combine, so the residual is settled when it is read.
+    const bool cut = observing && observer_->CutAfter(il);
+    if (observing && il == observer_->first())
+      observer_->CaptureIn(s_.res, n, stream_);
     if (c.IsPleLayer(il) && !Ple(l, session, n, s_.res, speculative, error_msg,
                                  embeddings_ready, checkpoints)) {
       return false;
@@ -971,6 +996,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       return false;
     if (prepared_layer && !FinishPreparedNpu(l, n, error_msg))
       return false;
+    if (observing && observer_->SubLayer(il))
+      observer_->CaptureSub(0, s_.mixed, n, c.hidden_size, stream_);
     // The mixer settled the residual (a decode pass's last combine runs in
     // it): the drafter's features of this layer's input.
     if (dflash2())
@@ -1001,6 +1028,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       return false;
     }
 
+    if (observing && observer_->SubLayer(il))
+      observer_->CaptureSub(1, s_.block_out, n, c.hidden_size, stream_);
     check_step(l.linear ? "linear attention" : "attention", il);
     const float* next_norm =
         il + 1 < c.num_layers
@@ -1035,10 +1064,14 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       const bool mixed_ok = HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject,
                                   rows, error_msg, false, no_f32);
       mix_next_ = nullptr;
+      if (observing && observer_->SubLayer(il)) {
+        observer_->CaptureSub(2, s_.res, rows, c.HcDim(), stream_);
+        observer_->CaptureSub(3, s_.mixed, rows, c.hidden_size, stream_);
+      }
       // A decode pass's MoE epilogue runs in the next layer's fused mixer
       // when the combine below joins it.
       moe_defer_ok_ = !prefill_phase && next_norm != nullptr &&
-                      il + 1 < end_layer &&
+                      il + 1 < end_layer && !cut &&
                       FusedMixer(layers[il + 1].hc_attn, rows);
       const bool moe_ok =
           mixed_ok && Moe(l, s_.mixed, s_.block_out, rows, error_msg);
@@ -1048,6 +1081,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         return false;
       }
       ProjectFfnOutput(il, s_.block_out, rows);
+      if (observing && observer_->SubLayer(il))
+        observer_->CaptureSub(4, s_.block_out, rows, c.hidden_size, stream_);
       // The next layer's attention mixer follows the MoE epilogue.
       if (il + 1 < end_layer)
         Prefetch(rows, &layers[il + 1].hc_attn.down, kPrefetchMixerBytes);
@@ -1055,7 +1090,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       // next_norm is null before a PLE layer).
       check_step("moe", il);
       Combine(s_.res, next_norm, rows, next_inject,
-              il + 1 < end_layer ? &layers[il + 1].hc_attn : nullptr);
+              il + 1 < end_layer && !cut ? &layers[il + 1].hc_attn : nullptr);
       check_step("combine", il);
       return true;
     };
@@ -1099,6 +1134,11 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       return false;
     }
     normed = next_norm != nullptr;
+    if (observing && observer_->PerLayer())
+      observer_->CaptureLayer(il, s_.res, n, stream_);
+    if (observing && il + 1 == observer_->end())
+      observer_->CaptureOut(s_.res, n, stream_,
+                            il + 1 == c.num_layers ? skipped : 0U);
     // A pass whose n-gram rows were not prefetched (a prompt's first) waits
     // for the table read at the PLE layer: yield right after it as well.
     if (hook_ && prefill_phase && il + 1 < c.num_layers &&
@@ -1905,6 +1945,8 @@ bool Executor::RollbackStage(Session& session, std::uint32_t keep,
     AssignError(error_msg, "rollback outside the pending speculative batch");
     return false;
   }
+  if (observer_ != nullptr)
+    observer_->Rollback(session, keep);
   // A chained verification's state rows stay pending: the chain drops the
   // rejected ones below.
   if (!MaterializeGdn(session, error_msg, false))

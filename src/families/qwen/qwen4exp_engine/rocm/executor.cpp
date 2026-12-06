@@ -9,6 +9,7 @@
 #include <gufo/ext/platform/tuning.hpp>
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/stage_observer.hpp"
 
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
 
@@ -293,6 +294,8 @@ void Session::PreserveSnapshots(std::uint32_t position,
 }
 
 Session::~Session() {
+  if (owner_ != nullptr)
+    owner_->ObserverForget(this);
   try {
     PreserveSnapshots(0, 0);
   } catch (...) {
@@ -1145,7 +1148,16 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // the shared-expert overlap; where those cost more than the overlap saves
   // (issue #1107), the prefetch would too.
   e->decode_prefetch_ = e->decode_overlap_;
+  // GUFO_CUDA_STAGE_OBSERVE (default off): shadow some layers on the CUDA stage.
+  e->observer_ = StageObserver::MaybeCreate(model, e->layer_begin(),
+                                            e->layer_end(),
+                                            e->options_.max_context);
   return e;
+}
+
+void Executor::ObserverForget(const Session* session) const {
+  if (observer_)
+    observer_->Forget(session);
 }
 
 ext::qwen::qwen4exp::Layer Executor::LayerHandle(
