@@ -1479,7 +1479,7 @@ bool Executor::SetBack(std::unique_ptr<Executor> back, std::string* error_msg) {
   return true;
 }
 
-bool Executor::SetExpertHelper(std::unique_ptr<ExpertHelper> helper,
+bool Executor::SetExpertHelper(std::unique_ptr<IExpertHelper> helper,
                                std::string* error_msg) {
   if (back_ != nullptr || !helper) {
     AssignError(error_msg,

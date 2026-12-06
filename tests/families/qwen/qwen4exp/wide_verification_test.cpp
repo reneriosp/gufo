@@ -27,6 +27,7 @@
 
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/expert_helper.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
@@ -1041,7 +1042,7 @@ int main(int argc, char** argv) {
       // six lowest ones (ids 0-9 start hot): its copies are swapped in place
       // and the results must not change.
       auto* helper_ptr =
-          const_cast<rocm::ExpertHelper*>(helped->expert_helper());
+          const_cast<rocm::IExpertHelper*>(helped->expert_helper());
       std::vector<double> scores(std::size_t{config.num_layers} *
                                  config.num_experts);
       for (std::size_t i = 0; i < scores.size(); ++i)

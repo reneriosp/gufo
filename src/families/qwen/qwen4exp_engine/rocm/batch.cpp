@@ -1569,7 +1569,8 @@ bool Executor::ForwardBatchStage(std::span<const BatchItem> items, bool wide,
   };
   // Expert split: the helper serves this pass when its rows fit; it starts
   // its side of every layer right before this device's pass.
-  const bool helped_pass = helper_ && !wide && rows <= ExpertHelper::kMaxRows;
+  const bool helped_pass =
+      helper_ && !wide && rows <= IExpertHelper::kMaxRows;
   std::uint32_t expected_posts = 0;
   helper_posts_ = 0;
   if (helped_pass) {

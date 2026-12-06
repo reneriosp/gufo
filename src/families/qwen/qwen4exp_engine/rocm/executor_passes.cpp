@@ -599,7 +599,7 @@ bool Executor::ForwardStage(Session& session,
   const std::uint32_t helper_rows =
       helper_wide
           ? n
-          : (helper_ && !prefill_phase && n <= ExpertHelper::kMaxRows ? n : 0);
+          : (helper_ && !prefill_phase && n <= IExpertHelper::kMaxRows ? n : 0);
   struct HelperPassGuard {
     HelperPass& pass;
     ~HelperPassGuard() { pass = {}; }

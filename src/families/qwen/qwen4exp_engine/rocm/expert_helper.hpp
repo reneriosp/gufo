@@ -15,6 +15,7 @@
 
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/expert_helper_interface.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/expert_plan.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -32,14 +33,8 @@ namespace gufo::models::qwen4exp::rocm {
 /// memory and only grow: a request is pending while requests > answers, so a
 /// pass that ends early cannot desynchronize later ones. Every spin has a
 /// timeout that sets `fault` instead of hanging the GPU.
-class ExpertHelper {
+class ExpertHelper final : public IExpertHelper {
 public:
-  static constexpr std::uint32_t kMaxRows = 64;
-  /// Rows the vector expert kernels take for every expert format; wider
-  /// passes are served only for Q4_K gate/up experts.
-  static constexpr std::uint32_t kNarrowRows = 8;
-  /// Value of the fault word after Abandon: not an error.
-  static constexpr std::uint32_t kAbandoned = 0xFFFFFFFFU;
 
   struct Options {
     int device{-1};
@@ -66,20 +61,20 @@ public:
   static bool MakePlan(const ModelWeights& weights, const Options& options,
                        bool free_main, ExpertPlan* plan,
                        std::string* error_msg);
-  ~ExpertHelper();
+  ~ExpertHelper() override;
   ExpertHelper(const ExpertHelper&) = delete;
   ExpertHelper& operator=(const ExpertHelper&) = delete;
 
-  [[nodiscard]] int device() const noexcept { return device_; }
-  [[nodiscard]] std::uint32_t hot_per_layer() const noexcept { return hot_; }
-  [[nodiscard]] std::size_t resident_bytes() const noexcept { return bytes_; }
+  [[nodiscard]] int device() const noexcept override { return device_; }
+  [[nodiscard]] std::uint32_t hot_per_layer() const noexcept override { return hot_; }
+  [[nodiscard]] std::size_t resident_bytes() const noexcept override { return bytes_; }
   /// Pass executions started on the helper.
-  [[nodiscard]] std::uint64_t launches() const noexcept { return launched_; }
+  [[nodiscard]] std::uint64_t launches() const noexcept override { return launched_; }
   /// Share of the histogram's picks the hot sets cover (0 without one).
-  [[nodiscard]] double expected_share() const noexcept { return share_; }
+  [[nodiscard]] double expected_share() const noexcept override { return share_; }
   /// True when `layer` has routed experts on the helper.
   [[nodiscard]] bool Serves(std::uint32_t layer,
-                            std::uint32_t rows) const noexcept {
+                            std::uint32_t rows) const noexcept override {
     return layer < served_.size() && served_[layer] &&
            (rows <= kNarrowRows || wide_ok_[layer]);
   }
@@ -90,31 +85,35 @@ public:
   /// `ids_cold` = `ids` with the helper's experts replaced by -1.
   void Post(std::uint32_t layer, const float* x, const std::int32_t* ids,
             const float* weights, std::int32_t* ids_cold, std::uint32_t n,
-            hipStream_t stream) const;
+            hipStream_t stream) const override;
   /// Waits for the helper's answer to the latest request and adds its partial
   /// sums into `out` ([n][hidden]).
   void WaitAdd(std::uint32_t layer, float* out, std::uint32_t n,
-               hipStream_t stream) const;
+               hipStream_t stream) const override;
 
   // ---- Wide passes (prefill chunks), F16 rows ----
 
   /// Sizes the wide route for passes of up to `rows` rows.
-  bool EnableWide(std::uint32_t rows, std::string* error_msg);
-  [[nodiscard]] std::uint32_t wide_rows() const noexcept { return wide_cap_; }
-  [[nodiscard]] bool ServesWide(std::uint32_t layer) const noexcept {
+  bool EnableWide(std::uint32_t rows, std::string* error_msg) override;
+  [[nodiscard]] std::uint32_t wide_rows() const noexcept override {
+    return wide_cap_;
+  }
+  [[nodiscard]] bool ServesWide(std::uint32_t layer) const noexcept override {
     return wide_cap_ != 0 && layer < served_.size() && served_[layer];
   }
   /// Main device: like Post, for `n` F16 rows; masks the helper's experts in
   /// `ids` and zeroes their `weights` in place.
   void PostWide(std::uint32_t layer, const __half* x_half, std::int32_t* ids,
-                float* weights, std::uint32_t n, hipStream_t stream);
+                float* weights, std::uint32_t n,
+                hipStream_t stream) override;
   /// Host, once the post has completed (the main device's counts arrived):
   /// queues the helper's side of the layer (tile map from the counts the
   /// post gathered, experts, partial sums, answer).
-  bool LaunchWide(std::uint32_t layer, std::uint32_t n, std::string* error_msg);
+  bool LaunchWide(std::uint32_t layer, std::uint32_t n,
+                  std::string* error_msg) override;
   /// Main device: waits for the helper's answer and adds its partial sums.
   void WaitAddWide(std::uint32_t layer, float* out, std::uint32_t n,
-                   hipStream_t stream) const;
+                   hipStream_t stream) const override;
 
   // ---- Host ----
 
@@ -122,27 +121,27 @@ public:
   /// helper's side of layers [lo, hi) for an `n`-row pass. Call once per
   /// execution of the main GPU's pass, before it.
   bool Launch(std::uint32_t n, std::uint32_t lo, std::uint32_t hi,
-              std::string* error_msg);
+              std::string* error_msg) override;
   /// Fails when a spin timed out since the last call, and resynchronizes the
   /// counters. Call after the main stream has drained.
-  bool CheckFault(std::string* error_msg);
+  bool CheckFault(std::string* error_msg) override;
   /// The main device will not post the rest of the pass it launched (a
   /// cancelled batch): ends the helper's waits at once and resynchronizes.
-  void Abandon();
+  void Abandon() override;
   /// Drains the helper's stream.
-  bool Synchronize(std::string* error_msg);
+  bool Synchronize(std::string* error_msg) override;
   /// Counts a finished pass; every 256th logs the share of decode picks the
   /// hot sets covered since the last log (stderr) and, with
   /// GUFO_EXPERT_DECODE_STATS=<file>, rewrites that file with the per-expert
   /// decode histogram (the GUFO_EXPERT_STATS format, usable as
   /// GUFO_EXPERT_HOT).
-  void NotePass();
+  void NotePass() override;
   /// Re-ranks each layer's experts by `scores` ([layer][expert]) and swaps up
   /// to `max_layers` layers' best improvements (at most `max_swaps` experts
   /// each) into the helper's memory; returns the experts swapped, -1 on an
   /// error. Both devices must be idle (after a synchronized pass).
   int Rebalance(std::span<const double> scores, std::uint32_t max_layers,
-                std::uint32_t max_swaps, std::string* error_msg);
+                std::uint32_t max_swaps, std::string* error_msg) override;
 
 private:
   ExpertHelper() = default;

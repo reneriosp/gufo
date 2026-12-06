@@ -29,7 +29,7 @@
 #include "src/families/qwen/qwen4exp_engine/qwen4exp_continuation_hooks.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/blaslt.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
-#include "src/families/qwen/qwen4exp_engine/rocm/expert_helper.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/expert_helper_interface.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/stages.hpp"
 #include "src/families/qwen/qwen4exp_kernels/qwen4exp_ops.hpp"
@@ -505,12 +505,12 @@ public:
   [[nodiscard]] bool SetPrefillBack(std::unique_ptr<Executor> back,
                                     std::string* error_msg);
   [[nodiscard]] bool split() const noexcept { return back_ != nullptr; }
-  /// Expert split (expert_helper.hpp): a second device computes each layer's
+  /// Expert split (expert_helper_interface.hpp): a second device computes each layer's
   /// hottest routed experts during decode-sized passes. An alternative to the
   /// layer split, not combined with it.
-  [[nodiscard]] bool SetExpertHelper(std::unique_ptr<ExpertHelper> helper,
+  [[nodiscard]] bool SetExpertHelper(std::unique_ptr<IExpertHelper> helper,
                                      std::string* error_msg);
-  [[nodiscard]] const ExpertHelper* expert_helper() const noexcept {
+  [[nodiscard]] const IExpertHelper* expert_helper() const noexcept {
     return helper_.get();
   }
   [[nodiscard]] int device_id() const noexcept {
@@ -1598,7 +1598,7 @@ private:
   mutable bool moe_pending_{false};
   /// Expert split: the device that computes the hot experts, and the pass in
   /// flight (rows and layers [lo, hi) it serves; rows 0 = none).
-  std::unique_ptr<ExpertHelper> helper_;
+  std::unique_ptr<IExpertHelper> helper_;
   struct HelperPass {
     std::uint32_t rows{0};
     std::uint32_t lo{0};

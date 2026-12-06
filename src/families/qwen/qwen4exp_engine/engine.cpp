@@ -22,6 +22,7 @@
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/qwen4exp_continuation_hooks.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/expert_helper.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/stages.hpp"
@@ -616,7 +617,7 @@ std::shared_ptr<Model> Model::Load(
       return nullptr;
     if (!m->executor_->SetExpertHelper(std::move(helper), error_msg))
       return nullptr;
-    const rocm::ExpertHelper* h = m->executor_->expert_helper();
+    const rocm::IExpertHelper* h = m->executor_->expert_helper();
     std::fprintf(stderr,
                  "expert split: %u hot experts per layer on device %d "
                  "(%.1f GiB), expected share of picks %.0f%%%s\n",
