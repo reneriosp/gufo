@@ -534,6 +534,26 @@ bool Executor::ForwardStage(Session& session,
   // buffers the graph nodes point at: tokens, the control block (positions
   // the kernels read on the device) and the n-gram rows.
   std::copy(tokens.begin(), tokens.end(), tokens_host_);
+  // GUFO_CUDA_STAGE_OBSERVE: an observed pass runs eagerly (its layers hand
+  // their residual rows to the shadow stage in between). A shadow that is not
+  // at this pass's position first takes over the session's state (before
+  // anything below consumes the pending recurrent-state rewrites).
+  const bool observed =
+      observer_ != nullptr &&
+      observer_->Begin(session, start_pos, n, speculative, prefill_phase);
+  struct ObserverGuard {
+    StageObserver* observer;
+    bool done{false};
+    ~ObserverGuard() {
+      if (observer != nullptr && !done)
+        observer->Abort();
+    }
+  } observer_guard{observed ? observer_.get() : nullptr};
+  if (observed && observer_->NeedsResync()) {
+    const std::uint32_t from = observer_->ResyncFrom();
+    ObserverResync(session, start_pos, session.blocks_, from,
+                   c.compress_ratio > 0 ? from / c.compress_ratio : 0);
+  }
   // A decode pass rebuilds a pending rollback's recurrent state itself;
   // every decode-sized pass passes the word, so captured graphs read it.
   const bool lazy_gdn = lazy_rollback_ && n <= kVecBatch;
@@ -585,20 +605,8 @@ bool Executor::ForwardStage(Session& session,
   // Decode-sized batches replay as graphs; a pooling backlog (the first
   // batch past the budget) needs the wider eager grid.
   const std::uint32_t graph_pool_grid = n / std::max(c.compress_ratio, 1u) + 1;
-  // GUFO_CUDA_STAGE_OBSERVE: an observed pass runs eagerly (its layers hand
-  // their residual rows to the shadow stage in between).
-  const bool observed =
-      observer_ != nullptr &&
-      observer_->Begin(session, start_pos, n, speculative, prefill_phase);
-  struct ObserverGuard {
-    StageObserver* observer;
-    bool done{false};
-    ~ObserverGuard() {
-      if (observer != nullptr && !done)
-        observer->Abort();
-    }
-  } observer_guard{observed ? observer_.get() : nullptr};
-  const bool graph = !prefill_phase && n <= kVecBatch && !observed &&
+  const bool graph = !prefill_phase && n <= kVecBatch &&
+                     !(observed && observer_->ForceEager()) &&
                      pool_grid <= graph_pool_grid &&
                      session.position_ >= session.VisionLayout().PrefixLength();
   const std::uint64_t key = static_cast<std::uint64_t>(n) |
@@ -606,7 +614,8 @@ bool Executor::ForwardStage(Session& session,
                             (static_cast<std::uint64_t>(speculative) << 32) |
                             (static_cast<std::uint64_t>(sparse) << 33) |
                             (std::uint64_t{logits != nullptr} << 34) |
-                            (std::uint64_t{chain} << 36);
+                            (std::uint64_t{chain} << 36) |
+                            (std::uint64_t{observed} << 38);
   // Expert split: decode-sized passes only; the guard clears it on any exit.
   const bool helper_wide =
       helper_ && prefill_phase && n > kVecBatch && n <= helper_->wide_rows();
@@ -662,6 +671,11 @@ bool Executor::ForwardStage(Session& session,
   if (observed) {
     observer_->End(session);
     observer_guard.done = true;
+    // The shadow ran this prompt chunk with its own (decode-sized) kernels;
+    // from here it continues on this executor's state.
+    if (prefill_phase)
+      ObserverResync(session, start_pos + n, sparse ? complete : session.blocks_,
+                     start_pos, session.blocks_);
   }
   ProfReport(n);
   if (helper_wide) {
@@ -972,8 +986,6 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     // The layers before the stage's first and at its last end with a plain
     // combine, so the residual is settled when it is read.
     const bool cut = observing && observer_->CutAfter(il);
-    if (observing && il == observer_->first())
-      observer_->CaptureIn(s_.res, n, stream_);
     if (c.IsPleLayer(il) && !Ple(l, session, n, s_.res, speculative, error_msg,
                                  embeddings_ready, checkpoints)) {
       return false;
@@ -996,6 +1008,12 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       return false;
     if (prepared_layer && !FinishPreparedNpu(l, n, error_msg))
       return false;
+    // The mixer settled the residual: layer first()'s input rows, and the
+    // output rows of layer end() - 1 (copies enqueued here also run when the
+    // pass replays from a graph).
+    if (observing && (il == observer_->first() || il == observer_->end()))
+      (il == observer_->first() ? observer_->CaptureIn(s_.res, n, stream_)
+                                : observer_->CaptureOut(s_.res, n, stream_));
     if (observing && observer_->SubLayer(il))
       observer_->CaptureSub(0, s_.mixed, n, c.hidden_size, stream_);
     // The mixer settled the residual (a decode pass's last combine runs in
@@ -1081,8 +1099,15 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         return false;
       }
       ProjectFfnOutput(il, s_.block_out, rows);
-      if (observing && observer_->SubLayer(il))
+      if (observing && observer_->SubLayer(il)) {
         observer_->CaptureSub(4, s_.block_out, rows, c.hidden_size, stream_);
+        observer_->CaptureSub(5, reinterpret_cast<const float*>(s_.ids), rows,
+                              c.num_experts_used, stream_);
+        observer_->CaptureSub(6, s_.router, rows, c.num_experts + 1, stream_);
+        observer_->CaptureSubFlat(7, s_.gate_e, std::size_t{rows} * c.num_experts_used * c.expert_ff, stream_);
+        observer_->CaptureSubFlat(8, s_.down_e, std::size_t{rows} * c.num_experts_used * c.hidden_size, stream_);
+        observer_->CaptureSubFlat(9, s_.shexp_out, std::size_t{rows} * c.hidden_size, stream_);
+      }
       // The next layer's attention mixer follows the MoE epilogue.
       if (il + 1 < end_layer)
         Prefetch(rows, &layers[il + 1].hc_attn.down, kPrefetchMixerBytes);
@@ -1136,9 +1161,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     normed = next_norm != nullptr;
     if (observing && observer_->PerLayer())
       observer_->CaptureLayer(il, s_.res, n, stream_);
-    if (observing && il + 1 == observer_->end())
-      observer_->CaptureOut(s_.res, n, stream_,
-                            il + 1 == c.num_layers ? skipped : 0U);
+    if (observing && il + 1 == observer_->end() && il + 1 == c.num_layers)
+      observer_->CaptureOut(s_.res, n, stream_, skipped);
     // A pass whose n-gram rows were not prefetched (a prompt's first) waits
     // for the table read at the PLE layer: yield right after it as well.
     if (hook_ && prefill_phase && il + 1 < c.num_layers &&

@@ -1604,6 +1604,12 @@ private:
   /// shadows layers [a,b). Null (the default) costs a pointer test per hook.
   std::unique_ptr<StageObserver> observer_;
   void ObserverForget(const Session* session) const;
+  /// The shadow stage takes over `session`'s state for positions
+  /// [first_position, position) and pooled blocks [first_block, blocks) (the
+  /// recurrent state and conv history in full).
+  void ObserverResync(Session& session, std::uint32_t position,
+                      std::uint32_t blocks, std::uint32_t first_position,
+                      std::uint32_t first_block) const;
   struct HelperPass {
     std::uint32_t rows{0};
     std::uint32_t lo{0};

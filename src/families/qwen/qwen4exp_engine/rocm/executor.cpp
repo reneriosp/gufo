@@ -1160,6 +1160,33 @@ void Executor::ObserverForget(const Session* session) const {
     observer_->Forget(session);
 }
 
+void Executor::ObserverResync(Session& session, std::uint32_t position,
+                              std::uint32_t blocks,
+                              std::uint32_t first_position,
+                              std::uint32_t first_block) const {
+  if (!observer_)
+    return;
+  // Chained recurrent-state rewrites and a pending rollback are applied first.
+  std::string error;
+  if (!MaterializeGdn(session, &error)) {
+    observer_->Disable("cannot settle the recurrent state: " + error);
+    return;
+  }
+  StageObserver::State state;
+  state.position = position;
+  state.blocks = blocks;
+  state.first_position = first_position;
+  state.first_block = first_block;
+  state.index_capacity = session.index_capacity_;
+  for (std::uint32_t il = observer_->first(); il < observer_->end(); ++il) {
+    const auto& lin = session.linear_[il];
+    const auto& att = session.attention_[il];
+    state.layers.push_back({lin.conv_state, lin.state, att.k_cache, att.v_cache,
+                            att.index_k, att.block_k});
+  }
+  observer_->Import(state);
+}
+
 ext::qwen::qwen4exp::Layer Executor::LayerHandle(
     const DeviceLayer& l) const noexcept {
   namespace fn = ext::qwen::qwen4exp;
