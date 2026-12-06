@@ -210,6 +210,8 @@
 #
 # ANYTHING ELSE
 #   SERVER_ARGS  appended verbatim to `gufo serve` before `llm` (server-level options)
+#   PODMAN_ARGS  extra `podman run` options (a profiler output mount, for example)
+#   RUN_PREFIX   words placed before /g/gufo in the container (`rocprofv3 --kernel-trace -- `, with IMAGE=...:prof)
 #   EXTRA_ARGS   appended verbatim to `gufo serve llm ...` (any option not listed above)
 #
 # SAFETY
@@ -550,7 +552,10 @@ for v in SMALL_TOKENS MEDIUM_TOKENS SMALL_AFTER_MS AFTER_MS AGING_MS MARGIN MAX_
 done
 
 # ---- server arguments ----
-set -- "$@" "$IMAGE" /g/gufo serve --host 0.0.0.0 --port 8080 -j "$SESSIONS"
+# shellcheck disable=SC2086
+[ -n "${PODMAN_ARGS:-}" ] && set -- "$@" $PODMAN_ARGS
+# shellcheck disable=SC2086
+set -- "$@" "$IMAGE" ${RUN_PREFIX:-} /g/gufo serve --host 0.0.0.0 --port 8080 -j "$SESSIONS"
 [ -n "${LOG_LEVEL:-}" ] && set -- "$@" --log-level "$LOG_LEVEL"
 [ -n "${VERBOSE:-}" ] && set -- "$@" --verbose
 [ -n "${MAX_CONNECTIONS:-}" ] && set -- "$@" --max-connections "$MAX_CONNECTIONS"
