@@ -65,7 +65,9 @@
 #           helper (Flash-Next only). The launcher passes the /dev/nvidia* nodes, a read-only bind of the host's libcuda
 #           (LIBCUDA=<file> overrides the lookup), GUFO_CUDA_DEVICE=<PCI address from nvidia-smi> (CUDA_PCI=<address> picks
 #           the card) and CUDA_DEVICE_ORDER=PCI_BUS_ID, refuses when nvidia-smi or the card is missing or it has under 4 GiB
-#           free, and appends `--cuda-mode <name>` to the server. The server side is NOT implemented yet.
+#           free. expert-cuda sets GUFO_EXPERT_CUDA=1 (only the iGPU is visible to HIP; EXPERT_HOT, EXPERT_COUNT, EXPERT_RESERVE_MIB,
+#           EXPERT_DECODE_STATS work as for `expert`; EXPERT_FREE is not supported; the plugin libgufo_cuda.so must sit next to the
+#           gufo binary, a GUFO_ENABLE_CUDA=ON build puts it there). r9700+cuda still appends `--cuda-mode <name>`: its server side is NOT implemented yet.
 #   DRY_RUN=1 (any mode) prints the final `podman run` command, one argument per line, and exits without running anything.
 #   The HIP device of each card is looked up by its KFD gfx_target_version (gfx1151 = 110501, gfx1201 = 120001),
 #   never by position, because adding a card renumbers the others.
@@ -516,6 +518,25 @@ if [ -n "$GPU_DEVICE" ] && [ "$GPU_DEVICE" != all ]; then
       [ -n "$val" ] && set -- "$@" -e "GUFO_$v=$val"
     done
     echo "GPU: layers split over the iGPU (HIP device $GPU_DEVICE, first layers) and the R9700 (HIP device $split_idx, last layers, head, MTP)" >&2
+  elif [ "$CUDA_MODE" = expert-cuda ]; then
+    # Whole model on the iGPU, hot experts on the NVIDIA card (CUDA plugin). The R9700 is not involved: only the iGPU is visible.
+    set -- "$@" -e "HIP_VISIBLE_DEVICES=$GPU_DEVICE" -e GUFO_EXPERT_CUDA=1
+    EXPERT_HOT=${EXPERT_HOT:-$(cd "$(dirname "$0")" && pwd)/tools/expert-hot/qwen38-flash-next.txt}
+    if [ -f "$EXPERT_HOT" ]; then
+      set -- "$@" -v "$EXPERT_HOT":/expert-hot.txt:ro,Z -e GUFO_EXPERT_HOT=/expert-hot.txt
+    else
+      echo "note: no routing histogram at $EXPERT_HOT, hot experts are the lowest ids" >&2
+    fi
+    if [ -n "${EXPERT_DECODE_STATS:-}" ]; then
+      [ -e "$EXPERT_DECODE_STATS" ] || : > "$EXPERT_DECODE_STATS"
+      set -- "$@" -v "$EXPERT_DECODE_STATS":/expert-decode-stats.txt:Z -e GUFO_EXPERT_DECODE_STATS=/expert-decode-stats.txt
+    fi
+    [ -n "${EXPERT_FREE:-}" ] && echo "note: EXPERT_FREE is not supported with --gpu expert-cuda (the server will refuse GUFO_EXPERT_FREE=1)" >&2
+    [ -n "${EXPERT_FREE:-}" ] && set -- "$@" -e "GUFO_EXPERT_FREE=$EXPERT_FREE"
+    [ -n "${EXPERT_COUNT:-}" ] && set -- "$@" -e "GUFO_EXPERT_COUNT=$EXPERT_COUNT"
+    [ -n "${EXPERT_RESERVE_MIB:-}" ] && set -- "$@" -e "GUFO_EXPERT_RESERVE_MIB=$EXPERT_RESERVE_MIB"
+    [ "${VISION_GPU:-same}" = r9700 ] && echo "note: VISION_GPU=r9700 ignored with --gpu expert-cuda" >&2
+    echo "GPU: whole model on the iGPU (HIP device $GPU_DEVICE), hot experts on the NVIDIA card (CUDA plugin)" >&2
   elif [ -n "$EXPERT_GPU" ]; then
     expert_idx=$(hip_index_of 120001) || { echo "--gpu expert: no R9700 found" >&2; exit 1; }
     set -- "$@" -e "HIP_VISIBLE_DEVICES=$GPU_DEVICE,$expert_idx" -e GUFO_EXPERT_DEVICE=1
@@ -570,7 +591,7 @@ if [ -n "$CUDA_MODE" ]; then
   done
   set -- "$@" -v "$cuda_lib":/usr/lib/x86_64-linux-gnu/libcuda.so.1:ro -e "GUFO_CUDA_DEVICE=$cuda_pci" -e CUDA_DEVICE_ORDER=PCI_BUS_ID
   echo "CUDA: $CUDA_MODE on NVIDIA GPU $cuda_pci ($cuda_free MiB free, driver $cuda_drv), libcuda $cuda_lib" >&2
-  echo "note: the server side of the CUDA modes is not implemented yet: the server will not understand --cuda-mode $CUDA_MODE" >&2
+  [ "$CUDA_MODE" = expert-cuda ] || echo "note: the server side of --gpu $CUDA_MODE is not implemented yet: the server will not understand --cuda-mode $CUDA_MODE" >&2
 fi
 if [ $DETACH = 1 ]; then set -- "$@" -d; else set -- "$@" --rm; fi
 for v in GUFO_STATE_HOST_MIB GUFO_STATE_DEVICE_RESERVE_MIB; do eval "x=\${$v:-}"; [ -n "$x" ] && set -- "$@" -e "$v=$x"; done
@@ -641,7 +662,7 @@ if [ $PREEMPT = 1 ]; then
   set -- "$@" --paged-kv-preempt on
   [ $PARTIAL = 1 ] && set -- "$@" --paged-kv-preempt-partial on
 fi
-[ -n "$CUDA_MODE" ] && set -- "$@" --cuda-mode "$CUDA_MODE"
+[ -n "$CUDA_MODE" ] && [ "$CUDA_MODE" != expert-cuda ] && set -- "$@" --cuda-mode "$CUDA_MODE"
 # shellcheck disable=SC2086
 [ -n "${EXTRA_ARGS:-}" ] && set -- "$@" $EXTRA_ARGS
 

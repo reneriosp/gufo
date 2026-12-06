@@ -23,6 +23,7 @@
 #include "src/families/qwen/qwen4exp_engine/qwen4exp_continuation_hooks.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/expert_helper.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/expert_helper_cuda.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/stages.hpp"
@@ -431,6 +432,42 @@ std::shared_ptr<Model> Model::Load(
         v != nullptr && v[0] != '\0')
       helper_options.reserve_bytes = std::uint64_t(std::atoll(v)) << 20;
   }
+  // Expert split with an NVIDIA card as the helper (GUFO_EXPERT_CUDA=1, CUDA
+  // plugin): the same hot-set knobs; the card is GUFO_CUDA_DEVICE.
+  bool expert_cuda = false;
+  if (const char* cuda = std::getenv("GUFO_EXPERT_CUDA");
+      cuda != nullptr && std::atoi(cuda) != 0) {
+    if (expert_split) {
+      AssignError(error_msg,
+                  "GUFO_EXPERT_CUDA and GUFO_EXPERT_DEVICE are alternatives "
+                  "(the helper is either a second HIP device or an NVIDIA "
+                  "card)");
+      return nullptr;
+    }
+    if (split.valid) {
+      AssignError(error_msg,
+                  "GUFO_EXPERT_CUDA and GUFO_SPLIT_DEVICE are alternatives");
+      return nullptr;
+    }
+    if (const char* f = std::getenv("GUFO_EXPERT_FREE");
+        f != nullptr && std::atoi(f) != 0) {
+      AssignError(error_msg,
+                  "GUFO_EXPERT_FREE=1 is not supported with GUFO_EXPERT_CUDA "
+                  "(the CUDA helper only holds a copy of the hot experts)");
+      return nullptr;
+    }
+    expert_cuda = true;
+    helper_options.reserve_bytes = std::uint64_t{1536} << 20;
+    if (const char* v = std::getenv("GUFO_EXPERT_COUNT");
+        v != nullptr && v[0] != '\0')
+      helper_options.hot_per_layer = static_cast<std::uint32_t>(std::atoi(v));
+    if (const char* v = std::getenv("GUFO_EXPERT_HOT");
+        v != nullptr && v[0] != '\0')
+      helper_options.hot_file = v;
+    if (const char* v = std::getenv("GUFO_EXPERT_RESERVE_MIB");
+        v != nullptr && v[0] != '\0')
+      helper_options.reserve_bytes = std::uint64_t(std::atoll(v)) << 20;
+  }
   const char* free_env = std::getenv("GUFO_EXPERT_FREE");
   const bool free_main =
       expert_split && free_env != nullptr && std::atoi(free_env) != 0;
@@ -625,6 +662,24 @@ std::shared_ptr<Model> Model::Load(
                  static_cast<double>(h->resident_bytes()) / (1 << 30),
                  100.0 * h->expected_share(),
                  free_main ? ", main-device copies freed" : "");
+  }
+  // CUDA expert helper: hot experts on the NVIDIA card, served from the
+  // model's host tensors; the main device keeps the whole model.
+  if (expert_cuda) {
+    std::string cuda_name;
+    auto helper = rocm::CreateCudaExpertHelper(*m->weights_, helper_options,
+                                               error_msg, &cuda_name);
+    if (!helper)
+      return nullptr;
+    if (!m->executor_->SetExpertHelper(std::move(helper), error_msg))
+      return nullptr;
+    const rocm::IExpertHelper* h = m->executor_->expert_helper();
+    std::fprintf(stderr,
+                 "expert split (CUDA): %u hot experts per layer on %s "
+                 "(%.1f GiB), expected share of picks %.0f%%\n",
+                 h->hot_per_layer(), cuda_name.c_str(),
+                 static_cast<double>(h->resident_bytes()) / (1 << 30),
+                 100.0 * h->expected_share());
   }
   return m;
 }

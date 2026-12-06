@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <numeric>
 #include <sstream>
 #include <utility>
@@ -759,13 +760,43 @@ int ExpertHelper::Rebalance(std::span<const double> scores,
 bool ExpertHelper::MakePlan(const ModelWeights& weights, const Options& options,
                             bool free_main, ExpertPlan* plan,
                             std::string* error_msg) {
-  const Config& c = weights.config;
   int main_device = -1;
   int count = 0;
   if (hipGetDevice(&main_device) != hipSuccess ||
       hipGetDeviceCount(&count) != hipSuccess || options.device < 0 ||
       options.device >= count || options.device == main_device)
     return Fail(error_msg, "GUFO_EXPERT_DEVICE must name a second HIP device");
+  return MakePlanImpl(
+      weights, options, free_main,
+      [&](std::size_t* free_bytes, std::string* err) {
+        std::size_t total_bytes = 0;
+        DeviceScope scope(options.device);
+        if (hipMemGetInfo(free_bytes, &total_bytes) != hipSuccess)
+          return Fail(err, "cannot query the helper's memory");
+        return true;
+      },
+      plan, error_msg);
+}
+
+bool ExpertHelper::MakePlanForBudget(const ModelWeights& weights,
+                                     const Options& options, bool free_main,
+                                     std::uint64_t free_bytes,
+                                     ExpertPlan* plan,
+                                     std::string* error_msg) {
+  return MakePlanImpl(
+      weights, options, free_main,
+      [&](std::size_t* out, std::string*) {
+        *out = static_cast<std::size_t>(free_bytes);
+        return true;
+      },
+      plan, error_msg);
+}
+
+bool ExpertHelper::MakePlanImpl(
+    const ModelWeights& weights, const Options& options, bool free_main,
+    const std::function<bool(std::size_t*, std::string*)>& query_free,
+    ExpertPlan* plan, std::string* error_msg) {
+  const Config& c = weights.config;
   if (weights.layers.size() < c.num_layers || c.num_experts == 0)
     return Fail(error_msg, "unsupported model shape");
   plan->experts = c.num_experts;
@@ -804,12 +835,8 @@ bool ExpertHelper::MakePlan(const ModelWeights& weights, const Options& options,
         "Q5_K/Q6_K down experts are not served, and one card holds that "
         "model anyway)");
   std::size_t free_bytes = 0;
-  std::size_t total_bytes = 0;
-  {
-    DeviceScope scope(options.device);
-    if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess)
-      return Fail(error_msg, "cannot query the helper's memory");
-  }
+  if (!query_free(&free_bytes, error_msg))
+    return false;
   std::uint32_t hot = options.hot_per_layer;
   if (hot == 0) {
     const std::size_t budget = free_bytes > options.reserve_bytes

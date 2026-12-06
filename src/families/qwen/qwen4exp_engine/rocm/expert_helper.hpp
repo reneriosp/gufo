@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
@@ -63,6 +64,15 @@ public:
   static bool MakePlan(const ModelWeights& weights, const Options& options,
                        bool free_main, ExpertPlan* plan,
                        std::string* error_msg);
+  /// Like MakePlan, for a helper device this class does not drive (the CUDA
+  /// helper): the hot count comes from a plain byte budget,
+  /// `free_bytes - options.reserve_bytes`, instead of a HIP memory query;
+  /// `options.device` is not used. Ranking, ordering and the histogram file
+  /// logic are MakePlan's.
+  static bool MakePlanForBudget(const ModelWeights& weights,
+                                const Options& options, bool free_main,
+                                std::uint64_t free_bytes, ExpertPlan* plan,
+                                std::string* error_msg);
   ~ExpertHelper() override;
   ExpertHelper(const ExpertHelper&) = delete;
   ExpertHelper& operator=(const ExpertHelper&) = delete;
@@ -150,6 +160,10 @@ public:
 
 private:
   ExpertHelper() = default;
+  static bool MakePlanImpl(
+      const ModelWeights& weights, const Options& options, bool free_main,
+      const std::function<bool(std::size_t*, std::string*)>& query_free,
+      ExpertPlan* plan, std::string* error_msg);
 
   struct Layer {
     void* gate{nullptr};

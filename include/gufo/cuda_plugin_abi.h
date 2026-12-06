@@ -69,6 +69,60 @@ typedef struct gufo_cuda_device_info {
   uint64_t max_dynamic_smem;      /* largest opt-in dynamic shared memory per block */
 } gufo_cuda_device_info;
 
+
+/* ---- Expert helper (decode route only in v1) ------------------------------------------------------------------ */
+
+typedef struct gufo_cuda_expert_helper gufo_cuda_expert_helper; /* opaque, owned by the plugin */
+
+/* One layer's routed expert tensors, as the host holds them (read-only, valid until destroy()). Tensor layout is the
+ * GGUF one: expert-major, `*_expert_bytes` bytes per expert; a layer without routed experts has layer_has_experts = 0.
+ * Type codes are the ggml_type values of qwen4exp_mmq (Q4_K=12, Q5_K=13, Q8_0=8, Q5_1=7, as in ggml.h). */
+typedef struct gufo_cuda_expert_layer_desc {
+  uint32_t has_experts;
+  uint32_t gate_type, up_type, down_type;
+  const void* gate;               /* [experts][ff rows][hidden cols] blocks */
+  const void* up;
+  const void* down;               /* [experts][hidden rows][ff cols] blocks */
+  uint64_t gate_expert_bytes, up_expert_bytes, down_expert_bytes;
+} gufo_cuda_expert_layer_desc;
+
+typedef struct gufo_cuda_expert_helper_config {
+  uint32_t size;                  /* sizeof(gufo_cuda_expert_helper_config) of the host */
+  int32_t device_index;           /* CUDA ordinal (from select_device_by_uuid_or_pci) */
+  uint32_t layers, experts, used, hidden, expert_ff;
+  uint32_t max_rows;              /* decode route row limit (IExpertHelperExchange::kMaxRows = 64) */
+  uint32_t hot_per_layer;
+  const gufo_cuda_expert_layer_desc* layer;   /* [layers] */
+  const int32_t* hot_ids;         /* [layers][hot_per_layer] global expert ids (descending priority; -1 = unused slot) */
+  void* mailbox;                  /* decode mailbox pages (ExpertMailbox kShared), page aligned, zero initialised */
+  uint64_t mailbox_bytes;
+  uint64_t timeout_ns;            /* helper-side wait for a request before it faults (4e9) */
+  uint64_t weight_budget_bytes;   /* 0 = no limit; the plugin fails with OUT_OF_MEMORY if the hot experts need more */
+} gufo_cuda_expert_helper_config;
+
+/* The IExpertHelperDevice role. All calls are host-side, from the engine thread unless noted; none throws. */
+typedef struct gufo_cuda_expert_helper_ops {
+  uint32_t size;
+  /* Teardown: waits for the stream, cudaHostUnregister of the mailbox (before the host unregisters it from HIP),
+   * frees device memory. The host may free/unmap the mailbox only after this returned. */
+  void (*destroy)(gufo_cuda_expert_helper* h);
+  uint32_t (*hot_per_layer)(const gufo_cuda_expert_helper* h);
+  uint64_t (*resident_bytes)(const gufo_cuda_expert_helper* h);
+  uint64_t (*launches)(const gufo_cuda_expert_helper* h);
+  /* Queues the helper's side of layers [lo,hi) for an n-row decode pass (waits for each layer's Post with the timeout). */
+  gufo_cuda_status (*launch)(gufo_cuda_expert_helper* h, uint32_t n, uint32_t lo, uint32_t hi);
+  /* Drains the helper's stream. */
+  gufo_cuda_status (*synchronize)(gufo_cuda_expert_helper* h);
+  /* Statistics only. */
+  void (*note_pass)(gufo_cuda_expert_helper* h);
+  /* Wide route and rebalance are not supported in v1: return GUFO_CUDA_UNSUPPORTED_SHAPE. */
+  gufo_cuda_status (*enable_wide)(gufo_cuda_expert_helper* h, uint32_t rows);
+  gufo_cuda_status (*launch_wide)(gufo_cuda_expert_helper* h, uint32_t layer, uint32_t n);
+  /* Text of the last failure of this helper (never NULL). */
+  const char* (*last_error)(const gufo_cuda_expert_helper* h);
+  void* reserved[8];
+} gufo_cuda_expert_helper_ops;
+
 typedef struct gufo_cuda_plugin_v1 {
   uint32_t abi_version;           /* must equal GUFO_CUDA_PLUGIN_ABI_VERSION */
   uint32_t size;                  /* sizeof(gufo_cuda_plugin_v1) of the plugin */
@@ -86,8 +140,14 @@ typedef struct gufo_cuda_plugin_v1 {
   /* Human-readable text of the last failure on the calling thread; never NULL. Valid until the next call. */
   const char* (*get_last_error)(void);
 
-  /* Reserved: not implemented yet, NULL. Signatures are placeholders and may change before first use. */
-  gufo_cuda_status (*create_expert_helper)(const void* config, void** out_helper);
+  /* Expert helper (Track E, docs/internal/expert-mailbox-protocol.md). Creates the helper-device role of the expert
+   * split on the CUDA device `config->device_index`: uploads the hot experts, registers the mailbox pages with CUDA
+   * (cudaHostRegister Mapped|Portable) and creates its stream. `*out_ops` points to a table owned by the plugin that
+   * stays valid until destroy(). NULL in a plugin built without it. */
+  gufo_cuda_status (*create_expert_helper)(const gufo_cuda_expert_helper_config* config,
+                                           gufo_cuda_expert_helper** out_helper,
+                                           const gufo_cuda_expert_helper_ops** out_ops);
+  /* Reserved (Track L), NULL. */
   gufo_cuda_status (*create_layer_stage)(const void* config, void** out_stage);
 
   /* Diagnostics for the symbol-isolation test: returns the value of a function inside the plugin whose mangled name
