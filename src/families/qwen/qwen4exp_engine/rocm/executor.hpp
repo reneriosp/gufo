@@ -42,6 +42,7 @@
 
 namespace gufo::models::qwen4exp::rocm {
 class Executor;
+class CudaLayerStage;
 class StageObserver;
 }  // namespace gufo::models::qwen4exp::rocm
 
@@ -502,6 +503,16 @@ public:
   /// are not available while split.
   [[nodiscard]] bool SetBack(std::unique_ptr<Executor> back,
                              std::string* error_msg);
+  /// GUFO_CUDA_STAGE (cuda_stage.hpp): layers [stage->first(), stage->end()),
+  /// which neither this executor (front, layers [0, first)) nor its back
+  /// ([end, L)) holds, run on an NVIDIA card between the two. Before SetBack,
+  /// which then expects the back to start at stage->end(). The stage takes
+  /// the residual rows in place in the pinned hand-over buffers.
+  [[nodiscard]] bool SetCudaStage(std::unique_ptr<CudaLayerStage> stage,
+                                  std::string* error_msg);
+  [[nodiscard]] bool has_cuda_stage() const noexcept {
+    return cuda_stage_ != nullptr;
+  }
   /// A second back executor for prefill passes (see back_prefill_).
   [[nodiscard]] bool SetPrefillBack(std::unique_ptr<Executor> back,
                                     std::string* error_msg);
@@ -1600,6 +1611,15 @@ private:
   /// Expert split: the device that computes the hot experts, and the pass in
   /// flight (rows and layers [lo, hi) it serves; rows 0 = none).
   std::unique_ptr<IExpertHelper> helper_;
+  /// GUFO_CUDA_STAGE=a:b (cuda_stage.hpp): the CUDA layer stage between this
+  /// (front) executor and its back. Null (the default) costs a pointer test
+  /// per hook.
+  std::unique_ptr<CudaLayerStage> cuda_stage_;
+  /// Runs `n` rows of the pass that has just finished on this front executor
+  /// (its session already advanced) through the stage, in place in `rows`.
+  [[nodiscard]] bool RunCudaStage(const Session& session, std::uint32_t n,
+                                  ForwardMode mode, float* rows,
+                                  std::string* error_msg) const;
   /// GUFO_CUDA_STAGE_OBSERVE=a:b (stage_observer.hpp): a CUDA layer stage that
   /// shadows layers [a,b). Null (the default) costs a pointer test per hook.
   std::unique_ptr<StageObserver> observer_;

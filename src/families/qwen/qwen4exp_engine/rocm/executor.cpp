@@ -8,6 +8,7 @@
 #endif
 #include <gufo/ext/platform/tuning.hpp>
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/cuda_stage.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/stage_observer.hpp"
 
@@ -294,8 +295,11 @@ void Session::PreserveSnapshots(std::uint32_t position,
 }
 
 Session::~Session() {
-  if (owner_ != nullptr)
+  if (owner_ != nullptr) {
     owner_->ObserverForget(this);
+    if (owner_->cuda_stage_)
+      owner_->cuda_stage_->Forget(this);
+  }
   try {
     PreserveSnapshots(0, 0);
   } catch (...) {
@@ -354,6 +358,10 @@ void Session::PrepareVision(hipStream_t stream) {
 void Session::ConfigureVision(
     std::shared_ptr<const qwen::vision::Prompt> prompt,
     std::shared_ptr<qwen::vision::Encoder> encoder, hipStream_t stream) {
+  if (owner_->cuda_stage_ && prompt && !prompt->images.empty())
+    throw std::runtime_error(
+        "image prompts are not available while the CUDA layer stage "
+        "(GUFO_CUDA_STAGE) is on");
   ScopedDevice device_scope(owner_->device());
   if (prompt)
     prompt->rope.Validate(max_context_);
@@ -591,6 +599,8 @@ void Session::TrimRollback(std::uint32_t depth) noexcept {
 void Session::Reset(bool reuse_mtp) {
   if (back_)
     back_->Reset(reuse_mtp);
+  if (owner_ != nullptr && owner_->cuda_stage_)
+    owner_->cuda_stage_->Reset(this);
   ScopedDevice device_scope(owner_->device());
   // Reset leaves append-only rows intact. Preserve them at the first write
   // that would overwrite them, allowing cancellation to resume by rewind.
@@ -1486,8 +1496,11 @@ bool Executor::SetBack(std::unique_ptr<Executor> back, std::string* error_msg) {
     return false;
   }
   const auto& c = config();
+  // With a CUDA layer stage the back starts where the stage ends.
+  const std::uint32_t back_first =
+      cuda_stage_ ? cuda_stage_->end() : layer_end();
   if (layer_begin() != 0 || layer_end() >= c.num_layers ||
-      back->layer_begin() != layer_end() || back->layer_end() != c.num_layers ||
+      back->layer_begin() != back_first || back->layer_end() != c.num_layers ||
       back->options_.max_batch != options_.max_batch) {
     AssignError(error_msg, "the two executors do not cover the layers once");
     return false;
@@ -1516,6 +1529,37 @@ bool Executor::SetBack(std::unique_ptr<Executor> back, std::string* error_msg) {
   back_owner_ = std::move(back);
   back_ = back_owner_.get();
   return true;
+}
+
+bool Executor::SetCudaStage(std::unique_ptr<CudaLayerStage> stage,
+                            std::string* error_msg) {
+  if (!stage || cuda_stage_ != nullptr || back_ != nullptr ||
+      layer_begin() != 0 || stage->first() != layer_end() ||
+      stage->end() >= config().num_layers) {
+    AssignError(error_msg,
+                "the CUDA layer stage must follow the front layers and "
+                "precede the back executor's");
+    return false;
+  }
+  if (helper_ != nullptr || model_->npu() != nullptr) {
+    AssignError(error_msg,
+                "the CUDA layer stage cannot be combined with the expert "
+                "split or the NPU");
+    return false;
+  }
+  cuda_stage_ = std::move(stage);
+  return true;
+}
+
+bool Executor::RunCudaStage(const Session& session, std::uint32_t n,
+                            ForwardMode mode, float* rows,
+                            std::string* error_msg) const {
+  if (rows == nullptr || n > session.position_) {
+    AssignError(error_msg, "CUDA layer stage: no residual buffer for this pass");
+    return false;
+  }
+  return cuda_stage_->Forward(&session, session.position_ - n, n,
+                              mode == ForwardMode::kVerify, rows, error_msg);
 }
 
 bool Executor::SetExpertHelper(std::unique_ptr<IExpertHelper> helper,
@@ -1644,6 +1688,8 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
     if (!s->back_)
       return nullptr;
   }
+  if (cuda_stage_ && !cuda_stage_->Bind(s.get(), error_msg))
+    return nullptr;
   return s;
 }
 

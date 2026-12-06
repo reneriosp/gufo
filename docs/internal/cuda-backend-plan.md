@@ -271,3 +271,8 @@ Whole-engine CUDA port; paged KV, preemption, idle spill, prefix cache, NPU, vis
   free-running [30,40): decode rms_rel median 2.4e-2 (1.3e-2 with state imported every pass), max 0.14; [2,12): median 1.9e-2, max 0.13; [4,7) (GDN only): median 2.2e-3, max 3e-2; prefill chunks 1-6e-2 (wide F16/W8A8 route vs the 8-row decode route).
   Free-running errors stay flat over passes (no growth); they come from int8 activation quantization decorrelating once the inputs differ by more than a rounding step.
 - **Per-layer time, n=1**: CUDA stage (cudaEvent, eager, no graph) 162 us ([30,40): 7 GDN + 3 attention), 156 us ([2,12)), 154 us (3 GDN); ROCm R9700 eager 268 us (GPU events), ROCm R9700 graph replay 209 us (whole 8.36 ms pass incl. embedding and head / 40).
+
+## 13. Flash-Next on the R9700 + 5070 Ti without the iGPU (2026-12-06) [measured]
+`run-gufo.sh --gpu r9700 --helper-gpu cuda` (main = R9700 with host-memory weights, 98 hot experts/layer on the 5070 Ti, 45% of picks served by the helper): 3.4 / 2.2 / 4.4 / 3.2 tok/s (code / prose / JSON / B-tree), deterministic over 2 rounds, same as the R9700 alone with host-memory weights
+(3-4 tok/s measured earlier). The cold experts (about half of all picks, plus the weights of non-expert tensors that spill) stream from host RAM over the R9700's PCIe link and dominate; the helper cannot hide that. Flash-Next (104 GiB) needs the iGPU's unified memory as its main device
+(61-120 tok/s). Qwen4 (33.75 GiB) does not need the iGPU: R9700 alone, or R9700 + CUDA layer stage (Track L).

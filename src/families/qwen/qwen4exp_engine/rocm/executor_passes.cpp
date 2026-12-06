@@ -1,4 +1,5 @@
 #include <gufo/ext/platform/tuning.hpp>
+#include "src/families/qwen/qwen4exp_engine/rocm/cuda_stage.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/stage_observer.hpp"
@@ -175,6 +176,12 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   if (!ForwardStage(session, tokens, n_logits, logits, mode, error_msg,
                     checkpoints, next))
     return false;
+  if (cuda_stage_ &&
+      !RunCudaStage(session, static_cast<std::uint32_t>(tokens.size()), mode,
+                    mode == ForwardMode::kPrefill ? res_out_prefill_
+                                                  : res_out_host_,
+                    error_msg))
+    return false;
   const auto t1 = std::chrono::steady_clock::now();
   Executor* back = mode == ForwardMode::kPrefill ? PrefillBack() : back_;
   // Prefill passes hand rows over through buffer 0, decode through buffer 2.
@@ -347,6 +354,12 @@ bool Executor::ForwardPipelined(Session& session,
     try {
       ok = ForwardStage(session, rows, 0, nullptr, ForwardMode::kPrefill,
                         error_msg, {}, following);
+      // The CUDA stage runs this part's rows in place, then the worker's back
+      // half takes them (the stage is serial; the back of the previous part
+      // overlaps it).
+      if (ok && cuda_stage_)
+        ok = RunCudaStage(session, static_cast<std::uint32_t>(rows.size()),
+                          ForwardMode::kPrefill, res_out_prefill_, error_msg);
     } catch (...) {
       const std::lock_guard lock(mutex);
       stop = true;
@@ -1950,6 +1963,12 @@ bool Executor::MaterializeGdnOn(const Session& session, std::string* error_msg,
 
 bool Executor::Rollback(Session& session, std::uint32_t keep,
                         std::string* error_msg, float* logits) const {
+  // The CUDA stage keeps the rollback rows of its layers for the speculative
+  // pass that just ran; it follows the executors in lockstep.
+  if (cuda_stage_ && session.spec_tokens_ != 0 && keep != 0 &&
+      keep <= session.spec_tokens_ &&
+      !cuda_stage_->Rollback(&session, keep, error_msg))
+    return false;
   if (back_ != nullptr) {
     // Each half restores its own layers; the back also holds the logits.
     if (session.back_ == nullptr ||

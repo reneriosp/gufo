@@ -71,8 +71,12 @@
 #           GUFO_EXPERT_CUDA=1 (EXPERT_HOT, EXPERT_COUNT, EXPERT_RESERVE_MIB, EXPERT_DECODE_STATS work as for `expert`; with r9700,cuda EXPERT_COUNT /
 #           EXPERT_RESERVE_MIB size the R9700's set and EXPERT_CUDA_COUNT / EXPERT_CUDA_RESERVE_MIB (GUFO_EXPERT_CUDA_*) the NVIDIA card's; EXPERT_FREE
 #           and GUFO_EXPERT_ADAPT are refused). The plugin libgufo_cuda.so must sit next to the gufo binary (a GUFO_ENABLE_CUDA=ON build puts it there).
-#   --stage-gpu cuda    (with --gpu r9700; EXPERIMENTAL) a CUDA layer stage next to the R9700 (container gufo-r9700-cuda, port 8081). The launcher
-#           side is done (same device handling as above); the server side is NOT implemented yet: it appends `--cuda-mode r9700+cuda`.
+#   --stage-gpu cuda    (with --gpu r9700 and --model qwen4; EXPERIMENTAL) a CUDA layer stage: the R9700 holds the first and the last layers, the head and the
+#           MTP block, the NVIDIA card (CUDA plugin, same device handling as above) a contiguous layer range in the middle, so the R9700 no longer holds
+#           (or spills to host memory) those layers and has room for more context. One session. Sets GUFO_CUDA_STAGE=auto (the longest range counted back from
+#           layer 38 that fits the card, less GUFO_CUDA_STAGE_RESERVE_MIB, default 1536); CUDA_STAGE_LAYERS=a:b picks the range yourself (a >= 2, b < 40).
+#           Refused by the server: more than one session, NPU, prefix-cache capture/restore, wide verification, vision prompts, LoRA, DFlash2.
+#           Run it with --no-npu and one session.
 #   DRY_RUN=1 (any mode) prints the final `podman run` command, one argument per line, and exits without running anything.
 #   The HIP device of each card is looked up by its KFD gfx_target_version (gfx1151 = 110501, gfx1201 = 120001),
 #   never by position, because adding a card renumbers the others.
@@ -264,7 +268,7 @@ case "$GPU" in igpu|r9700|both|split|expert) ;; *) echo "bad --gpu: '$GPU' (igpu
 #   --gpu igpu|r9700 --helper-gpu LIST   the main GPU holds the model; LIST = GPUs that hold copies of the hottest experts:
 #                                        r9700 (only with igpu as main), cuda, or r9700,cuda (a chain on disjoint hot sets)
 #   --gpu expert                         legacy shorthand for --gpu igpu --helper-gpu r9700 (--helper-gpu may still add cuda)
-#   --gpu r9700  --stage-gpu cuda        a CUDA layer stage next to the R9700 (server side not implemented yet)
+#   --gpu r9700  --stage-gpu cuda        a CUDA layer stage between two groups of layers on the R9700 (Qwen4; GUFO_CUDA_STAGE)
 # CUDA_MODE is the internal result; it is exported so the re-run as RUN_AS keeps it (that re-run passes no --helper-gpu).
 CUDA_MODE=${CUDA_MODE:-}
 HELPER_GPU=${HELPER_GPU:-}; STAGE_GPU=${STAGE_GPU:-}
@@ -626,7 +630,11 @@ if [ -n "$CUDA_MODE" ]; then
   done
   set -- "$@" -v "$cuda_lib":/usr/lib/x86_64-linux-gnu/libcuda.so.1:ro -e "GUFO_CUDA_DEVICE=$cuda_pci" -e CUDA_DEVICE_ORDER=PCI_BUS_ID
   echo "CUDA: $CUDA_MODE on NVIDIA GPU $cuda_pci ($cuda_free MiB free, driver $cuda_drv), libcuda $cuda_lib" >&2
-  [ "$CUDA_MODE" = expert-cuda ] || [ "$CUDA_MODE" = expert+cuda ] || echo "note: the server side of --stage-gpu cuda is not implemented yet: the server will not understand --cuda-mode $CUDA_MODE" >&2
+  if [ "$CUDA_MODE" = r9700+cuda ]; then
+    [ "${MODEL_FAMILY:-}" = qwen4 ] || { echo "--stage-gpu cuda: the CUDA layer stage is for Qwen4 only (use --model qwen4)" >&2; exit 2; }
+    set -- "$@" -e "GUFO_CUDA_STAGE=${CUDA_STAGE_LAYERS:-auto}"
+    [ -n "${CUDA_STAGE_RESERVE_MIB:-}" ] && set -- "$@" -e "GUFO_CUDA_STAGE_RESERVE_MIB=$CUDA_STAGE_RESERVE_MIB"
+  fi
 fi
 if [ $DETACH = 1 ]; then set -- "$@" -d; else set -- "$@" --rm; fi
 for v in GUFO_STATE_HOST_MIB GUFO_STATE_DEVICE_RESERVE_MIB; do eval "x=\${$v:-}"; [ -n "$x" ] && set -- "$@" -e "$v=$x"; done
@@ -697,7 +705,6 @@ if [ $PREEMPT = 1 ]; then
   set -- "$@" --paged-kv-preempt on
   [ $PARTIAL = 1 ] && set -- "$@" --paged-kv-preempt-partial on
 fi
-[ -n "$CUDA_MODE" ] && [ "$CUDA_MODE" != expert-cuda ] && [ "$CUDA_MODE" != expert+cuda ] && set -- "$@" --cuda-mode "$CUDA_MODE"
 # shellcheck disable=SC2086
 [ -n "${EXTRA_ARGS:-}" ] && set -- "$@" $EXTRA_ARGS
 

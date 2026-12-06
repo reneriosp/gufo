@@ -21,6 +21,7 @@
 #include "src/families/qwen/qwen4exp_engine/abliteration.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/qwen4exp_continuation_hooks.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/cuda_stage.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/expert_chain.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/expert_helper.hpp"
@@ -390,11 +391,77 @@ std::shared_ptr<Model> Model::Load(
       return nullptr;
     }
   }
-  const SplitPlan split =
+  SplitPlan split =
       PlanSplit(*m->weights_, m->mtp_weights_.get(), options,
                 m->PrefillThroughCapacity(), error_msg);
   if (split.requested && !split.valid)
     return nullptr;
+  // CUDA layer stage (GUFO_CUDA_STAGE=a:b|auto): layers [a,b) on an NVIDIA
+  // card between a front [0,a) and a back [b,L) executor on this same device
+  // (docs/internal/cuda-backend-plan.md, section 13). It rides on the layer
+  // split's plumbing: the split plan names the back's first layer and both
+  // halves live on the current device.
+  std::unique_ptr<rocm::CudaLayerStage> cuda_stage;
+  rocm::CudaLayerStage::Plan stage_plan;
+  std::uint32_t front_end = split.first_back;
+  if (const char* spec = std::getenv("GUFO_CUDA_STAGE");
+      spec != nullptr && spec[0] != '\0') {
+    const auto refuse = [&](const char* what) {
+      AssignError(error_msg, std::string("GUFO_CUDA_STAGE is not available ") +
+                                 what);
+      return nullptr;
+    };
+    if (split.requested)
+      return refuse("together with GUFO_SPLIT_DEVICE (the layer split)");
+    for (const char* name : {"GUFO_EXPERT_DEVICE", "GUFO_EXPERT_CUDA"})
+      if (const char* v = std::getenv(name); v != nullptr && v[0] != '\0' &&
+                                            std::atoi(v) != 0)
+        return refuse("together with the expert split (GUFO_EXPERT_*)");
+    if (options.decode_concurrency != 1)
+      return refuse(
+          "with more than one session (start the server with one session)");
+    if (!options.dflash_model_path.empty())
+      return refuse("with DFlash2");
+    if (adapter)
+      return refuse("with an abliteration LoRA adapter");
+    if (const char* npu = std::getenv("GUFO_NPU_DIR");
+        npu != nullptr && npu[0] != '\0' && c.hidden_size == 2560)
+      return refuse("with the NPU (start with --no-npu)");
+    std::string stage_error;
+    if (!rocm::CudaLayerStage::MakePlan(*m->weights_, options.max_context,
+                                        options.decode_concurrency, spec,
+                                        &stage_plan, &stage_error)) {
+      AssignError(error_msg, stage_error);
+      return nullptr;
+    }
+    int current_device = 0;
+    if (hipGetDevice(&current_device) != hipSuccess) {
+      AssignError(error_msg, "GUFO_CUDA_STAGE: no current HIP device");
+      return nullptr;
+    }
+    // The stage consumes the very bytes the ROCm engine would run (re-encoded
+    // Q6_K, stacked projections): upload its layers to this device once, read
+    // them back for the card, and free them again.
+    {
+      auto mid = rocm::DeviceModel::Upload(
+          *m->weights_, nullptr, *m->source_, error_msg,
+          rocm::DeviceSlice{stage_plan.first, stage_plan.end, false, false,
+                            false, current_device});
+      if (!mid)
+        return nullptr;
+      cuda_stage = rocm::CudaLayerStage::Create(*mid, stage_plan,
+                                                options.max_context,
+                                                &stage_error);
+      if (!cuda_stage) {
+        AssignError(error_msg, stage_error);
+        return nullptr;
+      }
+    }
+    split.requested = split.valid = true;
+    split.first_back = stage_plan.end;
+    split.front_device = split.back_device = current_device;
+    front_end = stage_plan.first;
+  }
   if (split.valid && !options.dflash_model_path.empty()) {
     AssignError(error_msg,
                 "DFlash2 is not supported with the layer split "
@@ -405,7 +472,7 @@ std::shared_ptr<Model> Model::Load(
   rocm::DeviceSlice front_slice;
   rocm::DeviceSlice back_slice;
   if (split.valid) {
-    front_slice = {0, split.first_back, true, false, false, split.front_device};
+    front_slice = {0, front_end, true, false, false, split.front_device};
     back_slice = {split.first_back, 0xFFFFFFFFU, true, true, true,
                   split.back_device};
   }
@@ -633,23 +700,47 @@ std::shared_ptr<Model> Model::Load(
   if (m->back_device_) {
     auto back =
         rocm::Executor::Create(*m->back_device_, nullptr, exec, error_msg);
+    const bool staged = cuda_stage != nullptr;
+    if (staged && !m->executor_->SetCudaStage(std::move(cuda_stage), error_msg))
+      return nullptr;
     if (!back || !m->executor_->SetBack(std::move(back), error_msg))
       return nullptr;
     // A second back executor (own scratch and stream) for prefill passes, so
-    // decode steps run in a prefill's layer hook never meet them.
-    auto prefill_back =
-        rocm::Executor::Create(*m->back_device_, nullptr, exec, error_msg);
-    if (!prefill_back ||
-        !m->executor_->SetPrefillBack(std::move(prefill_back), error_msg))
-      return nullptr;
-    std::fprintf(
-        stderr,
-        "layer split: layers 0-%u on device %d (%.1f GiB), layers "
-        "%u-%u, head and MTP on device %d (%.1f GiB)\n",
-        split.first_back - 1, split.front_device,
-        static_cast<double>(m->device_->resident_bytes()) / (1 << 30),
-        split.first_back, c.num_layers - 1, split.back_device,
-        static_cast<double>(m->back_device_->resident_bytes()) / (1 << 30));
+    // decode steps run in a prefill's layer hook never meet them. One
+    // session and no layer hooks with a CUDA stage: no second back (its
+    // scratch would cost the device the room the stage freed).
+    if (!staged) {
+      auto prefill_back =
+          rocm::Executor::Create(*m->back_device_, nullptr, exec, error_msg);
+      if (!prefill_back ||
+          !m->executor_->SetPrefillBack(std::move(prefill_back), error_msg))
+        return nullptr;
+    }
+    if (staged) {
+      std::fprintf(
+          stderr,
+          "cuda stage: layers %u-%u on %s (%.1f GiB of weights, %.1f GiB "
+          "planned with state and scratch, %.1f GiB free before), R9700 "
+          "(device %d) holds layers 0-%u (%.1f GiB) and %u-%u + head + MTP "
+          "(%.1f GiB)\n",
+          stage_plan.first, stage_plan.end - 1, stage_plan.card.c_str(),
+          static_cast<double>(stage_plan.weights) / (1 << 30),
+          static_cast<double>(stage_plan.planned_total) / (1 << 30),
+          static_cast<double>(stage_plan.free_bytes) / (1 << 30),
+          split.front_device, stage_plan.first - 1,
+          static_cast<double>(m->device_->resident_bytes()) / (1 << 30),
+          split.first_back, c.num_layers - 1,
+          static_cast<double>(m->back_device_->resident_bytes()) / (1 << 30));
+    } else {
+      std::fprintf(
+          stderr,
+          "layer split: layers 0-%u on device %d (%.1f GiB), layers "
+          "%u-%u, head and MTP on device %d (%.1f GiB)\n",
+          split.first_back - 1, split.front_device,
+          static_cast<double>(m->device_->resident_bytes()) / (1 << 30),
+          split.first_back, c.num_layers - 1, split.back_device,
+          static_cast<double>(m->back_device_->resident_bytes()) / (1 << 30));
+    }
   }
   // Expert split: GUFO_EXPERT_DEVICE=<hip device> keeps a copy of each layer's
   // hottest routed experts there. GUFO_EXPERT_HOT=<histogram> ranks them
