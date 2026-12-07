@@ -42,6 +42,13 @@ bool Pool(ContinuationPart part) {
          part == ContinuationPart::kDraftPooledKeys;
 }
 
+/// GUFO_CUDA_STAGE: the layers on the NVIDIA card keep their state there only
+/// (no snapshot, capture or restore of it exists), so nothing of a session can
+/// enter or leave the prefix cache.
+constexpr const char* kStageRefusal =
+    "prefix-cache capture and restore are not available while the CUDA layer "
+    "stage (GUFO_CUDA_STAGE) is on";
+
 /// Layer split: state of the back layers lives on another device. The
 /// cache's transfer streams belong to the primary device, so those pieces are
 /// copied synchronously on their own device (the copy is ordered after the
@@ -551,6 +558,8 @@ void ContinuationAdapter::BeginRestore(
 std::vector<cache::RestoredRows> ContinuationAdapter::BeginSharedRestore(
     cache::Slot& slot, std::span<const cache::ComponentPosition> positions,
     std::span<const cache::RestoreSource> sources) {
+  if (model_->executor_->has_cuda_stage())
+    throw std::runtime_error(kStageRefusal);
   auto& state = As(slot);
   state.BeforeExecution();
   if (positions.size() != descriptors_.size())
@@ -796,6 +805,8 @@ cache::Completion ContinuationAdapter::CapturePrivate(
 cache::Completion ContinuationAdapter::CapturePrivatePiece(
     const cache::Slot& slot, cache::ComponentId id, std::size_t offset,
     std::span<std::byte> bytes, cache::Stream& stream) {
+  if (model_->executor_->has_cuda_stage())
+    throw std::runtime_error(kStageRefusal);
   auto& state = As(const_cast<cache::Slot&>(slot));
   if (!state.IsValid() || state.session->session_->spec_tokens_)
     throw std::logic_error(
@@ -960,6 +971,8 @@ cache::Completion ContinuationAdapter::CopyRowsOut(const cache::Slot& slot,
                                                    Rows first, Rows end,
                                                    std::span<std::byte> bytes,
                                                    cache::Stream& stream) {
+  if (model_->executor_->has_cuda_stage())
+    throw std::runtime_error(kStageRefusal);
   auto& state = As(const_cast<cache::Slot&>(slot));
   const auto& component = Component(id);
   if (!state.IsValid())
@@ -1064,6 +1077,9 @@ std::span<const std::byte> ContinuationAdapter::BorrowRowsView(
     Rows end) const {
   const auto& state = As(slot);
   const auto& component = Component(id);
+  if (component.part != ContinuationPart::kTokens &&
+      model_->executor_->has_cuda_stage())
+    throw std::runtime_error(kStageRefusal);
   // The host token vector can move when execution appends. Device append
   // allocations stay fixed for the session and are guarded before mutation.
   if (component.part == ContinuationPart::kTokens)
