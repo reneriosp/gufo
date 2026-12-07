@@ -69,4 +69,18 @@ inline std::string FormatUuid(const unsigned char bytes[16]) {
   return buf;
 }
 
+
+// One line per component that planned device memory: what its plan said against what the card's free memory dropped by.
+// A difference over 8 MiB is a WARNING with the breakdown (an accounting bug: something allocated that the plan missed).
+inline void LogMemoryPlan(const char* what, uint64_t planned, uint64_t used, uint64_t free_now, const std::string& breakdown) {
+  const auto mib = [](uint64_t b) { return static_cast<double>(b) / (1 << 20); };
+  const int64_t diff = static_cast<int64_t>(used) - static_cast<int64_t>(planned);
+  std::fprintf(stderr, "[cuda-plugin] memory plan (%s): planned %.1f MiB, used %.1f MiB (free %.1f MiB)%s\n", what, mib(planned),
+               mib(used), mib(free_now), breakdown.empty() ? "" : (" [" + breakdown + "]").c_str());
+  if (planned != 0 && (diff > (8 << 20) || diff < -(8 << 20)))
+    std::fprintf(stderr, "[cuda-plugin] WARNING memory plan (%s) is off by %+.1f MiB: used %.1f MiB, planned %.1f MiB; breakdown [%s]\n",
+                 what, mib(static_cast<uint64_t>(diff < 0 ? -diff : diff)) * (diff < 0 ? -1 : 1), mib(used), mib(planned),
+                 breakdown.c_str());
+}
+
 }  // namespace gufo::cuda::plugin_internal

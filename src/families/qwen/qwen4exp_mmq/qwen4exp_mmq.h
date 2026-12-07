@@ -9,6 +9,11 @@ int qwen4exp_mmq_init(int device);
 // Frees the scratch arena of a stream about to be destroyed (waits for its queued work).
 void qwen4exp_mmq_release_stream(hipStream_t stream);
 
+// CUDA plugin accounting: pre-sizes the stream's scratch arena to one block of `bytes` (0 = ok), and reads back the
+// arena's total capacity and the largest simultaneous use so far.
+int qwen4exp_mmq_reserve_stream(int device, hipStream_t stream, size_t bytes);
+void qwen4exp_mmq_scratch_bytes(int device, hipStream_t stream, size_t* capacity, size_t* peak);
+
 void qwen4exp_mmq_set_routed_max_expert_rows(int rows);
 
 void qwen4exp_mmq_set_routed_tile_cols(int cols);

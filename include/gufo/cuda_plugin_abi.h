@@ -98,6 +98,10 @@ typedef struct gufo_cuda_expert_helper_config {
   uint64_t mailbox_bytes;
   uint64_t timeout_ns;            /* helper-side wait for a request before it faults (4e9) */
   uint64_t weight_budget_bytes;   /* 0 = no limit; the plugin fails with OUT_OF_MEMORY if the hot experts need more */
+  /* Added later (read only when `size` covers it): the device bytes the host's plan says the helper takes (everything
+   * except the CUDA context). The plugin logs "[cuda-plugin] memory plan (expert helper): planned X MiB, used Y MiB" and
+   * warns on a difference over 8 MiB. 0 = no plan to compare with. */
+  uint64_t planned_bytes;
 } gufo_cuda_expert_helper_config;
 
 /* The IExpertHelperDevice role. All calls are host-side, from the engine thread unless noted; none throws. */
@@ -154,7 +158,11 @@ typedef struct gufo_cuda_plugin_v1 {
    * the test also defines in the host. Returns 0 when not built for the test. */
   int32_t (*isolation_probe)(void);
 
-  void* reserved[8];
+  /* Fills a gufo_cuda_stage_memory_plan (include/gufo/cuda_layer_stage_abi.h) for a gufo_cuda_stage_config, from the code
+   * that allocates, without touching the device. `out_plan->size` must be set. NULL in a plugin built without the stage. */
+  gufo_cuda_status (*plan_layer_stage)(const void* config, void* out_plan);
+
+  void* reserved[7];
 } gufo_cuda_plugin_v1;
 
 /* The only exported symbol of libgufo_cuda.so. Never throws, never returns NULL for a compatible build. */

@@ -283,6 +283,8 @@ __global__ void LoadWideKernel(const void* mailbox, const std::int32_t* map,
   }
 }
 
+__global__ void TouchKernel() {}
+
 __global__ void AnswerKernel(std::uint32_t* answers) {
   __threadfence_system();
   AddRelease(answers);
@@ -337,6 +339,10 @@ void LoadWideLaunch(const void* mailbox, const std::int32_t* map,
                      dim3(WideBlocks(std::size_t{n} * hidden / 8)),
                      dim3(kThreads), 0, stream, mailbox, map, fault, x_half,
                      ids_hot, weights, n, hidden, used, experts);
+}
+
+void TouchModule(hipStream_t stream) {
+  hipLaunchKernelGGL(TouchKernel, dim3(1), dim3(1), 0, stream);
 }
 
 void AnswerLaunch(std::uint32_t* answers, hipStream_t stream) {

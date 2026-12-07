@@ -15,6 +15,7 @@
 // header is ever included on the ROCm side.
 #if defined(GUFO_HAVE_CUDA_PLUGIN) && GUFO_HAVE_CUDA_PLUGIN
 #include "gufo/cuda_plugin_abi.h"
+#include "src/runtime/cuda/memory_plan.hpp"
 #include "src/runtime/cuda/plugin_loader.hpp"
 #endif
 
@@ -236,9 +237,18 @@ std::unique_ptr<IExpertHelper> CreateCudaExpertHelper(
       free_bytes = f;
   }
 
-  // Hot sets from the byte budget (no HIP device involved).
+  // Hot sets from the byte budget (no HIP device involved). The helper's own memory is computed exactly (fixed buffers,
+  // the quantized tier's scratch block, the driver's 2 MiB granule on its two regions, 256-byte alignment of the three
+  // tensors per layer); only the user's reserve (default 0) is headroom.
+  const std::uint64_t fixed_bytes = gufo::cuda::ExpertHelperFixedBytes(
+      c.num_layers, c.num_experts, c.num_experts_used, c.hidden_size, c.expert_ff);
+  const std::uint64_t own_bytes =
+      fixed_bytes + gufo::cuda::AlignUp(gufo::cuda::kHelperMmqPoolBytes, gufo::cuda::kAllocGranule) +
+      2 * gufo::cuda::kAllocGranule + std::uint64_t{3} * gufo::cuda::kRegionAlign * c.num_layers;
+  ExpertHelper::Options planned_options = options;
+  planned_options.reserve_bytes = options.reserve_bytes + own_bytes;
   ExpertPlan plan;
-  if (!ExpertHelper::MakePlanForBudget(weights, options, /*free_main=*/false,
+  if (!ExpertHelper::MakePlanForBudget(weights, planned_options, /*free_main=*/false,
                                        free_bytes, &plan, error_msg))
     return nullptr;
   const std::uint32_t layers = c.num_layers;
@@ -339,9 +349,24 @@ std::unique_ptr<IExpertHelper> CreateCudaExpertHelper(
   cfg.timeout_ns = timeout_ms * 1000000ULL;
   // The count was sized to the budget unless the user fixed it.
   cfg.weight_budget_bytes =
-      options.hot_per_layer == 0 && free_bytes > options.reserve_bytes
-          ? free_bytes - options.reserve_bytes
+      options.hot_per_layer == 0 && free_bytes > planned_options.reserve_bytes
+          ? free_bytes - planned_options.reserve_bytes + 2 * gufo::cuda::kAllocGranule
           : 0;
+  {
+    // What this plan says the helper takes, exactly (see ExpertHelperTotalBytes); the plugin compares it with its measurement.
+    std::uint64_t hot_weights = 0;
+    for (std::uint32_t l = 0; l < layers; ++l) {
+      if (!plan.served[l])
+        continue;
+      std::uint64_t nhot = 0;
+      for (std::uint32_t e = 0; e < experts; ++e)
+        nhot += plan.local[l][e] >= 0 ? 1 : 0;
+      const gufo_cuda_expert_layer_desc& d = parts.layer_desc[l];
+      hot_weights += gufo::cuda::RegionBuffer(nhot * d.gate_expert_bytes) + gufo::cuda::RegionBuffer(nhot * d.up_expert_bytes) +
+                     gufo::cuda::RegionBuffer(nhot * d.down_expert_bytes);
+    }
+    cfg.planned_bytes = gufo::cuda::ExpertHelperTotalBytes(fixed_bytes, hot_weights);
+  }
   gufo_cuda_expert_helper* helper = nullptr;
   const gufo_cuda_expert_helper_ops* ops = nullptr;
   if (const auto st = api->create_expert_helper(&cfg, &helper, &ops);

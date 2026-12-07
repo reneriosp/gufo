@@ -1,4 +1,5 @@
 #include "src/runtime/hip/heap_placement.hpp"
+#include "src/runtime/hip/working_set.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -64,6 +65,38 @@ int main() {
          "the uploaded tensors fit a 96 GiB carve-out above the reserve");
   Expect(ChooseWeightPlacement(kCarveOut, kShardFiles) == Placement::kManaged,
          "the shard-file total would not fit that carve-out");
+
+  // A discrete card keeps its engine's computed working set instead of the flat reserve.
+  {
+    using gufo::hip::DiscreteWorkingSetBytes;
+    using gufo::hip::WorkingSetTerms;
+    WorkingSetTerms t;
+    t.sessions = 2;
+    t.session_fixed_bytes = 100;
+    t.session_kv_bytes = 700;
+    t.rollback_bytes = 50;
+    t.scratch_bytes = 1000;
+    t.vision_bytes = 30;
+    t.pool_bytes = 20;
+    t.other_bytes = 5;
+    Expect(DiscreteWorkingSetBytes(t) == 2 * 850 + 1000 + 30 + 20 + 5, "working set: per-session terms scale with sessions");
+    t.sessions = 0;
+    Expect(DiscreteWorkingSetBytes(t) == 850 + 1055, "working set: at least one session");
+    Expect(gufo::hip::RoundGranule(1) == (2u << 20) && gufo::hip::RoundGranule(2u << 20) == (2u << 20) &&
+               gufo::hip::RoundGranule((2u << 20) + 1) == (4u << 20),
+           "working set: 2 MiB granule");
+    const std::uint64_t weights = 26 * kGiB;
+    const std::uint64_t plan = 4 * kGiB + 400 * (1 << 20);
+    Expect(ChooseWeightPlacement(weights + plan, weights, plan) == Placement::kMalloc, "weights fit above the computed set");
+    Expect(ChooseWeightPlacement(weights + plan - 1, weights, plan) == Placement::kManaged, "a byte short of the set goes managed");
+    Expect(HeapFitsAboveReserve(100, 100, 0), "no reserve: everything fits");
+    Expect(gufo::hip::PlannedWorkingSet() == 0, "nothing is registered by default (flat reserve everywhere else)");
+    gufo::hip::SetPlannedWorkingSet(plan);
+    Expect(gufo::hip::PlannedWorkingSet() == plan, "registered working set reads back");
+    gufo::hip::SetPlannedWorkingSet(0);
+    gufo::hip::NoteDiscreteFallback(4096);
+    Expect(gufo::hip::DiscreteFallbackBytes() == 4096, "fallbacks are counted");
+  }
 
   std::cout << "Weight placement checks passed.\n";
 }

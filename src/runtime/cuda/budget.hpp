@@ -26,6 +26,9 @@ struct BudgetInput {
   uint64_t free_vram_bytes = 0;
   // Kept free for the driver, other processes, fragmentation and the display/compositor. Never planned into.
   uint64_t margin_bytes = 1ull << 30;
+  // 0 = off. Otherwise the stage's device memory is two regions (weights + scratch; session state + KV), each one cudaMalloc
+  // the driver rounds up to this many bytes, and the total counts the rounded sizes.
+  uint64_t alloc_granularity = 0;
   // CUDA context, cuBLAS-free kernels' modules, cudart pools, graph memory: a one-time cost per process on this device.
   uint64_t context_overhead_bytes = 600ull << 20;
   // Per layer, size of its weights as uploaded (all experts, norms, projections).
@@ -56,6 +59,7 @@ struct BudgetBreakdown {
   uint64_t scratch = 0;
   uint64_t context_overhead = 0;
   uint64_t margin = 0;
+  uint64_t rounding = 0;          // what alloc_granularity adds to the two regions
   uint64_t total = 0;             // everything above; must be <= free_vram_bytes
   uint32_t attention_layers = 0;
 };

@@ -1,6 +1,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/expert_helper.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -15,9 +16,28 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/expert_helper_kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/expert_mailbox_layout.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "src/runtime/cuda/memory_plan.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 namespace {
+
+/// The most hot experts per layer whose single device region (fixed buffers, then three 256-aligned tensors per layer,
+/// rounded to the driver's granule) plus the quantized tier's block fit `budget_bytes`. Exact: the search walks down from
+/// the plain division, no allocation is tried.
+std::uint32_t FitHotToBudget(std::uint32_t hot, const std::vector<std::array<std::uint64_t, 3>>& slabs,
+                             std::uint64_t fixed_bytes, std::uint64_t budget_bytes) {
+  const auto total = [&](std::uint32_t n) {
+    std::uint64_t region = fixed_bytes;
+    for (const auto& s : slabs)
+      for (const std::uint64_t slab : s)
+        region += gufo::cuda::RegionBuffer(std::uint64_t{n} * slab);
+    return gufo::cuda::ExpertHelperTotalBytes(0, region);
+  };
+  while (hot > 0 && total(hot) > budget_bytes)
+    --hot;
+  return hot;
+}
+
 
 bool Fail(std::string* error_msg, const std::string& what, hipError_t err) {
   if (error_msg != nullptr)
@@ -168,19 +188,83 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
     Fail(error_msg, "quantized GEMM initialization failed on the helper");
     return nullptr;
   }
+  // Load the device's code objects before reading free memory (they are most of the runtime's own footprint on the card).
+  if (options.account_own_bytes) {
+    expert_helper::TouchModule(nullptr);
+    (void)hipDeviceSynchronize();
+    // The kernels the helper will run load their code objects at first launch (deferred loading): run each (gate, down)
+    // format pair once now, with every slot inactive and scratch buffers that are freed again, so the free memory read
+    // below already excludes what the runtime keeps for them.
+    std::vector<std::pair<int, int>> pairs;
+    for (std::uint32_t l = 0; l < h->layers_; ++l)
+      if (h->served_[l]) {
+        const std::pair<int, int> p{static_cast<int>(info[l].gate), static_cast<int>(info[l].down)};
+        if (std::find(pairs.begin(), pairs.end(), p) == pairs.end())
+          pairs.push_back(p);
+      }
+    const std::size_t rows = std::size_t{kMaxRows} * h->used_;
+    void *tx = nullptr, *tgate = nullptr, *tdown = nullptr, *tids = nullptr, *tw = nullptr;
+    hipStream_t tstream = nullptr;
+    bool ok = hipMalloc(&tx, std::size_t{kMaxRows} * h->hidden_ * 4) == hipSuccess &&
+              hipMalloc(&tgate, rows * h->ff_ * 4) == hipSuccess && hipMalloc(&tdown, rows * h->hidden_ * 4) == hipSuccess &&
+              hipMalloc(&tids, rows * 4) == hipSuccess && hipMalloc(&tw, 4096) == hipSuccess &&
+              hipStreamCreateWithFlags(&tstream, hipStreamNonBlocking) == hipSuccess;
+    if (ok) {
+      std::vector<std::int32_t> none(rows, -1);
+      ok = hipMemcpy(tids, none.data(), rows * 4, hipMemcpyHostToDevice) == hipSuccess;
+      for (const auto& [gate, down] : pairs) {
+        for (std::uint32_t n = 1; ok && n <= kMaxRows; ++n) {
+          if (n > kNarrowRows && gate != static_cast<int>(core::GgmlType::kQ4_K))
+            break;
+          ok = qwen4exp_mmq_moe_gated_vec(gate, tw, tw, static_cast<const float*>(tx), static_cast<const std::int32_t*>(tids),
+                                          static_cast<float*>(tgate), static_cast<int>(h->ff_), static_cast<int>(h->hidden_),
+                                          static_cast<int>(n), static_cast<int>(h->used_), static_cast<int>(h->used_),
+                                          tstream) == 0 &&
+               qwen4exp_mmq_moe_vec(down, tw, static_cast<const float*>(tgate), static_cast<const std::int32_t*>(tids),
+                                    static_cast<float*>(tdown), static_cast<int>(h->hidden_), static_cast<int>(h->ff_),
+                                    static_cast<int>(n * h->used_), static_cast<int>(h->used_), 1, tstream, nullptr, nullptr) == 0;
+        }
+      }
+      ok = ok && hipStreamSynchronize(tstream) == hipSuccess;
+    }
+    if (tstream != nullptr) {
+      (void)hipStreamSynchronize(tstream);
+      qwen4exp_mmq_release_stream(tstream);  // its scratch block goes with it
+      (void)hipStreamDestroy(tstream);
+    }
+    for (void* b : {tx, tgate, tdown, tids, tw})
+      if (b != nullptr)
+        (void)hipFree(b);
+    if (!ok) {
+      Fail(error_msg, "helper kernel preload failed");
+      return nullptr;
+    }
+  }
   std::size_t free_bytes = 0;
   std::size_t total_bytes = 0;
   if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
     Fail(error_msg, "cannot query the helper's memory");
     return nullptr;
   }
+  h->free_at_create_ = free_bytes;
   std::uint32_t hot = plan != nullptr ? plan->hot : options.hot_per_layer;
   if (hot == 0) {
-    const std::size_t budget = free_bytes > options.reserve_bytes
-                                   ? free_bytes - options.reserve_bytes
-                                   : 0;
+    const std::size_t own = options.account_own_bytes
+                                ? gufo::cuda::ExpertHelperFixedBytes(h->layers_, h->experts_, h->used_, h->hidden_, h->ff_) +
+                                      gufo::cuda::kHelperMmqPoolBytes
+                                : 0;
+    const std::size_t held = options.reserve_bytes + own;
+    const std::size_t budget = free_bytes > held ? free_bytes - held : 0;
     hot = static_cast<std::uint32_t>(
         std::min<std::size_t>(h->experts_, budget / per_expert_all));
+    if (options.account_own_bytes) {
+      std::vector<std::array<std::uint64_t, 3>> slabs;
+      for (std::uint32_t l = 0; l < h->layers_; ++l)
+        if (h->served_[l])
+          slabs.push_back({info[l].slab[0], info[l].slab[1], info[l].slab[2]});
+      hot = FitHotToBudget(hot, slabs, gufo::cuda::ExpertHelperFixedBytes(h->layers_, h->experts_, h->used_, h->hidden_, h->ff_),
+                           free_bytes > options.reserve_bytes ? free_bytes - options.reserve_bytes : 0);
+    }
   }
   hot = std::min(hot, h->experts_);
   if (hot == 0) {
@@ -188,6 +272,9 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
     return nullptr;
   }
   h->hot_ = hot;
+  if (options.account_own_bytes)
+    std::fprintf(stderr, "[expert-helper] plan: card free %.1f MiB after code objects, %u hot experts per layer (%s)\n",
+                 static_cast<double>(free_bytes) / (1 << 20), hot, plan != nullptr ? "from the plan" : "computed here");
 
   // Rank each layer's experts by the histogram.
   std::vector<std::uint64_t> histogram;
@@ -294,10 +381,41 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
     Fail(error_msg, "mapped exchange memory (helper)");
     return nullptr;
   }
+  // A discrete helper card takes ONE device region for everything (fixed buffers, then the hot experts), sized exactly
+  // from the plan, so no allocation rounding or fragmentation is left to chance.
+  char* arena = nullptr;
+  std::size_t arena_size = 0, arena_used = 0;
+  if (options.account_own_bytes) {
+    arena_size = gufo::cuda::ExpertHelperFixedBytes(h->layers_, h->experts_, h->used_, h->hidden_, h->ff_);
+    for (std::uint32_t l = 0; l < h->layers_; ++l)
+      if (h->served_[l])
+        for (int t = 0; t < 3; ++t)
+          arena_size += gufo::cuda::RegionBuffer(std::uint64_t{hot} * info[l].slab[t]);
+    h->arena_bytes_ = arena_size;
+    if (const auto err = hipMalloc(reinterpret_cast<void**>(&arena), arena_size); err != hipSuccess) {
+      Fail(error_msg, "helper memory (one region)", err);
+      return nullptr;
+    }
+    h->allocations_.push_back(arena);
+  }
+  const auto carve = [&](void** p, std::size_t bytes) {
+    const std::size_t take = gufo::cuda::RegionBuffer(bytes);
+    if (arena_used + take > arena_size)
+      return false;
+    *p = arena + arena_used;
+    arena_used += take;
+    return true;
+  };
   {
     const std::size_t map_bytes = map.size() * sizeof(std::int32_t);
-    if (hipMalloc(reinterpret_cast<void**>(&h->map_helper_), map_bytes) !=
-            hipSuccess ||
+    bool got = false;
+    if (arena != nullptr) {
+      got = carve(reinterpret_cast<void**>(&h->map_helper_), map_bytes);
+      h->map_owned_ = false;
+    } else {
+      got = hipMalloc(reinterpret_cast<void**>(&h->map_helper_), map_bytes) == hipSuccess;
+    }
+    if (!got ||
         hipMemcpy(h->map_helper_, map.data(), map_bytes,
                   hipMemcpyHostToDevice) != hipSuccess) {
       Fail(error_msg, "helper expert map");
@@ -305,6 +423,11 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
     }
   }
   const auto alloc = [&](void** p, std::size_t bytes, const char* what) {
+    if (arena != nullptr) {
+      if (!carve(p, bytes))
+        return Fail(error_msg, std::string(what) + ": does not fit the planned region");
+      return true;
+    }
     if (const auto err = hipMalloc(p, bytes); err != hipSuccess)
       return Fail(error_msg, what, err);
     h->allocations_.push_back(*p);
@@ -330,6 +453,12 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
     return nullptr;
   }
 
+  // The quantized tier's scratch is one block of a planned size taken now, while the card is empty, so that no pass
+  // allocates later (a lazily grown block would land in host memory once the hot experts fill the card).
+  if (qwen4exp_mmq_reserve_stream(h->device_, h->stream_, gufo::cuda::kHelperMmqPoolBytes) != 0) {
+    Fail(error_msg, "helper scratch block");
+    return nullptr;
+  }
   // Copy the hot experts: from the main device's tensors, through a pinned
   // staging buffer (a direct copy between the two cards faults).
   void* staging = nullptr;
@@ -464,6 +593,32 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
       return nullptr;
     }
   }
+  if (options.account_own_bytes) {
+    // Planned against measured, so an accounting gap shows up at once.
+    std::size_t free_now = 0, total_now = 0;
+    if (hipMemGetInfo(&free_now, &total_now) == hipSuccess) {
+      std::uint64_t hot_weights = 0;
+      for (std::uint32_t l = 0; l < h->layers_; ++l)
+        if (h->served_[l])
+          for (int t = 0; t < 3; ++t)
+            hot_weights += std::uint64_t{hot} * h->layer_[l].slab[t];
+      const std::uint64_t planned = gufo::cuda::ExpertHelperTotalBytes(
+          0, h->arena_bytes_);  // one region (granule rounded) + the quantized tier's block
+      const std::uint64_t used = h->free_at_create_ > free_now ? h->free_at_create_ - free_now : 0;
+      std::size_t cap = 0, peak = 0;
+      qwen4exp_mmq_scratch_bytes(h->device_, h->stream_, &cap, &peak);
+      const auto mib = [](std::uint64_t b) { return static_cast<double>(b) / (1 << 20); };
+      std::fprintf(stderr,
+                   "[expert-helper] memory plan: planned %.1f MiB, used %.1f MiB (free %.1f MiB) [hot experts %.1f + buffers %.2f + "
+                   "quantized-tier block %.1f MiB (peak use %.0f KiB)], %u hot per layer\n",
+                   mib(planned), mib(used), mib(free_now), mib(hot_weights),
+                   mib(planned - hot_weights - gufo::cuda::kHelperMmqPoolBytes), mib(cap), static_cast<double>(peak) / 1024.0, hot);
+      const std::int64_t diff = static_cast<std::int64_t>(used) - static_cast<std::int64_t>(planned);
+      if (diff > (8 << 20) || diff < -(8 << 20) || peak > cap)
+        std::fprintf(stderr, "[expert-helper] WARNING memory plan is off by %+.1f MiB (used %.1f, planned %.1f MiB); accounting gap\n",
+                     mib(static_cast<std::uint64_t>(diff < 0 ? -diff : diff)) * (diff < 0 ? -1 : 1), mib(used), mib(planned));
+    }
+  }
   return h;
 }
 
@@ -476,7 +631,7 @@ ExpertHelper::~ExpertHelper() {
       (void)hipGraphExecDestroy(exec);
     for (void* p : allocations_)
       (void)hipFree(p);
-    if (map_helper_ != nullptr)
+    if (map_helper_ != nullptr && map_owned_)
       (void)hipFree(map_helper_);
     if (stream_ != nullptr)
       (void)hipStreamDestroy(stream_);
@@ -771,6 +926,11 @@ bool ExpertHelper::MakePlan(const ModelWeights& weights, const Options& options,
       [&](std::size_t* free_bytes, std::string* err) {
         std::size_t total_bytes = 0;
         DeviceScope scope(options.device);
+        if (options.account_own_bytes) {
+          // Code objects first, so the free memory read below already excludes them.
+          expert_helper::TouchModule(nullptr);
+          (void)hipDeviceSynchronize();
+        }
         if (hipMemGetInfo(free_bytes, &total_bytes) != hipSuccess)
           return Fail(err, "cannot query the helper's memory");
         return true;
@@ -805,6 +965,7 @@ bool ExpertHelper::MakePlanImpl(
   plan->local.assign(c.num_layers,
                      std::vector<std::int32_t>(c.num_experts, -1));
   std::size_t per_expert_all = 0;
+  std::vector<std::array<std::uint64_t, 3>> plan_slabs;
   for (std::uint32_t l = 0; l < c.num_layers; ++l) {
     const LayerWeights& W = weights.layers[l];
     const bool present = !W.ffn_gate_exps.empty() && !W.ffn_up_exps.empty() &&
@@ -825,6 +986,8 @@ bool ExpertHelper::MakePlanImpl(
       per_expert_all +=
           (W.ffn_gate_exps.RowBytes() * W.ffn_gate_exps.rows) * 2 +
           W.ffn_down_exps.RowBytes() * W.ffn_down_exps.rows;
+      plan_slabs.push_back({W.ffn_gate_exps.RowBytes() * W.ffn_gate_exps.rows, W.ffn_up_exps.RowBytes() * W.ffn_up_exps.rows,
+                            W.ffn_down_exps.RowBytes() * W.ffn_down_exps.rows});
     }
   }
   if (per_expert_all == 0)
@@ -839,11 +1002,22 @@ bool ExpertHelper::MakePlanImpl(
     return false;
   std::uint32_t hot = options.hot_per_layer;
   if (hot == 0) {
-    const std::size_t budget = free_bytes > options.reserve_bytes
-                                   ? free_bytes - options.reserve_bytes
-                                   : 0;
+    const std::size_t own =
+        options.account_own_bytes
+            ? gufo::cuda::ExpertHelperFixedBytes(c.num_layers, c.num_experts, c.num_experts_used, c.hidden_size, c.expert_ff) +
+                  gufo::cuda::kHelperMmqPoolBytes
+            : 0;
+    const std::size_t held = options.reserve_bytes + own;
+    const std::size_t budget = free_bytes > held ? free_bytes - held : 0;
     hot = static_cast<std::uint32_t>(
         std::min<std::size_t>(c.num_experts, budget / per_expert_all));
+    if (options.account_own_bytes)
+      hot = FitHotToBudget(hot, plan_slabs,
+                           gufo::cuda::ExpertHelperFixedBytes(c.num_layers, c.num_experts, c.num_experts_used, c.hidden_size, c.expert_ff),
+                           free_bytes > options.reserve_bytes ? free_bytes - options.reserve_bytes : 0);
+    if (options.account_own_bytes)
+      std::fprintf(stderr, "[expert-helper] MakePlan: card free %.1f MiB after code objects, own %.2f MiB, %u hot per layer\n",
+                   static_cast<double>(free_bytes) / (1 << 20), static_cast<double>(own) / (1 << 20), hot);
   }
   const std::uint32_t skip = std::min(options.skip_per_layer, c.num_experts);
   hot = std::min(hot, c.num_experts - skip);

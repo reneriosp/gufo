@@ -16,14 +16,10 @@ const char* const kWideCatName[] = {"copy", "mixer", "gdn-proj", "gdn", "block-o
                                     "router", "shared", "routed", "combine"};
 }  // namespace
 
-gufo_cuda_status gufo_cuda_stage::BuildWide(const Config* c) {
+// The wide scratch layout; run in counting mode first (Build), then for real out of the arena by BuildWide.
+cudaError_t gufo_cuda_stage::WideLayout(const Config* c) {
   using namespace gufo::cuda::plugin_internal::stage;
   const uint32_t T = c->max_wide_rows;
-  if (T < kWideMin || T > 16384 || T % 4 != 0)
-    return Fail(GUFO_CUDA_INVALID_ARGUMENT, "layer stage: max_wide_rows must be 96..16384 and a multiple of 4");
-  DeviceScope scope(device);
-  if (scope.status != cudaSuccess) return FailCuda(scope.status, "cudaSetDevice");
-  const uint64_t before = scratch_bytes;
   cudaError_t e;
   const size_t slots = size_t{T} * used;
   const size_t linear_projection = channels + value_dim;
@@ -36,7 +32,7 @@ gufo_cuda_status gufo_cuda_stage::BuildWide(const Config* c) {
   const size_t stage_floats = std::max({linear_floats, attention_floats, expert_floats, size_t{T} * (linear_projection + hc_dim)});
 #define WIDE_ALLOC(ptr, bytes_wanted)                                                              \
   do {                                                                                             \
-    if ((e = Alloc(&(ptr), (bytes_wanted))) != cudaSuccess) return FailCuda(e, "wide scratch " #ptr); \
+    if ((e = Alloc(&(ptr), (bytes_wanted))) != cudaSuccess) return e; \
   } while (0)
   const uint32_t parts = std::max(rk::HcInjectParts(hidden), rk::HcInjectPartsVec4(hidden));
   WIDE_ALLOC(w.res, size_t{T} * hc_dim * 4);
@@ -96,6 +92,19 @@ gufo_cuda_status gufo_cuda_stage::BuildWide(const Config* c) {
   cursor = w.stage;
   w.up_e = reinterpret_cast<__half*>(take((slots * ff * 2 + 3) / 4));
   w.down_e = reinterpret_cast<__half*>(take((slots * hidden * 2 + 3) / 4));
+  return cudaSuccess;
+}
+
+gufo_cuda_status gufo_cuda_stage::BuildWide(const Config* c) {
+  using namespace gufo::cuda::plugin_internal::stage;
+  const uint32_t T = c->max_wide_rows;
+  if (T < kWideMin || T > 16384 || T % 4 != 0)
+    return Fail(GUFO_CUDA_INVALID_ARGUMENT, "layer stage: max_wide_rows must be 96..16384 and a multiple of 4");
+  DeviceScope scope(device);
+  if (scope.status != cudaSuccess) return FailCuda(scope.status, "cudaSetDevice");
+  const uint64_t before = scratch_bytes;
+  cudaError_t e = WideLayout(c);
+  if (e != cudaSuccess) return FailCuda(e, "wide scratch");
   // Pinned bookkeeping and events.
   if ((e = cudaHostAlloc(reinterpret_cast<void**>(&w.counts_host), size_t{experts} * 4, cudaHostAllocPortable)) != cudaSuccess ||
       (e = cudaHostAlloc(reinterpret_cast<void**>(&w.tiles_host), w.tiles_capacity * 4, cudaHostAllocPortable)) != cudaSuccess ||

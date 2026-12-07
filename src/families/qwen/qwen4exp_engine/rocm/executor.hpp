@@ -403,6 +403,13 @@ public:
                       const qwen::vision::DeviceRope* rope, __half* destination,
                       hipStream_t stream) const;
 
+  /// Bytes the row scratch takes at `rows` rows (LayoutRowScratch with a
+  /// counting allocator, each buffer rounded to `align`), for a planner that
+  /// runs before the weights exist.
+  [[nodiscard]] static std::uint64_t RowScratchBytes(
+      const Config& c, std::size_t max_half_cols, std::size_t max_q8_cols,
+      std::uint32_t context, bool has_mtp, std::size_t rows, std::size_t align);
+
   struct Options {
     /// The model's per-launch operator table (required).
     const Qwen4expOps* ops{nullptr};
@@ -1448,6 +1455,13 @@ private:
   mutable Scratch s_{};
   /// Carves the buffers with a row per pass token for `rows` rows with
   /// `allocate`; the other fields of `scratch` stay as they are.
+  /// The row scratch layout from the geometry alone (CarveRowScratch is this
+  /// with the executor's own values). With an `allocate` that only adds up
+  /// sizes it tells a planner the scratch bytes before any weight exists.
+  [[nodiscard]] static bool LayoutRowScratch(
+      const Config& c, std::size_t max_half_cols, std::size_t max_q8_cols,
+      std::uint32_t mask_words, bool has_mtp, Scratch& s, std::size_t T,
+      const std::function<void*(std::size_t)>& allocate);
   [[nodiscard]] bool CarveRowScratch(
       Scratch& scratch, std::size_t rows,
       const std::function<void*(std::size_t)>& allocate) const;

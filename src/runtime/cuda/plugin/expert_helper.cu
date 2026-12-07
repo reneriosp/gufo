@@ -19,9 +19,12 @@
 #include "gufo/cuda_plugin_abi.h"
 #include "qwen4exp_mmq_cuda.h"
 #include "src/families/qwen/qwen4exp_engine/rocm/expert_mailbox_layout.hpp"
+#include "src/runtime/cuda/memory_plan.hpp"
 #include "src/runtime/cuda/plugin/expert_helper.hpp"
+#include "src/runtime/cuda/plugin/plugin_util.hpp"
 
 namespace layout_ns = gufo::models::qwen4exp::rocm;
+namespace gui = gufo::cuda;
 
 namespace gufo::cuda::plugin_internal {
 namespace {
@@ -200,6 +203,9 @@ struct gufo_cuda_expert_helper {
   bool use_graphs = false;
   std::map<std::tuple<uint32_t, uint32_t, uint32_t>, cudaGraphExec_t> graphs;
   uint64_t bytes = 0;
+  char* arena = nullptr;  // ONE device region: fixed buffers, then the hot experts
+  size_t arena_size = 0, arena_used = 0;
+  uint64_t free_at_start = 0;
   uint64_t launched = 0;
   uint64_t passes = 0;
   bool poisoned = false;
@@ -314,8 +320,7 @@ void gufo_cuda_expert_helper::Destroy() {
   registered = false;
   for (void* p : allocations) (void)cudaFree(p);
   allocations.clear();
-  if (map_dev != nullptr) (void)cudaFree(map_dev);
-  map_dev = nullptr;
+  map_dev = nullptr;  // inside the region freed above
   if (stream != nullptr) (void)cudaStreamDestroy(stream);
   stream = nullptr;
 }
@@ -437,7 +442,7 @@ gufo_cuda_status Build(Helper* h, const gufo_cuda_expert_helper_config* c) {
       hot_sets[l].push_back(e);
     }
     L.nhot = static_cast<uint32_t>(hot_sets[l].size());
-    need += uint64_t{L.nhot} * (2 * gate_bytes + down_bytes);
+    need += 2 * gui::RegionBuffer(uint64_t{L.nhot} * gate_bytes) + gui::RegionBuffer(uint64_t{L.nhot} * down_bytes);
     ++any;
   }
   if (any == 0)
@@ -448,6 +453,18 @@ gufo_cuda_status Build(Helper* h, const gufo_cuda_expert_helper_config* c) {
 
   DeviceScope scope(h->device);
   if (scope.status != cudaSuccess) return h->FailCuda(scope.status, "cudaSetDevice");
+  // Exact plan: one region = fixed buffers + hot experts (each buffer 256-aligned), one block for the quantized tier.
+  const uint64_t fixed = gui::ExpertHelperFixedBytes(c->layers, c->experts, c->used, c->hidden, c->expert_ff);
+  h->arena_size = static_cast<size_t>(fixed + need);
+  const uint64_t planned_total = gui::ExpertHelperTotalBytes(fixed, need);
+  {
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return h->Fail(GUFO_CUDA_INTERNAL, "cudaMemGetInfo failed");
+    h->free_at_start = free_b;
+    if (planned_total > free_b)
+      return h->Fail(GUFO_CUDA_OUT_OF_MEMORY, "expert helper: hot experts + buffers need " + std::to_string(planned_total >> 20) +
+                                                  " MiB, the device has " + std::to_string(free_b >> 20) + " MiB free");
+  }
   if (qwen4exp_mmq_init(h->device) != 0)
     return h->Fail(GUFO_CUDA_INTERNAL, "quantized GEMM initialisation failed on the helper device");
 
@@ -460,11 +477,21 @@ gufo_cuda_status Build(Helper* h, const gufo_cuda_expert_helper_config* c) {
   e = cudaHostGetDevicePointer(&dev, c->mailbox, 0);
   if (e != cudaSuccess) return h->FailCuda(e, "cudaHostGetDevicePointer(mailbox)");
   h->mailbox_dev = static_cast<char*>(dev);
+  if ((e = cudaStreamCreateWithFlags(&h->stream, cudaStreamNonBlocking)) != cudaSuccess)
+    return h->FailCuda(e, "helper stream");
+  if (qwen4exp_mmq_reserve_stream(h->device, h->stream, gui::kHelperMmqPoolBytes) != 0)
+    return h->Fail(GUFO_CUDA_INTERNAL, "quantized tier scratch block");
+  if ((e = cudaMalloc(reinterpret_cast<void**>(&h->arena), h->arena_size)) != cudaSuccess)
+    return h->FailCuda(e, "helper memory (one region)");
+  h->allocations.push_back(h->arena);
 
+  // Buffers are carved from the region; an overflow is an accounting bug.
   const auto alloc = [&](void** p, size_t bytes, const char* what) -> gufo_cuda_status {
-    const cudaError_t err = cudaMalloc(p, std::max<size_t>(bytes, 16));
-    if (err != cudaSuccess) return h->FailCuda(err, what);
-    h->allocations.push_back(*p);
+    const size_t take = gui::RegionBuffer(bytes);
+    if (h->arena_used + take > h->arena_size)
+      return h->Fail(GUFO_CUDA_INTERNAL, std::string("expert helper memory accounting: ") + what + " does not fit the planned region");
+    *p = h->arena + h->arena_used;
+    h->arena_used += take;
     return GUFO_CUDA_OK;
   };
   const size_t rows_used = size_t{kMaxRows} * c->used;
@@ -472,7 +499,6 @@ gufo_cuda_status Build(Helper* h, const gufo_cuda_expert_helper_config* c) {
   gufo_cuda_status s;
   if ((s = alloc(&tmp, map.size() * 4, "expert map")) != GUFO_CUDA_OK) return s;
   h->map_dev = static_cast<int32_t*>(tmp);
-  h->allocations.pop_back();  // owned via map_dev
   if ((e = cudaMemcpy(h->map_dev, map.data(), map.size() * 4, cudaMemcpyHostToDevice)) != cudaSuccess)
     return h->FailCuda(e, "expert map upload");
   if ((s = alloc(reinterpret_cast<void**>(&h->x), size_t{kMaxRows} * c->hidden * 4, "helper rows")) != GUFO_CUDA_OK ||
@@ -482,10 +508,10 @@ gufo_cuda_status Build(Helper* h, const gufo_cuda_expert_helper_config* c) {
       (s = alloc(reinterpret_cast<void**>(&h->ids_hot), rows_used * 4, "helper ids")) != GUFO_CUDA_OK ||
       (s = alloc(reinterpret_cast<void**>(&h->arrived), 64, "helper counter")) != GUFO_CUDA_OK)
     return s;
+  if (h->arena_used != fixed) return h->Fail(GUFO_CUDA_INTERNAL, "expert helper memory accounting: fixed buffers took " + std::to_string(h->arena_used) +
+                                                                     " bytes, planned " + std::to_string(fixed));
   if ((e = cudaMemset(h->arrived, 0, 64)) != cudaSuccess || (e = cudaMemset(h->x, 0, size_t{kMaxRows} * c->hidden * 4)) != cudaSuccess)
     return h->FailCuda(e, "helper memset");
-  if ((e = cudaStreamCreateWithFlags(&h->stream, cudaStreamNonBlocking)) != cudaSuccess)
-    return h->FailCuda(e, "helper stream");
 
   // Upload the hot experts through a pinned staging buffer (the source is memory-mapped GGUF: pageable, may fault).
   size_t staging_bytes = size_t{32} << 20;
@@ -545,6 +571,31 @@ gufo_cuda_status Build(Helper* h, const gufo_cuda_expert_helper_config* c) {
         return h->Fail(GUFO_CUDA_INTERNAL, "helper warm-up kernels failed");
     }
     if ((e = cudaStreamSynchronize(h->stream)) != cudaSuccess) return h->FailCuda(e, "helper warm-up sync");
+  }
+  {
+    size_t cap = 0, peak = 0;
+    qwen4exp_mmq_scratch_bytes(h->device, h->stream, &cap, &peak);
+    if (cap != gui::kHelperMmqPoolBytes || peak > cap)
+      std::fprintf(stderr, "[cuda-plugin] WARNING quantized tier scratch of the expert helper: block %zu bytes (planned %llu), peak use %zu bytes\n",
+                   cap, static_cast<unsigned long long>(gui::kHelperMmqPoolBytes), peak);
+    else
+      std::fprintf(stderr, "[cuda-plugin] quantized tier scratch (expert helper): %zu KiB block, peak use %zu KiB\n", cap >> 10, peak >> 10);
+  }
+  if (h->arena_used != h->arena_size)
+    std::fprintf(stderr, "[cuda-plugin] WARNING expert helper region: %zu of %zu bytes carved (accounting bug)\n", h->arena_used, h->arena_size);
+  {
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+      const uint64_t used_now = h->free_at_start > free_b ? h->free_at_start - free_b : 0;
+      uint64_t planned = planned_total;
+      if (c->size >= offsetof(gufo_cuda_expert_helper_config, planned_bytes) + sizeof(c->planned_bytes) && c->planned_bytes != 0)
+        planned = c->planned_bytes;
+      char text[200];
+      std::snprintf(text, sizeof text, "hot experts %.1f + buffers %.2f + quantized-tier %.1f MiB, %u hot per layer, 2 MiB rounding included",
+                    static_cast<double>(need) / (1 << 20), static_cast<double>(fixed) / (1 << 20),
+                    static_cast<double>(gui::kHelperMmqPoolBytes) / (1 << 20), h->hot);
+      gui::plugin_internal::LogMemoryPlan("expert helper", planned, used_now, free_b, text);
+    }
   }
   return GUFO_CUDA_OK;
 }

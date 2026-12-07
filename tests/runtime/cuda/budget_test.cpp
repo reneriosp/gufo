@@ -120,5 +120,23 @@ int main() {
     CHECK(r.layer_count() == 4 || !r.ok || r.bytes.total <= in.free_vram_bytes);
     CHECK(CostOfRange(in, 0, 8).total == ~0ull);
   }
+  // allocation granularity: the two regions (weights + scratch, state) are each rounded up to it
+  {
+    BudgetInput in = Model();
+    in.alloc_granularity = 2 * MiB;
+    in.scratch_bytes = 1 * MiB + 1;
+    in.layer_weight_bytes[0] = 100 * MiB + 1;  // weights + scratch = 800 MiB + 2 + ... rounds up to 802 MiB
+    in.free_vram_bytes = 2000 * MiB;
+    BudgetResult r = ComputeLayerBudget(in);
+    CHECK(r.ok);
+    const uint64_t a = r.bytes.weights + r.bytes.scratch, b = r.bytes.session_state + r.bytes.kv_cache;
+    CHECK(r.bytes.rounding == ((a + 2 * MiB - 1) / (2 * MiB) * (2 * MiB) - a) + ((b + 2 * MiB - 1) / (2 * MiB) * (2 * MiB) - b));
+    CHECK(r.bytes.total == a + b + r.bytes.rounding);
+    CHECK((r.bytes.total % (2 * MiB)) == 0);
+    // one byte short of the rounded total drops a layer
+    in.free_vram_bytes = r.bytes.total - 1;
+    BudgetResult shorter = ComputeLayerBudget(in);
+    CHECK(shorter.ok && shorter.layer_count() < r.layer_count());
+  }
   return Finish("budget_test");
 }

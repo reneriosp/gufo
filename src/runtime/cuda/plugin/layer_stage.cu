@@ -24,6 +24,7 @@
 #include "qwen4exp_mmq_cuda.h"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/runtime/cuda/plugin/layer_stage.hpp"
+#include "src/runtime/cuda/plugin/plugin_util.hpp"
 
 // Host symbols the engine kernel objects reference that the real build gets elsewhere (see tests/cuda/engine_kernels/
 // link_check.cu): only the NPU encoders use QuantizedRowBytes; the wave64 W8A8 unit is ROCm-only.
@@ -43,6 +44,12 @@ constexpr size_t kTail = 4096;         // zero tail after every weight: the quan
 constexpr uint32_t kMaxRows = 8;       // rk kVecBatch
 constexpr uint32_t kAttnSplits = 8;    // executor_internal.hpp
 constexpr uint32_t kRollbackRows = 7;  // RollbackRows::rows
+constexpr size_t kAlign = 256;         // every region inside an arena starts on this boundary
+constexpr size_t kGranule = size_t{2} << 20;  // cudaMalloc rounds a region up to this
+// Scratch arena of the quantized GEMM tier (decode passes of up to 8 rows): ONE block allocated at create. The largest
+// simultaneous use is read back after the warm-up and logged; the stage fails if a pass would need more.
+constexpr size_t kMmqPoolBytes = size_t{2} << 20;
+constexpr size_t AlignUp(size_t n, size_t a) { return (n + a - 1) / a * a; }
 constexpr uint32_t kF32 = 0, kF16 = 1, kQ5_1 = 7, kQ8_0 = 8, kQ4_K = 12, kQ5_K = 13, kBF16 = 30;
 
 gufo_cuda_status StatusOf(cudaError_t e) {
@@ -141,6 +148,11 @@ using gufo::cuda::plugin_internal::stage::LayerDev;
 using gufo::cuda::plugin_internal::stage::MixerDev;
 namespace st = gufo::cuda::plugin_internal::stage;
 using st::DeviceScope;
+using st::AlignUp;
+using st::kAlign;
+using st::kGranule;
+using st::kMmqPoolBytes;
+using st::kTail;
 using st::kAttnSplits;
 using st::kMaxRows;
 using st::kRollbackRows;
@@ -180,6 +192,15 @@ struct gufo_cuda_stage {
   std::vector<LayerDev> layers;
   std::vector<void*> allocations;
   uint64_t bytes = 0, scratch_bytes = 0, weight_bytes = 0;
+  // Memory accounting: weights, scratch and wide scratch are carved from ONE device region allocated at create.
+  char* arena = nullptr;
+  size_t arena_size = 0, arena_used = 0;
+  bool counting = false;       // dry run: Alloc only adds up the aligned sizes
+  uint64_t counted = 0;
+  size_t mmq_pool = 0;         // bytes of the quantized tier's scratch block (a plan term)
+  uint64_t free_at_start = 0;  // device free memory before the stage's first allocation (context and modules already in)
+  uint64_t planned_bytes = 0;  // what the host's plan said create + create_session take
+  bool first_forward_checked = false;
   cudaStream_t stream = nullptr;
   cudaEvent_t ev0 = nullptr, ev1 = nullptr;
   float* pin_in = nullptr;
@@ -223,20 +244,33 @@ struct gufo_cuda_stage {
     return Fail(s, what + ": " + cudaGetErrorName(e) + " (" + cudaGetErrorString(e) + ")");
   }
 
+  // Scratch comes out of the arena (or, in a dry run, is only counted). An overflow is an accounting bug and fails the create.
   template <class T>
   cudaError_t Alloc(T** out, size_t wanted, bool scratch = true) {
-    void* p = nullptr;
-    const size_t n = std::max<size_t>(wanted, 256);
-    const cudaError_t e = cudaMalloc(&p, n);
-    if (e != cudaSuccess) return e;
-    allocations.push_back(p);
-    (void)cudaMemset(p, 0, n);
+    const size_t n = AlignUp(std::max<size_t>(wanted, kAlign), kAlign);
+    if (counting) {
+      counted += n;
+      if (scratch) scratch_bytes += n;
+      *out = reinterpret_cast<T*>(uintptr_t{0x10000} + counted);  // never dereferenced
+      return cudaSuccess;
+    }
+    if (arena_used + n > arena_size) {
+      error = "layer stage memory accounting: scratch needs " + std::to_string(arena_used + n) + " bytes, the planned region has " +
+              std::to_string(arena_size);
+      return cudaErrorMemoryAllocation;
+    }
+    *out = reinterpret_cast<T*>(arena + arena_used);
+    arena_used += n;
     bytes += n;
     if (scratch) scratch_bytes += n;
-    *out = static_cast<T*>(p);
     return cudaSuccess;
   }
 
+  gufo_cuda_status SetGeometry(const Config* c);
+  cudaError_t ScratchLayout();
+  cudaError_t WideLayout(const Config* c);
+  uint64_t SessionBytes(uint32_t ctx_cap, bool linear) const;
+  gufo_cuda_status CheckPlan(const char* what, uint64_t extra_planned);
   gufo_cuda_status Build(const Config* c);
   gufo_cuda_status Forward(gufo_cuda_stage_session* s, uint32_t n, const uint32_t* positions, const float* in,
                            float* out, uint32_t flags);
@@ -460,7 +494,7 @@ struct Pending {
 }  // namespace
 }  // namespace gufo::cuda::plugin_internal::stage
 
-gufo_cuda_status gufo_cuda_stage::Build(const Config* c) {
+gufo_cuda_status gufo_cuda_stage::SetGeometry(const Config* c) {
   using namespace gufo::cuda::plugin_internal::stage;
   device = c->device_index;
   a = c->first_layer;
@@ -500,16 +534,96 @@ gufo_cuda_status gufo_cuda_stage::Build(const Config* c) {
       v_heads != 32 || experts != 256 || used != 8 || ff != 512 || sff != 512 || top_k == 0 || top_k % ratio != 0 ||
       interval != 4)
     return Fail(GUFO_CUDA_UNSUPPORTED_SHAPE, "layer stage: geometry is not Qwen4-35B-A3B (the only one this stage supports)");
-  if (a < 2 || a >= b || b > c->num_layers) return Fail(GUFO_CUDA_INVALID_ARGUMENT, "layer stage: need 2 <= first < end <= num_layers");
-  if (c->ple_layer >= 0 && static_cast<uint32_t>(c->ple_layer) >= a)
-    return Fail(GUFO_CUDA_INVALID_ARGUMENT, "layer stage: the PLE layer must lie below the stage's range");
   if (c->max_rows == 0 || c->max_rows > kMaxRows) return Fail(GUFO_CUDA_INVALID_ARGUMENT, "layer stage: max_rows must be 1..8");
   if (c->sessions != 1) return Fail(GUFO_CUDA_UNSUPPORTED_SHAPE, "layer stage v1 serves exactly one session");
   if (max_context < 64 || max_context > 4u * 1024 * 1024)
     return Fail(GUFO_CUDA_INVALID_ARGUMENT, "layer stage: max_context out of range");
-  if (c->layer == nullptr) return Fail(GUFO_CUDA_INVALID_ARGUMENT, "layer stage: no layer descriptors");
   mask_words = (((max_context + ratio - 1) / ratio) + 31) / 32;
   max_blocks = mask_words * 32;
+  wide_rows = c->size >= offsetof(Config, max_wide_rows) + sizeof(c->max_wide_rows) ? c->max_wide_rows : 0;
+  return GUFO_CUDA_OK;
+}
+
+// Device bytes of one layer's session state for a context of `ctx_cap` tokens, exactly as CreateSession allocates it.
+uint64_t gufo_cuda_stage::SessionBytes(uint32_t ctx_cap, bool linear) const {
+  const auto one = [](size_t n) { return AlignUp(std::max<size_t>(n, kAlign), kAlign); };
+  const size_t conv_elems = size_t{conv_kernel - 1} * channels;
+  const size_t state_elems = size_t{v_heads} * d * d;
+  const size_t update_elems = rk::GdnRollbackRowFloats(1, k_heads, v_heads, d);
+  if (linear) {
+    uint64_t total = one(conv_elems * 4) + one(state_elems * 4);
+    for (uint32_t r = 0; r < kRollbackRows; ++r) total += one(conv_elems * 4) + one((r == 0 ? state_elems : update_elems) * 4);
+    return total;
+  }
+  const uint64_t capacity = std::bit_ceil(std::min<uint64_t>(ctx_cap, uint64_t{top_k} + std::max<uint32_t>(kMaxRows, wide_rows)));
+  return one(size_t{ctx_cap} * kv_dim * 2) * 2 + one(capacity * idx_dim * 4) + one((size_t{ctx_cap} / ratio + 1) * idx_dim * 2);
+}
+
+// Decode scratch (rows <= kMaxRows). Run twice by Build: counting (dry) and then for real out of the arena.
+cudaError_t gufo_cuda_stage::ScratchLayout() {
+  using namespace gufo::cuda::plugin_internal::stage;
+  cudaError_t e;
+  const uint32_t R = kMaxRows;
+  const auto q8_bytes = [&](uint32_t k) { return qwen4exp_mmq_q8_1_bytes(static_cast<int>(R), static_cast<int>(k)); };
+  uint32_t widest = std::max({hc_dim, hidden, value_dim, q_dim, ff, rank});
+  inject_parts = rk::HcInjectParts(hidden);
+  lo_q8_cols = static_cast<uint32_t>(qwen4exp_mmq_q8_1_bytes(1, static_cast<int>(rank)) / 36 * 32);
+  const size_t slots = size_t{R} * used;
+#define STAGE_ALLOC(ptr, bytes_wanted)                          \
+  do {                                                          \
+    if ((e = Alloc(&(ptr), (bytes_wanted))) != cudaSuccess) return e; \
+  } while (0)
+  STAGE_ALLOC(res, size_t{R} * hc_dim * 4);
+  STAGE_ALLOC(xn, size_t{R} * hc_dim * 4);
+  STAGE_ALLOC(lo, size_t{R} * rank * 4);
+  STAGE_ALLOC(hc_gate, size_t{R} * hc_dim * 4);
+  STAGE_ALLOC(mixed, size_t{R} * hidden * 4);
+  STAGE_ALLOC(inject, size_t{R} * hc * inject_parts * 4);
+  STAGE_ALLOC(block_out, size_t{R} * hidden * 4);
+  STAGE_ALLOC(q8_a, q8_bytes(widest));
+  STAGE_ALLOC(q8_b, q8_bytes(widest));
+  STAGE_ALLOC(xn_q8, q8_bytes(hc_dim));
+  STAGE_ALLOC(lo_q8, q8_bytes(rank));
+  STAGE_ALLOC(gdn_q8, q8_bytes(value_dim));
+  STAGE_ALLOC(ctx_q8, q8_bytes(q_dim));
+  STAGE_ALLOC(qkvz, size_t{R} * (channels + value_dim) * 4);
+  STAGE_ALLOC(alpha_beta, size_t{R} * 2 * v_heads * 4);
+  STAGE_ALLOC(conv_scratch, size_t{R + conv_kernel} * channels * 4);
+  STAGE_ALLOC(qn, size_t{R} * k_heads * d * 4);
+  STAGE_ALLOC(kn, size_t{R} * k_heads * d * 4);
+  STAGE_ALLOC(raw, size_t{R} * value_dim * 4);
+  STAGE_ALLOC(gdn_out, size_t{R} * value_dim * 4);
+  STAGE_ALLOC(qg, size_t{R} * (2 * q_dim + 2 * kv_dim) * 4);
+  STAGE_ALLOC(q, size_t{R} * q_dim * 4);
+  STAGE_ALLOC(attn_gate, size_t{R} * q_dim * 4);
+  STAGE_ALLOC(ik, size_t{R} * idx_dim * 4);
+  STAGE_ALLOC(iq, size_t{R} * idx_heads * idx_dim * 4);
+  STAGE_ALLOC(ctx, size_t{R} * q_dim * 4);
+  STAGE_ALLOC(scores, size_t{R} * max_blocks * 4);
+  STAGE_ALLOC(partials, size_t{R} * heads * kAttnSplits * (head_dim + 2) * 4);
+  STAGE_ALLOC(mask, size_t{R} * mask_words * 4);
+  STAGE_ALLOC(lists, size_t{R} * (top_k / ratio) * 4);
+  STAGE_ALLOC(counts, size_t{R} * 4);
+  STAGE_ALLOC(router, size_t{R} * (experts + 1) * 4);
+  STAGE_ALLOC(ids, slots * 4);
+  STAGE_ALLOC(weights, slots * 4);
+  STAGE_ALLOC(gate_e, slots * ff * 4);
+  STAGE_ALLOC(down_e, slots * hidden * 4);
+  STAGE_ALLOC(shexp_up, size_t{R} * sff * 4);
+  STAGE_ALLOC(shexp_out, size_t{R} * hidden * 4);
+  STAGE_ALLOC(ctl, sizeof(Control));
+#undef STAGE_ALLOC
+  return cudaSuccess;
+}
+
+gufo_cuda_status gufo_cuda_stage::Build(const Config* c) {
+  using namespace gufo::cuda::plugin_internal::stage;
+  if (const gufo_cuda_status g = SetGeometry(c); g != GUFO_CUDA_OK) return g;
+  if (c->size >= offsetof(Config, planned_bytes) + sizeof(c->planned_bytes)) planned_bytes = c->planned_bytes;
+  if (a < 2 || a >= b || b > c->num_layers) return Fail(GUFO_CUDA_INVALID_ARGUMENT, "layer stage: need 2 <= first < end <= num_layers");
+  if (c->ple_layer >= 0 && static_cast<uint32_t>(c->ple_layer) >= a)
+    return Fail(GUFO_CUDA_INVALID_ARGUMENT, "layer stage: the PLE layer must lie below the stage's range");
+  if (c->layer == nullptr) return Fail(GUFO_CUDA_INVALID_ARGUMENT, "layer stage: no layer descriptors");
 
   // ---- validate every tensor of the range and add up the bytes before touching the device ----
   const uint32_t n_layers = b - a;
@@ -525,7 +639,7 @@ gufo_cuda_status gufo_cuda_stage::Build(const Config* c) {
     dev->cols = t.cols;
     dev->rows = t.rows;
     dev->experts = t.experts;
-    total += size + kTail;
+    total += AlignUp(size + kTail, kAlign);
     return GUFO_CUDA_OK;
   };
 #define STAGE_WANT(...)                                                  \
@@ -586,23 +700,53 @@ gufo_cuda_status gufo_cuda_stage::Build(const Config* c) {
                                              std::to_string(total) + " bytes of weights, budget is " +
                                              std::to_string(c->weight_budget_bytes));
 
-  // ---- device ----
+  // ---- exact plan of the device regions, before anything is allocated ----
+  // The scratch layout is walked once in counting mode (the same code that later allocates), so the sizes cannot drift.
+  counting = true;
+  counted = 0;
+  scratch_bytes = 0;
+  {
+    cudaError_t le = ScratchLayout();
+    if (le == cudaSuccess && wide_rows != 0) {
+      if (wide_rows < 96 || wide_rows > 16384 || wide_rows % 4 != 0) {
+        counting = false;
+        return Fail(GUFO_CUDA_INVALID_ARGUMENT, "layer stage: max_wide_rows must be 96..16384 and a multiple of 4");
+      }
+      le = WideLayout(c);
+    }
+    counting = false;
+    if (le != cudaSuccess) return FailCuda(le, "scratch layout");
+  }
+  scratch_bytes = 0;
+  arena_size = static_cast<size_t>(total + counted);
+  mmq_pool = kMmqPoolBytes;
+
   DeviceScope scope(device);
   if (scope.status != cudaSuccess) return FailCuda(scope.status, "cudaSetDevice");
   {
     size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total + (size_t{512} << 20) > free_b)
-      return Fail(GUFO_CUDA_OUT_OF_MEMORY, "layer stage: weights need " + std::to_string(total) + " bytes, the device has " +
-                                               std::to_string(free_b) + " free");
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return Fail(GUFO_CUDA_INTERNAL, "cudaMemGetInfo failed");
+    free_at_start = free_b;
+    const uint64_t need = AlignUp(arena_size, kGranule) + AlignUp(mmq_pool, kGranule);
+    if (need > free_b)
+      return Fail(GUFO_CUDA_OUT_OF_MEMORY, "layer stage: weights " + std::to_string(total >> 20) + " MiB + scratch " +
+                                               std::to_string(counted >> 20) + " MiB + quantized-tier scratch " +
+                                               std::to_string(mmq_pool >> 20) + " MiB need " + std::to_string(need >> 20) +
+                                               " MiB, the device has " + std::to_string(free_b >> 20) + " MiB free");
   }
   if (qwen4exp_mmq_init(device) != 0) return Fail(GUFO_CUDA_INTERNAL, "quantized GEMM initialisation failed on the stage device");
   cudaError_t e = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
   if (e != cudaSuccess) return FailCuda(e, "stage stream");
   if ((e = cudaEventCreate(&ev0)) != cudaSuccess || (e = cudaEventCreate(&ev1)) != cudaSuccess) return FailCuda(e, "stage events");
+  if (qwen4exp_mmq_reserve_stream(device, stream, mmq_pool) != 0) return Fail(GUFO_CUDA_INTERNAL, "quantized tier scratch block");
   if ((e = cudaHostAlloc(reinterpret_cast<void**>(&pin_in), size_t{kMaxRows} * hc_dim * 4, cudaHostAllocPortable)) != cudaSuccess ||
       (e = cudaHostAlloc(reinterpret_cast<void**>(&pin_out), size_t{kMaxRows} * hc_dim * 4, cudaHostAllocPortable)) != cudaSuccess ||
       (e = cudaHostAlloc(reinterpret_cast<void**>(&ctl_host), sizeof(Control), cudaHostAllocPortable)) != cudaSuccess)
     return FailCuda(e, "stage pinned buffers");
+
+  // The one device region: weights first, then scratch.
+  if ((e = cudaMalloc(reinterpret_cast<void**>(&arena), arena_size)) != cudaSuccess) return FailCuda(e, "stage memory (one region)");
+  allocations.push_back(arena);
 
   // weights
   Uploader up;
@@ -612,72 +756,26 @@ gufo_cuda_status gufo_cuda_stage::Build(const Config* c) {
   } up_guard{up};
   if ((e = up.Init(stream)) != cudaSuccess) return FailCuda(e, "weight staging buffers");
   for (const Pending& p : pending) {
-    void* ptr = nullptr;
-    if ((e = cudaMalloc(&ptr, p.size + kTail)) != cudaSuccess) return FailCuda(e, "weight allocation");
-    allocations.push_back(ptr);
-    bytes += p.size + kTail;
-    if ((e = cudaMemsetAsync(static_cast<char*>(ptr) + p.size, 0, kTail, stream)) != cudaSuccess) return FailCuda(e, "weight tail");
+    char* ptr = arena + arena_used;
+    arena_used += AlignUp(p.size + kTail, kAlign);
+    bytes += AlignUp(p.size + kTail, kAlign);
+    if ((e = cudaMemsetAsync(ptr + p.size, 0, kTail, stream)) != cudaSuccess) return FailCuda(e, "weight tail");
     if ((e = up.Copy(ptr, p.host->data, p.size)) != cudaSuccess) return FailCuda(e, "weight upload");
     p.dev->p = ptr;
   }
   if ((e = up.Finish()) != cudaSuccess) return FailCuda(e, "weight upload sync");
+  if (arena_used != total) return Fail(GUFO_CUDA_INTERNAL, "layer stage memory accounting: weights took " + std::to_string(arena_used) +
+                                                                " bytes, planned " + std::to_string(total));
+  if ((e = cudaMemsetAsync(arena + arena_used, 0, arena_size - arena_used, stream)) != cudaSuccess) return FailCuda(e, "scratch clear");
 
   // scratch
-  const uint32_t R = kMaxRows;
-  const auto q8_bytes = [&](uint32_t k) { return qwen4exp_mmq_q8_1_bytes(static_cast<int>(R), static_cast<int>(k)); };
-  uint32_t widest = std::max({hc_dim, hidden, value_dim, q_dim, ff, rank});
-  inject_parts = rk::HcInjectParts(hidden);
-  lo_q8_cols = static_cast<uint32_t>(qwen4exp_mmq_q8_1_bytes(1, static_cast<int>(rank)) / 36 * 32);
-  const size_t slots = size_t{R} * used;
-#define STAGE_ALLOC(ptr, bytes_wanted)                                                       \
-  do {                                                                                       \
-    if ((e = Alloc(&(ptr), (bytes_wanted))) != cudaSuccess) return FailCuda(e, "scratch " #ptr); \
-  } while (0)
-  STAGE_ALLOC(res, size_t{R} * hc_dim * 4);
-  STAGE_ALLOC(xn, size_t{R} * hc_dim * 4);
-  STAGE_ALLOC(lo, size_t{R} * rank * 4);
-  STAGE_ALLOC(hc_gate, size_t{R} * hc_dim * 4);
-  STAGE_ALLOC(mixed, size_t{R} * hidden * 4);
-  STAGE_ALLOC(inject, size_t{R} * hc * inject_parts * 4);
-  STAGE_ALLOC(block_out, size_t{R} * hidden * 4);
-  STAGE_ALLOC(q8_a, q8_bytes(widest));
-  STAGE_ALLOC(q8_b, q8_bytes(widest));
-  STAGE_ALLOC(xn_q8, q8_bytes(hc_dim));
-  STAGE_ALLOC(lo_q8, q8_bytes(rank));
-  STAGE_ALLOC(gdn_q8, q8_bytes(value_dim));
-  STAGE_ALLOC(ctx_q8, q8_bytes(q_dim));
-  STAGE_ALLOC(qkvz, size_t{R} * (channels + value_dim) * 4);
-  STAGE_ALLOC(alpha_beta, size_t{R} * 2 * v_heads * 4);
-  STAGE_ALLOC(conv_scratch, size_t{R + conv_kernel} * channels * 4);
-  STAGE_ALLOC(qn, size_t{R} * k_heads * d * 4);
-  STAGE_ALLOC(kn, size_t{R} * k_heads * d * 4);
-  STAGE_ALLOC(raw, size_t{R} * value_dim * 4);
-  STAGE_ALLOC(gdn_out, size_t{R} * value_dim * 4);
-  STAGE_ALLOC(qg, size_t{R} * (2 * q_dim + 2 * kv_dim) * 4);
-  STAGE_ALLOC(q, size_t{R} * q_dim * 4);
-  STAGE_ALLOC(attn_gate, size_t{R} * q_dim * 4);
-  STAGE_ALLOC(ik, size_t{R} * idx_dim * 4);
-  STAGE_ALLOC(iq, size_t{R} * idx_heads * idx_dim * 4);
-  STAGE_ALLOC(ctx, size_t{R} * q_dim * 4);
-  STAGE_ALLOC(scores, size_t{R} * max_blocks * 4);
-  STAGE_ALLOC(partials, size_t{R} * heads * kAttnSplits * (head_dim + 2) * 4);
-  STAGE_ALLOC(mask, size_t{R} * mask_words * 4);
-  STAGE_ALLOC(lists, size_t{R} * (top_k / ratio) * 4);
-  STAGE_ALLOC(counts, size_t{R} * 4);
-  STAGE_ALLOC(router, size_t{R} * (experts + 1) * 4);
-  STAGE_ALLOC(ids, slots * 4);
-  STAGE_ALLOC(weights, slots * 4);
-  STAGE_ALLOC(gate_e, slots * ff * 4);
-  STAGE_ALLOC(down_e, slots * hidden * 4);
-  STAGE_ALLOC(shexp_up, size_t{R} * sff * 4);
-  STAGE_ALLOC(shexp_out, size_t{R} * hidden * 4);
-  STAGE_ALLOC(ctl, sizeof(Control));
-#undef STAGE_ALLOC
+  if ((e = ScratchLayout()) != cudaSuccess) return FailCuda(e, "scratch");
   if ((e = cudaStreamSynchronize(stream)) != cudaSuccess) return FailCuda(e, "stage setup sync");
 
-  // Warm up the quantized tier's scratch arenas for every row count before the first real pass.
+  // Warm up the quantized tier for every row count before the first real pass.
+  const size_t slots = size_t{kMaxRows} * used;
   std::vector<int32_t> none(slots, 0);
-  for (uint32_t n = 1; n <= R; ++n) {
+  for (uint32_t n = 1; n <= kMaxRows; ++n) {
     const LayerDev& L = layers[0];
     if (qwen4exp_mmq_moe_gated_vec(static_cast<int>(L.gate_exps.type), L.gate_exps.p, L.up_exps.p, mixed, ids, gate_e,
                                    static_cast<int>(ff), static_cast<int>(hidden), static_cast<int>(n),
@@ -688,8 +786,41 @@ gufo_cuda_status gufo_cuda_stage::Build(const Config* c) {
       return Fail(GUFO_CUDA_INTERNAL, "stage warm-up kernels failed");
   }
   if ((e = cudaStreamSynchronize(stream)) != cudaSuccess) return FailCuda(e, "stage warm-up sync");
-  if (c->size >= offsetof(Config, max_wide_rows) + sizeof(c->max_wide_rows) && c->max_wide_rows != 0)
-    return BuildWide(c);
+  if (wide_rows != 0) {
+    const gufo_cuda_status ws = BuildWide(c);
+    if (ws != GUFO_CUDA_OK) return ws;
+  }
+  {
+    size_t cap = 0, peak = 0;
+    qwen4exp_mmq_scratch_bytes(device, stream, &cap, &peak);
+    if (cap != mmq_pool || peak > mmq_pool)
+      std::fprintf(stderr, "[cuda-plugin] WARNING quantized tier scratch: block %zu bytes (planned %zu), peak use %zu bytes\n", cap,
+                   mmq_pool, peak);
+    else
+      std::fprintf(stderr, "[cuda-plugin] quantized tier scratch: %zu KiB block, peak use %zu KiB\n", cap >> 10, peak >> 10);
+  }
+  if (arena_used != arena_size)
+    std::fprintf(stderr, "[cuda-plugin] WARNING layer stage region: %zu of %zu bytes carved (accounting bug)\n", arena_used, arena_size);
+  weight_bytes = total;
+  return GUFO_CUDA_OK;
+}
+
+// Free memory now against the free memory before the stage's first allocation; `extra_planned` is what the session adds.
+gufo_cuda_status gufo_cuda_stage::CheckPlan(const char* what, uint64_t extra_planned) {
+  size_t free_b = 0, total_b = 0;
+  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return GUFO_CUDA_OK;
+  const uint64_t used_now = free_at_start > free_b ? free_at_start - free_b : 0;
+  const uint64_t own = AlignUp(arena_size, kGranule) + AlignUp(mmq_pool, kGranule) + extra_planned;
+  char text[256];
+  std::snprintf(text, sizeof text, "weights %.1f + scratch %.1f (wide %.1f) + quantized-tier %.1f + state %.1f MiB, 2 MiB rounding included",
+                static_cast<double>(weight_bytes ? weight_bytes : arena_used) / (1 << 20), static_cast<double>(counted) / (1 << 20),
+                static_cast<double>(wide_scratch) / (1 << 20), static_cast<double>(mmq_pool) / (1 << 20),
+                static_cast<double>(extra_planned) / (1 << 20));
+  gufo::cuda::plugin_internal::LogMemoryPlan(what, planned_bytes != 0 ? planned_bytes : own, used_now, free_b, text);
+  if (planned_bytes == 0 || own != planned_bytes)
+    if (planned_bytes != 0)
+      std::fprintf(stderr, "[cuda-plugin] note: the plugin's own sum is %.1f MiB, the host planned %.1f MiB\n",
+                   static_cast<double>(own) / (1 << 20), static_cast<double>(planned_bytes) / (1 << 20));
   return GUFO_CUDA_OK;
 }
 
@@ -833,12 +964,23 @@ gufo_cuda_status gufo_cuda_stage::CreateSession(uint32_t ctx_cap, gufo_cuda_stag
   const size_t conv_elems = size_t{conv_kernel - 1} * channels;
   const size_t state_elems = size_t{v_heads} * d * d;
   const size_t update_elems = rk::GdnRollbackRowFloats(1, k_heads, v_heads, d);
+  // One region for the whole session, sized exactly (SessionBytes mirrors the loop below; the carve is checked at the end).
+  uint64_t session_total = 0;
+  for (uint32_t i = 0; i < b - a; ++i) session_total += SessionBytes(ctx_cap, layers[i].linear);
+  char* region = nullptr;
+  size_t carved = 0;
+  {
+    const cudaError_t me = cudaMalloc(reinterpret_cast<void**>(&region), session_total);
+    if (me != cudaSuccess) return FailCuda(me, "session state (one region of " + std::to_string(session_total >> 20) + " MiB)");
+  }
+  s->allocations.push_back(region);
+  s->bytes = session_total;
   const auto alloc = [&](void** p, size_t n) -> cudaError_t {
-    const cudaError_t e = cudaMalloc(p, std::max<size_t>(n, 256));
-    if (e != cudaSuccess) return e;
-    s->allocations.push_back(*p);
-    s->bytes += std::max<size_t>(n, 256);
-    return cudaMemset(*p, 0, std::max<size_t>(n, 256));
+    const size_t take = AlignUp(std::max<size_t>(n, kAlign), kAlign);
+    if (carved + take > session_total) return cudaErrorMemoryAllocation;
+    *p = region + carved;
+    carved += take;
+    return cudaSuccess;
   };
   const auto fail = [&](cudaError_t e, const char* what) {
     for (void* p : s->allocations) (void)cudaFree(p);
@@ -865,9 +1007,13 @@ gufo_cuda_status gufo_cuda_stage::CreateSession(uint32_t ctx_cap, gufo_cuda_stag
         return fail(e, "attention caches");
     }
   }
+  if (carved != session_total) std::fprintf(stderr, "[cuda-plugin] WARNING session region: %zu of %llu bytes carved (accounting bug)\n", carved,
+                                            static_cast<unsigned long long>(session_total));
+  if (cudaMemsetAsync(region, 0, session_total, stream) != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess)
+    return fail(cudaGetLastError(), "clear");
   *out = s.get();
   session = s.release();
-  return GUFO_CUDA_OK;
+  return CheckPlan("layer stage", AlignUp(session_total, kGranule));
 }
 
 void gufo_cuda_stage::DestroySession(gufo_cuda_stage_session* s) {
@@ -1308,6 +1454,53 @@ gufo_cuda_status CreateLayerStage(const void* config, void** out_stage, std::str
     return GUFO_CUDA_INTERNAL;
   } catch (...) {
     *error = "unknown exception in CUDA layer stage";
+    return GUFO_CUDA_INTERNAL;
+  }
+}
+
+gufo_cuda_status PlanLayerStage(const void* config, void* out_plan, std::string* error) {
+  try {
+    const auto* c = static_cast<const gufo_cuda_stage_config*>(config);
+    auto* out = static_cast<gufo_cuda_stage_memory_plan*>(out_plan);
+    if (c == nullptr || out == nullptr || c->size < offsetof(gufo_cuda_stage_config, out_ops) + sizeof(c->out_ops) ||
+        out->size < offsetof(gufo_cuda_stage_memory_plan, alloc_granularity) + sizeof(out->alloc_granularity)) {
+      *error = "plan_layer_stage: null argument or struct too small";
+      return GUFO_CUDA_INVALID_ARGUMENT;
+    }
+    Stage s;
+    if (const gufo_cuda_status g = s.SetGeometry(c); g != GUFO_CUDA_OK) {
+      *error = s.error;
+      return g;
+    }
+    s.counting = true;
+    cudaError_t e = s.ScratchLayout();
+    out->scratch_bytes = s.counted;
+    out->wide_scratch_bytes = 0;
+    if (e == cudaSuccess && s.wide_rows != 0) {
+      if (s.wide_rows < 96 || s.wide_rows > 16384 || s.wide_rows % 4 != 0) {
+        *error = "layer stage: max_wide_rows must be 96..16384 and a multiple of 4";
+        return GUFO_CUDA_INVALID_ARGUMENT;
+      }
+      const uint64_t before = s.counted;
+      e = s.WideLayout(c);
+      out->wide_scratch_bytes = s.counted - before;
+    }
+    if (e != cudaSuccess) {
+      *error = "plan_layer_stage: layout failed";
+      return GUFO_CUDA_INTERNAL;
+    }
+    out->mmq_pool_bytes = kMmqPoolBytes;
+    out->session_linear_bytes = s.SessionBytes(s.max_context, true);
+    out->session_attention_bytes = s.SessionBytes(s.max_context, false);
+    out->weight_align = kAlign;
+    out->weight_tail = kTail;
+    out->alloc_granularity = kGranule;
+    return GUFO_CUDA_OK;
+  } catch (const std::exception& ex) {
+    *error = std::string("exception in CUDA layer stage plan: ") + ex.what();
+    return GUFO_CUDA_INTERNAL;
+  } catch (...) {
+    *error = "unknown exception in CUDA layer stage plan";
     return GUFO_CUDA_INTERNAL;
   }
 }

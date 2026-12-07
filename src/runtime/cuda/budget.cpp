@@ -43,8 +43,18 @@ BudgetBreakdown CostOfRange(const BudgetInput& in, uint32_t first, uint32_t last
   b.scratch = in.scratch_bytes;
   b.context_overhead = in.context_overhead_bytes;
   b.margin = in.margin_bytes;
-  b.total = SatAdd(SatAdd(SatAdd(b.weights, b.session_state), SatAdd(b.kv_cache, b.scratch)),
-                   SatAdd(b.context_overhead, b.margin));
+  if (in.alloc_granularity != 0) {
+    const auto round_up = [&](uint64_t v) {
+      const uint64_t g = in.alloc_granularity;
+      return v > kMax - g ? kMax : (v + g - 1) / g * g;
+    };
+    const uint64_t region_a = SatAdd(b.weights, b.scratch);
+    const uint64_t region_b = SatAdd(b.session_state, b.kv_cache);
+    b.rounding = (round_up(region_a) - region_a) + (round_up(region_b) - region_b);
+  }
+  b.total = SatAdd(SatAdd(SatAdd(SatAdd(b.weights, b.session_state), SatAdd(b.kv_cache, b.scratch)),
+                          SatAdd(b.context_overhead, b.margin)),
+                   b.rounding);
   return b;
 }
 

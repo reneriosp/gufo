@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <gufo/ext/gguf_reader.hpp>
 #include <limits>
 #include <numeric>
@@ -35,6 +36,8 @@
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
 #include "src/families/qwen/qwen4exp_model/rope_scaling.hpp"
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
+#include "src/runtime/hip/working_set.hpp"
+#include "src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h"
 
 namespace gufo::models::qwen4exp {
 namespace {
@@ -110,6 +113,80 @@ struct SplitPlan {
   int front_device{0};
   int back_device{-1};
 };
+
+/// What this engine takes from a DISCRETE card after the weights, computed from the geometry with the allocation code's own
+/// formulas (hip::DiscreteWorkingSetBytes sums it; the card keeps exactly this much free when it places the weights, instead
+/// of the flat 4 GiB). One session's state is declared as Executor::DeclareSessionState does; the row scratch is the
+/// executor's own layout run with a counting allocator (Executor::RowScratchBytes).
+bool DiscreteMainDevice() {
+  int device = 0;
+  int integrated = 1;
+  if (hipGetDevice(&device) != hipSuccess ||
+      hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, device) != hipSuccess) {
+    (void)hipGetLastError();
+    return false;
+  }
+  return integrated == 0;
+}
+
+hip::WorkingSetTerms DiscreteWorkingSetTerms(
+    const Config& c, const ModelOptions& options, bool has_mtp,
+    std::uint32_t rows, std::uint32_t max_logit_rows,
+    std::uint32_t max_speculative, std::uint64_t vision_bytes) {
+  hip::WorkingSetTerms t;
+  const std::uint64_t ctx = options.max_context;
+  t.sessions = std::max<std::uint32_t>(1, options.decode_concurrency);
+  std::uint64_t linear = 0, attention = 0;
+  for (std::uint32_t il = 0; il < c.num_layers; ++il)
+    (c.IsLinearLayer(il) ? linear : attention) += 1;
+  const std::uint64_t kv_row = std::uint64_t{c.AttentionKvDim()} * sizeof(std::uint16_t);
+  const std::uint64_t index_bytes =
+      std::bit_ceil(std::min<std::uint64_t>(ctx, std::uint64_t{c.indexer_top_k} + rows)) *
+      c.indexer_head_dim * sizeof(float);
+  const std::uint64_t pooled_bytes =
+      hip::RoundGranule((ctx / c.compress_ratio + 1) * c.indexer_head_dim * sizeof(std::uint16_t));
+  const std::uint64_t kv_bytes = 2 * hip::RoundGranule(ctx * kv_row);
+  const std::uint64_t conv = std::uint64_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels() * sizeof(float);
+  const std::uint64_t state = std::uint64_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim * sizeof(float);
+  t.session_fixed_bytes = linear * (conv + state) + attention * (index_bytes + pooled_bytes);
+  t.session_kv_bytes = attention * kv_bytes;
+  if (c.ple_layer >= 0)
+    t.session_fixed_bytes += std::uint64_t{c.PleConvHistory()} * c.HcDim() * sizeof(float);
+  t.session_fixed_bytes += 128;  // Session::Control
+  if (has_mtp) {
+    t.session_fixed_bytes +=
+        std::uint64_t{std::max(max_speculative, rocm::Executor::kWideRows)} * c.HcDim() * sizeof(float);
+    t.session_fixed_bytes += index_bytes + pooled_bytes + std::uint64_t{c.HcDim()} * sizeof(float);
+    t.session_kv_bytes += kv_bytes;
+    t.session_fixed_bytes += std::uint64_t{speculative::kDraftVocabExtraRows} *
+                                 (std::uint64_t{c.hidden_size} / 32 * 34) + 4096 +
+                             std::uint64_t{speculative::kDraftVocabExtraRows} * sizeof(std::int32_t);
+  }
+  // Rollback rows: Executor::RollbackBytes at the speculative depth.
+  {
+    const std::uint64_t rollback_state =
+        state + (max_speculative > 0 ? max_speculative - 1 : 0) *
+                    rocm::GdnRollbackRowFloats(1, c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim) * sizeof(float);
+    const std::uint64_t ple = c.ple_layer >= 0 ? std::uint64_t{c.PleConvHistory()} * c.HcDim() * sizeof(float) : 0;
+    t.rollback_bytes = max_speculative > 0 ? (linear * conv + ple) * max_speculative + linear * rollback_state : 0;
+  }
+  // Pass scratch: the widest Q8 / half input of any weight, then the executor's fixed buffers.
+  const std::uint64_t widest = std::max<std::uint64_t>(
+      {c.HcDim(), c.hidden_size, c.SsmValueDim(), c.AttentionQDim(), c.expert_ff, c.shared_expert_ff, c.hc_low_rank});
+  t.scratch_bytes = rocm::Executor::RowScratchBytes(c, widest, widest, options.max_context, has_mtp, rows, 256);
+  t.scratch_bytes += std::uint64_t{max_logit_rows} * c.vocab_size * sizeof(float);
+  t.vision_bytes = vision_bytes;
+  // What the ROCm runtime itself holds on a discrete card once the engine runs: code objects of the engine's and the
+  // libraries' kernels, loaded at first launch, plus allocations the first passes make through hipMalloc paths the planner
+  // above does not name (the vision tower's libraries, graph capture). Not computable from the geometry, so MEASURED:
+  // Qwen4-35B-A3B on a Radeon AI PRO R9700 (gfx1201), this build, 1 session at 32k, 4456 MiB were taken after the weights
+  // against 2946 MiB named above [measured 2026-12-07, handoff of the M work package]. GUFO_DISCRETE_RUNTIME_MIB overrides.
+  std::uint64_t runtime_mib = 1510;
+  if (const char* v = std::getenv("GUFO_DISCRETE_RUNTIME_MIB"); v != nullptr && v[0] != '\0')
+    runtime_mib = static_cast<std::uint64_t>(std::atoll(v));
+  t.pool_bytes = runtime_mib << 20;
+  return t;
+}
 
 /// GUFO_SPLIT_DEVICE=<hip device> holds the last layers, the head and the MTP
 /// block on that device, the first layers and the embedding on the current
@@ -505,8 +582,11 @@ std::shared_ptr<Model> Model::Load(
         (void)hipGetLastError();
         integrated = 1;
       }
-      if (integrated == 0)
-        helper_options.reserve_bytes = std::uint64_t{512} << 20;
+      if (integrated == 0) {
+        // A discrete card: no guessed reserve; the helper's own memory is counted exactly (ExpertHelper, account_own_bytes).
+        helper_options.reserve_bytes = 0;
+        helper_options.account_own_bytes = true;
+      }
     }
     if (const char* v = std::getenv("GUFO_EXPERT_RESERVE_MIB");
         v != nullptr && v[0] != '\0')
@@ -546,7 +626,7 @@ std::shared_ptr<Model> Model::Load(
       return nullptr;
     }
     expert_cuda = true;
-    cuda_options.reserve_bytes = std::uint64_t{256} << 20;  // an eGPU: the context is already out of the free memory it reports
+    cuda_options.reserve_bytes = 0;  // an eGPU: no guessed reserve; the helper's own memory is computed exactly (expert_helper_cuda.cpp)
     const char* count_name =
         expert_split ? "GUFO_EXPERT_CUDA_COUNT" : "GUFO_EXPERT_COUNT";
     const char* reserve_name = expert_split ? "GUFO_EXPERT_CUDA_RESERVE_MIB"
@@ -576,6 +656,56 @@ std::shared_ptr<Model> Model::Load(
                  "expert split: %zu layers keep only their other experts on "
                  "the main device\n",
                  freed_layers);
+  }
+  // A discrete main card keeps exactly the engine's computed working set free after the weights (no flat reserve); the
+  // integrated GPU and every other configuration keep kDispatchReserve.
+  hip::SetPlannedWorkingSet(0);
+  std::size_t free_before_weights = 0, total_before_weights = 0;
+  bool planned_working_set = false;
+  hip::WorkingSetTerms working_set_terms;
+  if (!split.valid && cuda_stage == nullptr && std::getenv("GUFO_CUDA_STAGE") == nullptr && !expert_split && !free_main &&
+      m->back_device_ == nullptr && DiscreteMainDevice()) {
+    std::uint64_t vision_bytes = 0;
+    if (m->vision_) {
+      // The sidecar's file (an explicit --mmproj, or the one next to the model) is what the encoder uploads. A path that is
+      // the model itself (no sidecar: nothing is uploaded for vision) or anything large does not count.
+      std::error_code ec;
+      std::filesystem::path path = options.vision_model_path.empty()
+                                       ? std::filesystem::path(m->source_->VisionPath(model_path))
+                                       : std::filesystem::path(options.vision_model_path);
+      if (!path.empty() && std::filesystem::is_regular_file(path, ec) &&
+          !std::filesystem::equivalent(path, std::filesystem::path(model_path), ec)) {
+        const auto size = std::filesystem::file_size(path, ec);
+        if (!ec && size < (std::uint64_t{4} << 30))
+          vision_bytes = size;
+      }
+    }
+    const std::uint32_t pass_rows = m->PrefillThroughCapacity();
+    const bool mtp = m->mtp_weights_ != nullptr;
+    const std::uint32_t logits =
+        mtp ? static_cast<std::uint32_t>(std::min<std::uint64_t>(pass_rows, std::uint64_t{options.max_draft_tokens} + 1)) : 1;
+    working_set_terms = DiscreteWorkingSetTerms(c, options, mtp, pass_rows, logits, logits, vision_bytes);
+    std::uint64_t planned = hip::DiscreteWorkingSetBytes(working_set_terms);
+    planned_working_set = hipMemGetInfo(&free_before_weights, &total_before_weights) == hipSuccess;
+    if (planned_working_set && planned > total_before_weights / 2) {
+      // A plan that takes half the card is a miscount, not a requirement: keep the flat reserve.
+      std::fprintf(stderr, "[mem-plan] working set %.1f MiB is over half the card (%.1f MiB): ignored, flat reserve kept\n",
+                   static_cast<double>(planned) / (1 << 20), static_cast<double>(total_before_weights) / (1 << 20));
+      planned_working_set = false;
+      planned = 0;
+    }
+    hip::SetPlannedWorkingSet(planned);
+    if (planned != 0)
+    std::fprintf(stderr,
+                 "[mem-plan] discrete card: working set %.1f MiB (state %.1f + K/V %.1f + rollback %.1f per session x %llu, scratch %.1f, "
+                 "vision %.1f, measured ROCm runtime %.1f) kept free after the weights (was a flat 4096 MiB)\n",
+                 static_cast<double>(planned) / (1 << 20), static_cast<double>(working_set_terms.session_fixed_bytes) / (1 << 20),
+                 static_cast<double>(working_set_terms.session_kv_bytes) / (1 << 20),
+                 static_cast<double>(working_set_terms.rollback_bytes) / (1 << 20),
+                 static_cast<unsigned long long>(working_set_terms.sessions),
+                 static_cast<double>(working_set_terms.scratch_bytes) / (1 << 20),
+                 static_cast<double>(working_set_terms.vision_bytes) / (1 << 20),
+                 static_cast<double>(working_set_terms.pool_bytes) / (1 << 20));
   }
   m->device_ = rocm::DeviceModel::Upload(*m->weights_, m->mtp_weights_.get(),
                                          *m->source_, error_msg, front_slice,
@@ -709,6 +839,20 @@ std::shared_ptr<Model> Model::Load(
   if (!m->executor_) {
     return nullptr;
   }
+  if (planned_working_set) {
+    std::size_t free_now = 0, total_now = 0;
+    if (hipMemGetInfo(&free_now, &total_now) == hipSuccess) {
+      const std::uint64_t taken = free_before_weights > free_now ? free_before_weights - free_now : 0;
+      const std::uint64_t weights = m->device_->resident_bytes();
+      std::fprintf(stderr,
+                   "[mem-plan] after the executor: the card gave %.1f MiB (weights %.1f + executor %.1f MiB, planned scratch %.1f), "
+                   "free %.1f MiB, %.1f MiB of working-set requests fell back to host memory\n",
+                   static_cast<double>(taken) / (1 << 20), static_cast<double>(weights) / (1 << 20),
+                   static_cast<double>(taken > weights ? taken - weights : 0) / (1 << 20),
+                   static_cast<double>(working_set_terms.scratch_bytes) / (1 << 20), static_cast<double>(free_now) / (1 << 20),
+                   static_cast<double>(hip::DiscreteFallbackBytes()) / (1 << 20));
+    }
+  }
   if (m->back_device_) {
     auto back =
         rocm::Executor::Create(*m->back_device_, nullptr, exec, error_msg);
@@ -757,7 +901,7 @@ std::shared_ptr<Model> Model::Load(
   // Expert split: GUFO_EXPERT_DEVICE=<hip device> keeps a copy of each layer's
   // hottest routed experts there. GUFO_EXPERT_HOT=<histogram> ranks them
   // (GUFO_EXPERT_STATS output), GUFO_EXPERT_COUNT fixes how many per layer
-  // (default: what fits, less GUFO_EXPERT_RESERVE_MIB, default 4096 on an integrated GPU, 512 on a discrete one).
+  // (default: what fits, less GUFO_EXPERT_RESERVE_MIB, default 4096 on an integrated GPU, 0 on a discrete one (its own memory is counted exactly)).
   // GUFO_EXPERT_FREE=1 leaves those copies out of the main device altogether
   // (the wide route then serves prefill too).
   std::unique_ptr<rocm::IExpertHelper> chain_first;  // HIP helper of a chain

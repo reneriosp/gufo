@@ -1254,8 +1254,17 @@ bool Executor::PromptLayer(std::uint32_t il, std::uint32_t n_tokens,
 bool Executor::CarveRowScratch(
     Scratch& s, std::size_t T,
     const std::function<void*(std::size_t)>& allocate) const {
-  const Config& c = config();
-  const DeviceModel& model = *model_;
+  return LayoutRowScratch(config(), model_->max_half_cols(),
+                          model_->max_q8_cols(), mask_words_,
+                          model_->has_mtp(), s, T, allocate);
+}
+
+// The row scratch layout as a function of the geometry alone, so a planner can
+// run it with a counting `allocate` before any executor (or weight) exists.
+bool Executor::LayoutRowScratch(
+    const Config& c, std::size_t max_half_cols, std::size_t max_q8_cols,
+    std::uint32_t mask_words, bool has_mtp, Scratch& s, std::size_t T,
+    const std::function<void*(std::size_t)>& allocate) {
   const std::size_t hc_dim = c.HcDim();
   const std::size_t hidden = c.hidden_size;
   const std::size_t slots = T * c.num_experts_used;
@@ -1272,8 +1281,8 @@ bool Executor::CarveRowScratch(
     return static_cast<std::int32_t*>(bytes(n * sizeof(std::int32_t)));
   };
   s.tokens = i32(T);
-  s.x_half = bytes(T * model.max_half_cols() * sizeof(std::uint16_t));
-  s.x_q8t = bytes(Q8TiledBytes(T, model.max_q8_cols()));
+  s.x_half = bytes(T * max_half_cols * sizeof(std::uint16_t));
+  s.x_q8t = bytes(Q8TiledBytes(T, max_q8_cols));
   s.res = f32(T * hc_dim);
   s.xn = f32(T * hc_dim);
   s.xn_half = static_cast<__half*>(bytes(T * hc_dim * sizeof(__half)));
@@ -1292,7 +1301,7 @@ bool Executor::CarveRowScratch(
   const std::size_t attention_floats =
       T *
       (5 * c.AttentionQDim() + 4 * c.AttentionKvDim() +
-       c.indexer_heads * c.indexer_head_dim + c.indexer_head_dim + mask_words_);
+       c.indexer_heads * c.indexer_head_dim + c.indexer_head_dim + mask_words);
   const std::size_t expert_floats = slots * (2 * c.expert_ff + hidden);
   // Linear/full attention and routed experts run sequentially on stream_.
   // Their intermediates die before the next stage, including batched rows,
@@ -1332,7 +1341,7 @@ bool Executor::CarveRowScratch(
   s.v = take(T * c.AttentionKvDim());
   s.iq = take(T * c.indexer_heads * c.indexer_head_dim);
   s.ik = take(T * c.indexer_head_dim);
-  s.mask = reinterpret_cast<std::uint32_t*>(take(T * mask_words_));
+  s.mask = reinterpret_cast<std::uint32_t*>(take(T * mask_words));
   s.ctx = take(T * c.AttentionQDim());
   if (c.ple_layer >= 0) {
     // PLE finishes before this layer's mixer/SSM. Its gate consumes key
@@ -1362,7 +1371,7 @@ bool Executor::CarveRowScratch(
   s.shexp_out = f32(T * hidden);
   s.shexp_half =
       static_cast<__half*>(bytes(T * c.shared_expert_ff * sizeof(__half)));
-  if (model.has_mtp()) {
+  if (has_mtp) {
     // The trunk's kept rows are session-owned. Its transient residual and
     // mixer buffers are free while MTP constructs its input. The split
     // projections consume h/embd before the first mixer rewrites xn/mixed.
@@ -1372,6 +1381,23 @@ bool Executor::CarveRowScratch(
     s.mtp_res = s.res;
   }
   return ok;
+}
+
+std::uint64_t Executor::RowScratchBytes(const Config& c,
+                                        std::size_t max_half_cols,
+                                        std::size_t max_q8_cols,
+                                        std::uint32_t context, bool has_mtp,
+                                        std::size_t rows, std::size_t align) {
+  std::uint64_t total = 0;
+  Scratch scratch{};
+  alignas(256) static std::uint8_t fake[256];
+  (void)LayoutRowScratch(
+      c, max_half_cols, max_q8_cols, c.SparseMaskWords(context), has_mtp,
+      scratch, rows, [&](std::size_t bytes) -> void* {
+        total += (bytes + align - 1) / align * align;
+        return fake;
+      });
+  return total;
 }
 
 bool Executor::AcquireWidePasses() const {

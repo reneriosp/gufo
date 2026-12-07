@@ -5,6 +5,8 @@ set(_cuda_test_flags -UNDEBUG)
 
 add_executable(cuda_budget_test budget_test.cpp)
 target_link_libraries(cuda_budget_test PRIVATE gufo_cuda_host)
+add_executable(cuda_memory_plan_test memory_plan_test.cpp)
+target_include_directories(cuda_memory_plan_test PRIVATE ${CMAKE_SOURCE_DIR})
 add_executable(cuda_plugin_util_test plugin_util_test.cpp)
 target_include_directories(cuda_plugin_util_test PRIVATE ${CMAKE_SOURCE_DIR})
 
@@ -32,7 +34,7 @@ target_link_libraries(cuda_plugin_test PRIVATE gufo_cuda_host)
 target_compile_definitions(cuda_plugin_test PRIVATE PLUGIN_PATH="$<TARGET_FILE:gufo_cuda_plugin>")
 add_dependencies(cuda_plugin_test gufo_cuda_plugin)
 
-foreach(t cuda_budget_test cuda_plugin_util_test cuda_loader_test cuda_isolation_test cuda_plugin_test)
+foreach(t cuda_budget_test cuda_memory_plan_test cuda_plugin_util_test cuda_loader_test cuda_isolation_test cuda_plugin_test)
   target_compile_options(${t} PRIVATE -UNDEBUG)
   add_test(NAME ${t} COMMAND ${t})
   set_tests_properties(${t} PROPERTIES LABELS "cpu;cuda" TIMEOUT 60)

@@ -9,6 +9,7 @@
 
 #include "src/runtime/hip/heap_placement.hpp"
 #include "src/runtime/hip/state_memory.hpp"
+#include "src/runtime/hip/working_set.hpp"
 
 namespace gufo::hip {
 
@@ -71,9 +72,19 @@ namespace gufo::hip {
                                                std::size_t bytes) {
   std::size_t free_bytes = 0;
   if (CurrentDeviceIsDiscrete()) {
+    std::size_t total = 0;
+    if (PlannedWorkingSet() != 0) {
+      // The engine computed what it needs from the card (working_set.hpp) and the weights left exactly that much: the
+      // allocations of the working set take it, without a reserve of their own. A request the card cannot hold goes to
+      // host memory as before and is counted, so a gap in the plan shows up.
+      if (mem::MemGetInfo(&free_bytes, &total) == hipSuccess && bytes > free_bytes) {
+        NoteDiscreteFallback(bytes);
+        return AllocateManaged(pointer, bytes);
+      }
+      return AllocateDeviceOrManaged(pointer, bytes);
+    }
     // Keep 1 GiB of the card's memory free for command submission.
     constexpr std::uint64_t kDiscreteReserve = 1ull << 30;
-    std::size_t total = 0;
     if (mem::MemGetInfo(&free_bytes, &total) == hipSuccess &&
         !(bytes <= free_bytes && free_bytes - bytes >= kDiscreteReserve))
       return AllocateManaged(pointer, bytes);
@@ -119,6 +130,10 @@ private:
     std::size_t total_bytes = 0;
     if (mem::MemGetInfo(&free_bytes, &total_bytes) != hipSuccess)
       return Placement::kManaged;
+    // A discrete card whose engine registered its working set keeps exactly that much free; everything else keeps the
+    // flat reserve.
+    if (const std::uint64_t planned = PlannedWorkingSet(); planned != 0 && CurrentDeviceIsDiscrete())
+      return ChooseWeightPlacement(free_bytes, total_weight_bytes, planned);
     return ChooseWeightPlacement(free_bytes, total_weight_bytes);
   }
 

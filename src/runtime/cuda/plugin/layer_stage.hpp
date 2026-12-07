@@ -12,4 +12,7 @@ namespace gufo::cuda::plugin_internal {
 // and fills `error`; never throws.
 gufo_cuda_status CreateLayerStage(const void* config, void** out_stage, std::string* error);
 
+// Fills a gufo_cuda_stage_memory_plan for `config` from the allocation code itself; touches no device.
+gufo_cuda_status PlanLayerStage(const void* config, void* out_plan, std::string* error);
+
 }  // namespace gufo::cuda::plugin_internal

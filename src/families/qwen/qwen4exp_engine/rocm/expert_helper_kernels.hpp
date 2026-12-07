@@ -28,6 +28,10 @@ void WaitAddKernelLaunch(float* out, const float* partial,
                          std::uint32_t n, std::uint32_t hidden,
                          std::uint64_t timeout_ticks, hipStream_t stream);
 
+/// Launches a kernel that does nothing, so the device's code objects are loaded now: a card's free memory read afterwards
+/// already excludes what the runtime holds for them (a planner then needs no guess for it).
+void TouchModule(hipStream_t stream);
+
 /// Helper: waits for a request, then loads the rows, the routing (ids mapped
 /// to local expert indices, -1 for experts it does not hold) and the weights.
 void BeginKernelLaunch(const float* mailbox, const std::uint32_t* requests,

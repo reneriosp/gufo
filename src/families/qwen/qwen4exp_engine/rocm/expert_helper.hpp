@@ -47,6 +47,10 @@ public:
     /// experts; without one the lowest expert ids are taken.
     std::string hot_file;
     std::uint64_t reserve_bytes{std::uint64_t{4} << 30};
+    /// A discrete helper card: count the helper's own memory (its fixed buffers and the quantized tier's scratch block,
+    /// computed from the model's shape) out of the budget instead of guessing a reserve for it. `reserve_bytes` is then
+    /// only the headroom the user asks for (0 by default on such a card).
+    bool account_own_bytes{false};
     /// Planner only (MakePlan / MakePlanForBudget): leave out each layer's
     /// `skip_per_layer` top-ranked experts (the ones an earlier helper in a
     /// chain holds) and take the next `hot_per_layer` by the same ranking.
@@ -198,6 +202,7 @@ private:
   std::uint32_t hidden_{0};
   std::uint32_t ff_{0};
   std::size_t bytes_{0};
+  std::size_t free_at_create_{0};  // the helper card's free memory before the helper's first allocation
   double share_{0};
   std::uint64_t timeout_ticks_{0};
   std::vector<bool> served_;
@@ -221,6 +226,8 @@ private:
   // Expert -> local index (or -1) per layer (the main device's copy is the
   // exchange's).
   std::int32_t* map_helper_{nullptr};
+  bool map_owned_{true};           // false: the map sits inside the one device region (allocations_[0])
+  std::size_t arena_bytes_{0};     // size of that region (a discrete helper card)
   // Helper scratch.
   float* x_{nullptr};
   float* w_{nullptr};

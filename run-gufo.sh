@@ -56,7 +56,7 @@
 #           EXPERT_FREE=1 leaves the hot experts out of the iGPU's upload altogether (about 27 GiB of RAM back; the R9700
 #           then holds the only copy and prefill goes through it too; layers the helper cannot serve completely keep theirs).
 #           An alternative to `split`, not combined with it. EXPERT_COUNT=N (hot experts per layer, default: what fits),
-#           EXPERT_RESERVE_MIB (R9700 memory kept free, default 512; 4096 only on an integrated GPU), EXPERT_HOT=<file> (routing histogram ranking the
+#           EXPERT_RESERVE_MIB (R9700 memory kept free: default 0, the helper counts its own memory exactly; 4096 on an integrated GPU), EXPERT_HOT=<file> (routing histogram ranking the
 #           experts; default tools/expert-hot/qwen38-flash-next.txt: decode picks over 46 varied prompts, thinking on and off), EXPERT_DECODE_STATS=<file> (the server rewrites it
 #           with how often each expert was picked in decode passes: the same format, to use as EXPERT_HOT; its log
 #           line "[expert-split] ... hot experts took N% of decode picks" shows how well the hot sets fit the workload).

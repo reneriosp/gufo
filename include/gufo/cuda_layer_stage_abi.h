@@ -107,7 +107,28 @@ typedef struct gufo_cuda_stage_config {
    * at create (about 0.27 MiB per row, plugin log line "wide scratch"). */
   uint32_t max_wide_rows;
   uint32_t reserved_u32;
+  /* Added later (read only when `size` covers it): the number of device bytes the host's plan says create + create_session
+   * will take (everything except the CUDA context). The plugin compares it with what it measured and logs
+   * "[cuda-plugin] memory plan: planned X MiB, used Y MiB (free Z MiB)", with a WARNING and a breakdown on a difference
+   * over 8 MiB. 0 = no plan to compare with. */
+  uint64_t planned_bytes;
 } gufo_cuda_stage_config;
+
+/* Exact device-memory needs of a stage that do not depend on which layers it holds (plugin_v1.plan_layer_stage fills it
+ * from the same code that allocates; nothing is allocated). Weights are the host's to add up: per tensor
+ * align(bytes + tail, weight_align). Every device region is one cudaMalloc that the driver rounds up to alloc_granularity. */
+typedef struct gufo_cuda_stage_memory_plan {
+  uint32_t size;
+  uint32_t reserved_u32;
+  uint64_t scratch_bytes;          /* decode scratch (8 rows) */
+  uint64_t wide_scratch_bytes;     /* wide (prefill) scratch for config->max_wide_rows, 0 without */
+  uint64_t mmq_pool_bytes;         /* the quantized GEMM tier's scratch arena (one block) */
+  uint64_t session_linear_bytes;   /* per linear layer: conv + recurrent state + rollback rows */
+  uint64_t session_attention_bytes;/* per attention layer for config->max_context: K, V, indexer ring, pooled blocks */
+  uint64_t weight_align;           /* every weight starts on this boundary */
+  uint64_t weight_tail;            /* zero bytes after every weight */
+  uint64_t alloc_granularity;      /* cudaMalloc rounds regions up to this */
+} gufo_cuda_stage_memory_plan;
 
 #define GUFO_CUDA_STAGE_FORWARD_SPECULATIVE 1u  /* verification pass: keep the rows rollback() needs */
 

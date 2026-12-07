@@ -160,6 +160,8 @@ struct qwen4exp_stack_pool : public ggml_hip_pool {
     std::vector<block> blocks;
     size_t current = 0;
     std::vector<live_alloc> live;
+    size_t live_bytes = 0;  // sum of the live allocations
+    size_t peak_bytes = 0;  // largest live_bytes seen: what a single block must hold to never grow
 
     explicit qwen4exp_stack_pool(int device) : device(device) {}
 
@@ -205,6 +207,8 @@ struct qwen4exp_stack_pool : public ggml_hip_pool {
         char *ptr = b.base + b.top;
         b.top += aligned;
         live.push_back({ptr, aligned, current});
+        live_bytes += aligned;
+        if (live_bytes > peak_bytes) peak_bytes = live_bytes;
         if (actual_size) *actual_size = aligned;
         return ptr;
     }
@@ -217,6 +221,7 @@ struct qwen4exp_stack_pool : public ggml_hip_pool {
         }
         const live_alloc a = live.back();
         live.pop_back();
+        live_bytes -= a.bytes;
         blocks[a.block].top -= a.bytes;
         while (current > 0 && blocks[current].top == 0) --current;
     }
@@ -263,6 +268,25 @@ extern "C" void qwen4exp_mmq_release_stream(hipStream_t stream) {
         }
         it = g_stream_pools.erase(it);
     }
+}
+
+// Exact scratch accounting for a card that must not guess: makes the stream's arena ONE block of exactly `bytes`
+// (rounded up to 256) before the first pass, so nothing is allocated lazily later, and reports what it holds.
+// `capacity` = bytes of all blocks, `peak` = the most the passes have had live at once (a block of that size never grows).
+extern "C" int qwen4exp_mmq_reserve_stream(int device, hipStream_t stream, size_t bytes) {
+    auto * pool = static_cast<qwen4exp_stack_pool *>(&qwen4exp_pool_for_stream(device, stream));
+    ggml_hip_set_device(device);
+    if (!pool->blocks.empty()) return pool->blocks[0].capacity >= bytes ? 0 : -1;
+    pool->add_block((bytes + 255) & ~(size_t) 255);
+    return 0;
+}
+
+extern "C" void qwen4exp_mmq_scratch_bytes(int device, hipStream_t stream, size_t * capacity, size_t * peak) {
+    auto * pool = static_cast<qwen4exp_stack_pool *>(&qwen4exp_pool_for_stream(device, stream));
+    size_t cap = 0;
+    for (const auto & b : pool->blocks) cap += b.capacity;
+    if (capacity) *capacity = cap;
+    if (peak) *peak = pool->peak_bytes;
 }
 
 ggml_backend_hip_context::~ggml_backend_hip_context() {

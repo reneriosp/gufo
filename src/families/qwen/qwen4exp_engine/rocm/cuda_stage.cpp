@@ -87,32 +87,82 @@ std::uint64_t UploadedBytes(const TensorRef& t) {
   }
 }
 
-/// Scratch of the plugin's wide route per row (layer_stage_wide.inc, BuildWide) [measured: 266 KiB per row at 512 rows;
-/// 270 KiB planned here, plus the cache sizes that grow with the context].
-std::uint64_t WideScratchBytes(const Config& c, std::uint32_t rows, std::uint32_t max_context) {
-  const std::uint64_t per_row = std::uint64_t{270} << 10;
-  const std::uint64_t mask_words = (((max_context + std::max<std::uint32_t>(c.compress_ratio, 1) - 1) /
-                                     std::max<std::uint32_t>(c.compress_ratio, 1)) + 31) / 32;
-  return std::uint64_t{rows} * (per_row + mask_words * 4 * 2) + (std::uint64_t{24} << 20);
+/// Bytes of the stage's region that one layer's weights take, exactly as the plugin lays them out: every tensor is
+/// followed by `tail` zero bytes and starts on `align`. Sizes are those of the tensors the stage is given (the ROCm
+/// upload's re-encodings, UploadedBytes; the fused projections and expanded tables from the model's geometry).
+std::uint64_t PlannedLayerBytes(const Config& c, const LayerWeights& l, bool linear,
+                                const gufo_cuda_stage_memory_plan& mp) {
+  std::uint64_t bytes = 0;
+  const auto tensor = [&](std::uint64_t size) {
+    bytes += (size + mp.weight_tail + mp.weight_align - 1) / mp.weight_align * mp.weight_align;
+  };
+  const std::uint64_t hc_dim = c.HcDim();
+  const auto q8 = [](std::uint64_t cols, std::uint64_t rows) { return cols / 32 * 34 * rows; };
+  for (int m = 0; m < 2; ++m) {
+    tensor(hc_dim * 4);                     // norm F32
+    tensor(q8(hc_dim, c.hc_low_rank));      // down Q8_0
+    tensor(q8(c.hc_low_rank, hc_dim));      // up Q8_0
+    tensor(std::uint64_t{c.hc_count} * hc_dim * 4);  // inject F32 [hc][hc_dim]
+  }
+  if (linear) {
+    tensor(UploadedBytes(l.ssm_qkv) + UploadedBytes(l.ssm_gate));  // ssm_in (fused)
+    tensor(std::uint64_t{c.ssm_conv_kernel} * c.SsmConvChannels() * 4);
+    tensor(std::uint64_t{2} * c.ssm_num_v_heads * c.hidden_size * 2);  // alpha+beta F16
+    tensor(std::uint64_t{c.ssm_num_v_heads} * 4);                      // dt
+    tensor(std::uint64_t{c.ssm_num_v_heads} * 4);                      // a
+    tensor(std::uint64_t{c.ssm_head_dim} * 4);                         // norm
+    tensor(UploadedBytes(l.ssm_out));
+  } else {
+    tensor(UploadedBytes(l.attn_q) + UploadedBytes(l.attn_k) + UploadedBytes(l.attn_v));  // attn_qkv (fused)
+    tensor(UploadedBytes(l.attn_out));
+    tensor(std::uint64_t{c.head_dim} * 4);  // q_norm
+    tensor(std::uint64_t{c.head_dim} * 4);  // k_norm
+    tensor(UploadedBytes(l.indexer_q));
+    tensor(UploadedBytes(l.indexer_k));
+    tensor(std::uint64_t{c.indexer_head_dim} * 4);
+    tensor(std::uint64_t{c.indexer_head_dim} * 4);
+  }
+  tensor(std::uint64_t{c.num_experts + 1} * c.hidden_size * 2);  // router F16
+  tensor(UploadedBytes(l.ffn_gate_exps));
+  tensor(UploadedBytes(l.ffn_up_exps));
+  tensor(UploadedBytes(l.ffn_down_exps));
+  tensor(UploadedBytes(l.shexp_gate));
+  tensor(UploadedBytes(l.shexp_up));
+  tensor(UploadedBytes(l.shexp_down));
+  return bytes;
 }
 
-std::uint64_t PlannedLayerBytes(const LayerWeights& l) {
-  std::uint64_t bytes = 0;
-  const auto mixer = [&](const HcMixer& m) {
-    bytes += UploadedBytes(m.norm) + UploadedBytes(m.down) + UploadedBytes(m.up);
-    // `inject` is expanded to F32 rows [hc_count][hc_dim] at upload; its disk
-    // size is the same order. Count it a little generously.
-    bytes += UploadedBytes(m.inject) * 4;
-  };
-  mixer(l.hc_attn);
-  mixer(l.hc_ffn);
-  for (const TensorRef* t :
-       {&l.ssm_qkv, &l.ssm_gate, &l.ssm_conv1d, &l.ssm_alpha, &l.ssm_beta, &l.ssm_dt, &l.ssm_a, &l.ssm_norm, &l.ssm_out,
-        &l.attn_q, &l.attn_k, &l.attn_v, &l.attn_out, &l.attn_q_norm, &l.attn_k_norm, &l.indexer_q, &l.indexer_k,
-        &l.indexer_q_norm, &l.indexer_k_norm, &l.router, &l.ffn_gate_exps, &l.ffn_up_exps, &l.ffn_down_exps, &l.shexp_gate,
-        &l.shexp_up, &l.shexp_down})
-    bytes += UploadedBytes(*t);
-  return bytes + bytes / 50;  // stacked F16 copies, padding
+/// The model geometry part of the plugin's stage config (shared by the plan query and Create).
+void FillGeometry(gufo_cuda_stage_config* cfg, const Config& c, std::uint32_t max_context, std::uint32_t wide_rows) {
+  cfg->size = sizeof(*cfg);
+  cfg->num_layers = c.num_layers;
+  cfg->hidden = c.hidden_size;
+  cfg->hc_count = c.hc_count;
+  cfg->hc_low_rank = c.hc_low_rank;
+  cfg->full_attention_interval = c.full_attention_interval;
+  cfg->num_heads = c.num_heads;
+  cfg->num_kv_heads = c.num_kv_heads;
+  cfg->head_dim = c.head_dim;
+  cfg->rotary_dim = c.rotary_dim;
+  cfg->rope_theta = c.rope_theta;
+  cfg->rms_eps = c.rms_eps;
+  cfg->indexer_heads = c.indexer_heads;
+  cfg->indexer_head_dim = c.indexer_head_dim;
+  cfg->indexer_top_k = c.indexer_top_k;
+  cfg->compress_ratio = c.compress_ratio;
+  cfg->ssm_conv_kernel = c.ssm_conv_kernel;
+  cfg->ssm_head_dim = c.ssm_head_dim;
+  cfg->ssm_num_k_heads = c.ssm_num_k_heads;
+  cfg->ssm_num_v_heads = c.ssm_num_v_heads;
+  cfg->num_experts = c.num_experts;
+  cfg->num_experts_used = c.num_experts_used;
+  cfg->expert_ff = c.expert_ff;
+  cfg->shared_expert_ff = c.shared_expert_ff;
+  cfg->ple_layer = c.ple_layer;
+  cfg->max_rows = kStageRows;
+  cfg->max_context = max_context;
+  cfg->sessions = 1;
+  cfg->max_wide_rows = wide_rows;
 }
 
 }  // namespace
@@ -254,32 +304,40 @@ bool CudaLayerStage::MakePlan(const ModelWeights& w, std::uint32_t max_context, 
   if (c.rope_scaling.Enabled())
     return fail("GUFO_CUDA_STAGE: YaRN scaling is configured, which the stage does not mirror");
 
-  // Per layer inputs of the budget calculator.
-  gufo::cuda::BudgetInput in;
-  in.free_vram_bytes = free_bytes;
-  in.margin_bytes = EnvMiB("GUFO_CUDA_STAGE_RESERVE_MIB", 64) << 20;
-  in.context_overhead_bytes = std::uint64_t{192} << 20;  // module load etc.; the CUDA context is already out of the free memory
+  // Exact plan: the plugin reports the sizes of everything that does not depend on the layer range from the very code that
+  // allocates (a dry run, no device memory), the weights are laid out by PlannedLayerBytes, every region is rounded to the
+  // driver's granularity. The free memory above was read with the context and all kernel modules already loaded. The only
+  // headroom is GUFO_CUDA_STAGE_RESERVE_MIB (default 0).
+  (void)sessions;  // the stage serves one session
   std::uint32_t wide_rows = 1024;
   if (const char* v = std::getenv("GUFO_CUDA_STAGE_WIDE_ROWS"); v != nullptr && v[0] != '\0')
     wide_rows = static_cast<std::uint32_t>(std::max(0, std::atoi(v)));
   if (wide_rows != 0)
     wide_rows = std::min<std::uint32_t>(16384, std::max<std::uint32_t>(96, wide_rows) / 4 * 4);
-  const std::uint64_t wide_scratch = wide_rows != 0 ? WideScratchBytes(c, wide_rows, max_context) : 0;
-  in.scratch_bytes = (std::uint64_t{256} << 20) + wide_scratch;
-  in.sessions = std::max<std::uint32_t>(1, sessions);
+  if (api->plan_layer_stage == nullptr)
+    return fail("GUFO_CUDA_STAGE: the CUDA plugin cannot plan memory (rebuild it from this source)");
+  gufo_cuda_stage_config probe{};
+  FillGeometry(&probe, c, max_context, wide_rows);
+  gufo_cuda_stage_memory_plan mp{};
+  mp.size = sizeof(mp);
+  if (const auto st = api->plan_layer_stage(&probe, &mp); st != GUFO_CUDA_OK)
+    return plugin_error("cannot plan the stage's memory", st);
+  gufo::cuda::BudgetInput in;
+  in.free_vram_bytes = free_bytes;
+  in.margin_bytes = EnvMiB("GUFO_CUDA_STAGE_RESERVE_MIB", 0) << 20;
+  in.alloc_granularity = mp.alloc_granularity;
+  in.context_overhead_bytes = (mp.mmq_pool_bytes + mp.alloc_granularity - 1) / mp.alloc_granularity * mp.alloc_granularity;
+  const std::uint64_t wide_scratch = mp.wide_scratch_bytes;
+  in.scratch_bytes = mp.scratch_bytes + wide_scratch;
+  in.sessions = 1;
   in.max_context_tokens = max_context;
-  in.kv_bytes_per_token_per_attention_layer = 2ULL * c.AttentionKvDim() * sizeof(std::uint16_t);
-  const std::uint64_t conv_elems = std::uint64_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
-  const std::uint64_t state_elems = std::uint64_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
-  const std::uint64_t update_elems = GdnRollbackRowFloats(1, c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim);
-  const std::uint64_t linear_state = (conv_elems + state_elems) * 4 + 7 * (conv_elems * 4) + state_elems * 4 + 6 * update_elems * 4;
-  const std::uint64_t capacity = std::bit_ceil(std::min<std::uint64_t>(max_context, std::uint64_t{c.indexer_top_k} + kStageRows));
-  const std::uint64_t attention_state = capacity * c.indexer_head_dim * 4 +
-                                        (max_context / std::max<std::uint32_t>(c.compress_ratio, 1) + 1) * c.indexer_head_dim * 2;
+  in.kv_bytes_per_token_per_attention_layer = 0;  // the session sizes below include K and V
+  const std::uint64_t linear_state = mp.session_linear_bytes;
+  const std::uint64_t attention_state = mp.session_attention_bytes;
   const bool automatic = spec == nullptr || spec[0] == '\0' || std::strcmp(spec, "auto") == 0;
   // Auto counts back from the last layer, which stays on the back executor (b < L).
   for (std::uint32_t il = 0; il < (automatic ? c.num_layers - 1 : c.num_layers); ++il) {
-    in.layer_weight_bytes.push_back(PlannedLayerBytes(w.layers[il]));
+    in.layer_weight_bytes.push_back(PlannedLayerBytes(c, w.layers[il], c.IsLinearLayer(il), mp));
     in.layer_kind.push_back(c.IsLinearLayer(il) ? gufo::cuda::LayerKind::kLinear : gufo::cuda::LayerKind::kAttention);
     in.layer_state_bytes_per_session.push_back(c.IsLinearLayer(il) ? linear_state : attention_state);
   }
@@ -342,6 +400,7 @@ std::unique_ptr<CudaLayerStage> CudaLayerStage::Create(const DeviceModel& model,
     return fail("GUFO_CUDA_STAGE: " + (api == nullptr ? load_error : std::string("plugin without layer stage")));
   const std::uint32_t a = plan.first;
   const std::uint32_t b = plan.end;
+  const std::uint32_t a_first = a, b_end = b;
   std::vector<std::vector<std::uint8_t>> blobs;
   std::vector<gufo_cuda_stage_layer> layer(b - a);
   std::uint64_t copied = 0;
@@ -421,39 +480,12 @@ std::unique_ptr<CudaLayerStage> CudaLayerStage::Create(const DeviceModel& model,
     return fail("GUFO_CUDA_STAGE: cannot read back the layers' weights: " + why);
 
   gufo_cuda_stage_config cfg{};
-  cfg.size = sizeof(cfg);
+  FillGeometry(&cfg, c, max_context, plan.wide_rows);
   cfg.device_index = plan.device_index;
-  cfg.first_layer = a;
-  cfg.end_layer = b;
-  cfg.num_layers = c.num_layers;
-  cfg.hidden = c.hidden_size;
-  cfg.hc_count = c.hc_count;
-  cfg.hc_low_rank = c.hc_low_rank;
-  cfg.full_attention_interval = c.full_attention_interval;
-  cfg.num_heads = c.num_heads;
-  cfg.num_kv_heads = c.num_kv_heads;
-  cfg.head_dim = c.head_dim;
-  cfg.rotary_dim = c.rotary_dim;
-  cfg.rope_theta = c.rope_theta;
-  cfg.rms_eps = c.rms_eps;
-  cfg.indexer_heads = c.indexer_heads;
-  cfg.indexer_head_dim = c.indexer_head_dim;
-  cfg.indexer_top_k = c.indexer_top_k;
-  cfg.compress_ratio = c.compress_ratio;
-  cfg.ssm_conv_kernel = c.ssm_conv_kernel;
-  cfg.ssm_head_dim = c.ssm_head_dim;
-  cfg.ssm_num_k_heads = c.ssm_num_k_heads;
-  cfg.ssm_num_v_heads = c.ssm_num_v_heads;
-  cfg.num_experts = c.num_experts;
-  cfg.num_experts_used = c.num_experts_used;
-  cfg.expert_ff = c.expert_ff;
-  cfg.shared_expert_ff = c.shared_expert_ff;
-  cfg.ple_layer = c.ple_layer;
-  cfg.max_rows = kStageRows;
-  cfg.max_context = max_context;
-  cfg.sessions = 1;
+  cfg.first_layer = a_first;
+  cfg.end_layer = b_end;
   cfg.layer = layer.data();
-  cfg.max_wide_rows = plan.wide_rows;
+  cfg.planned_bytes = plan.planned_total - plan.reserve;
   const gufo_cuda_stage_ops* ops = nullptr;
   cfg.out_ops = &ops;
   void* stage = nullptr;

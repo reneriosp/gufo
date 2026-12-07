@@ -144,6 +144,8 @@ gufo_cuda_status MemoryOf(int index, uint64_t* free_b, uint64_t* total_b) {
   cudaGetDevice(&prev);
   cudaError_t e = cudaSetDevice(index);
   if (e != cudaSuccess) return FromCuda(e, "cudaSetDevice");
+  e = cudaFree(nullptr);  // context (and, with eager loading, every module) of THIS device is in before the free memory is read
+  if (e != cudaSuccess) return FromCuda(e, "cudaFree(0)");
   size_t f = 0, t = 0;
   e = cudaMemGetInfo(&f, &t);
   cudaSetDevice(prev);
@@ -173,6 +175,9 @@ gufo_cuda_status Init(const gufo_cuda_host_services* host) {
     std::string why;
     if (!DriverLibraryPresent(&why))
       return SetError(GUFO_CUDA_NO_DRIVER, "libcuda.so.1 cannot be loaded: " + why);
+    // Load every kernel module with the context: the free memory read afterwards then already holds the whole fixed cost
+    // of this process on the card (lazy loading would take it later, in the middle of a plan).
+    setenv("CUDA_MODULE_LOADING", "EAGER", 0);
     cudaError_t e = cudaFree(nullptr);  // creates the primary context on the current device
     if (e != cudaSuccess) {
       gufo_cuda_status s = FromCuda(e, "CUDA runtime initialisation (cudaFree(0))");
@@ -284,6 +289,15 @@ gufo_cuda_status CreateLayerStageEntry(const void* config, void** out_stage) {
   });
 }
 
+gufo_cuda_status PlanLayerStageEntry(const void* config, void* out_plan) {
+  return Guard([&]() -> gufo_cuda_status {
+    std::string err;
+    const gufo_cuda_status s = PlanLayerStage(config, out_plan, &err);
+    if (s != GUFO_CUDA_OK) SetError(s, err);
+    return s;
+  });
+}
+
 const char* GetLastError() {
   return t_error.c_str();
 }
@@ -303,7 +317,8 @@ const gufo_cuda_plugin_v1 kPlugin = {
     /*create_expert_helper*/ &CreateExpertHelperEntry,
     /*create_layer_stage*/ &CreateLayerStageEntry,
     /*isolation_probe*/ &IsolationProbe,
-    /*reserved*/ {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr},
+    /*plan_layer_stage*/ &PlanLayerStageEntry,
+    /*reserved*/ {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr},
 };
 
 }  // namespace
