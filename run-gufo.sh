@@ -2,7 +2,7 @@
 # run-gufo.sh - launcher for the Gufo text server (Qwen3.8 Flash-Next Q4_K_XL, MTP drafting) in a container.
 #
 # USAGE
-#   run-gufo.sh [--gpu igpu|r9700|LIST|both] [--split experts|layers] [--npu|--no-npu] [--kv-bits 8|16] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
+#   run-gufo.sh [--gpu igpu|r9700|LIST|both] [--split experts|layers] [--npu|--no-npu] [--kv-bits 8|16] [--vision-gpu igpu|r9700] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
 #
 #   --kv-bits 8 (or KV_BITS=8) keeps the K/V cache in 8-bit FP8 E4M3 instead of 16-bit: half the memory and half the
 #   bytes attention reads, at some loss of precision. Not with the NPU, a CUDA layer stage or YaRN scaling.
@@ -117,7 +117,8 @@
 #                server checks it against the model at load and refuses one it cannot apply exactly. Default: none.
 #   LORA_SCALE   strength of the removal, 1 = complete (default 1); below 1 removes only that fraction of the direction
 #   GPU_DEVICE   HIP device index to use (default: detected from KFD for the --gpu choice); "all" leaves HIP's own order
-#   VISION_GPU   r9700 = with --gpu igpu, run the image (vision) encoder on the R9700 while the language model stays on
+#   VISION_GPU   (or --vision-gpu) igpu = with --gpu r9700, run the encoder on the iGPU, leaving the R9700 to the model
+#                and its K/V. r9700 = with --gpu igpu, run the image (vision) encoder on the R9700 while the language model stays on
 #                the iGPU: one server using both cards. Default same (the encoder shares the model's card).
 #   RUN_AS       account owning the rootless podman storage; started as root the script re-runs as this user
 #                                                                          default user
@@ -248,6 +249,8 @@ while [ $# -gt 0 ]; do
     --stop) STOP=1 ;;
     --npu) NPU=1 ;;
     --no-npu) NPU=0 ;;
+    --vision-gpu) shift; VISION_GPU=${1:-} ;;
+    --vision-gpu=*) VISION_GPU=${1#--vision-gpu=} ;;
     --kv-bits) shift; KV_BITS=${1:-} ;;
     --kv-bits=*) KV_BITS=${1#--kv-bits=} ;;
     -h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -269,6 +272,7 @@ done
 # CUDA_MODE is the internal result (exported so the re-run as RUN_AS keeps it; that re-run passes the already resolved GPU).
 CUDA_MODE=${CUDA_MODE:-}
 SPLIT_KIND=${SPLIT_KIND:-}
+case "${VISION_GPU:-same}" in same|igpu|r9700) ;; *) echo "bad --vision-gpu: '$VISION_GPU' (igpu, r9700 or same)" >&2; exit 2 ;; esac
 case "${KV_BITS:-16}" in 8|16) ;; *) echo "bad --kv-bits: '$KV_BITS' (8 or 16)" >&2; exit 2 ;; esac
 case "$SPLIT_KIND" in ''|layers|experts) ;; *) echo "bad --split: '$SPLIT_KIND' (experts or layers)" >&2; exit 2 ;; esac
 case "$GPU" in
@@ -604,6 +608,10 @@ if [ -n "$GPU_DEVICE" ] && [ "$GPU_DEVICE" != all ]; then
     [ "${VISION_GPU:-same}" = r9700 ] && echo "note: VISION_GPU=r9700 ignored with --gpu expert (the R9700 holds experts)" >&2
     echo "GPU: whole model on the iGPU (HIP device $GPU_DEVICE), hot experts on the R9700 (HIP device $expert_idx)" >&2
     [ "$CUDA_MODE" = expert+cuda ] && echo "GPU: plus the next-ranked experts on the NVIDIA card (CUDA plugin), a chain of two helpers" >&2
+  elif [ "${VISION_GPU:-same}" = igpu ] && [ "$GPU" = r9700 ]; then
+    vision_idx=$(hip_index_of 110501) || { echo "--vision-gpu igpu: no iGPU found" >&2; exit 1; }
+    set -- "$@" -e "HIP_VISIBLE_DEVICES=$GPU_DEVICE,$vision_idx" -e GUFO_VISION_DEVICE=1
+    echo "GPU: r9700 = HIP device $GPU_DEVICE, vision encoder on the iGPU (HIP device $vision_idx)" >&2
   elif [ "${VISION_GPU:-same}" = r9700 ] && [ "$GPU" = igpu ]; then
     vision_idx=$(hip_index_of 120001) || { echo "VISION_GPU=r9700: no R9700 found" >&2; exit 1; }
     set -- "$@" -e "HIP_VISIBLE_DEVICES=$GPU_DEVICE,$vision_idx" -e GUFO_VISION_DEVICE=1

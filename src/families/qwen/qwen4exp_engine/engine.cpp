@@ -711,7 +711,13 @@ std::shared_ptr<Model> Model::Load(
   if (!split.valid && cuda_stage == nullptr && std::getenv("GUFO_CUDA_STAGE") == nullptr && !expert_split && !free_main &&
       m->back_device_ == nullptr && DiscreteMainDevice()) {
     std::uint64_t vision_bytes = 0;
-    if (m->vision_) {
+    // An encoder on another device (GUFO_VISION_DEVICE) takes nothing from this card.
+    bool vision_elsewhere = false;
+    if (const char* v = std::getenv("GUFO_VISION_DEVICE"); v != nullptr && v[0] != '\0') {
+      int current = 0;
+      vision_elsewhere = hipGetDevice(&current) == hipSuccess && std::atoi(v) != current;
+    }
+    if (m->vision_ && !vision_elsewhere) {
       // The sidecar's file (an explicit --mmproj, or the one next to the model) is what the encoder uploads. A path that is
       // the model itself (no sidecar: nothing is uploaded for vision) or anything large does not count.
       std::error_code ec;

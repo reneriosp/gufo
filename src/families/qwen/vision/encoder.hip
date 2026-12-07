@@ -55,7 +55,12 @@ void CheckBlas(hipblasStatus_t status) {
 struct Allocation {
   void* data{nullptr};
   Allocation() = default;
-  explicit Allocation(std::size_t bytes) { Check(hipMalloc(&data, bytes)); }
+  // An image's working memory goes to host memory when the card cannot take
+  // it (a card filled with K/V): slower, where a plain allocation fails the
+  // request.
+  explicit Allocation(std::size_t bytes) {
+    Check(gufo::hip::AllocateDevice(&data, bytes));
+  }
   static Allocation Weight(std::size_t bytes) {
     // Keep the copied weights in the device heap when its reserve permits.
     // Movable managed pages can evict text inference queues even when no
@@ -792,7 +797,7 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
     Check(hipMemcpy(staging.data(), local->data_, bytes,
                     hipMemcpyDeviceToHost));
   }
-  Check(hipMalloc(&moved->data_, bytes));
+  Check(gufo::hip::AllocateDevice(&moved->data_, bytes));
   Check(hipMemcpy(moved->data_, staging.data(), bytes, hipMemcpyHostToDevice));
   return moved;
 }
@@ -875,7 +880,7 @@ std::shared_ptr<const Encoder::Embedding> Encoder::EncodeOnDevice(
       cached->rows_ = hit.rows;
       cached->width_ = impl_->output_width;
       const auto bytes = hit.data.size() * sizeof(float);
-      Check(hipMalloc(&cached->data_, bytes));
+      Check(gufo::hip::AllocateDevice(&cached->data_, bytes));
       PinnedUpload upload(stream, bytes);
       upload.Copy(cached->data_, hit.data.data(), bytes);
       return cached;
@@ -896,7 +901,7 @@ std::shared_ptr<const Encoder::Embedding> Encoder::EncodeOnDevice(
       cached->rows_ = disk_rows;
       cached->width_ = impl_->output_width;
       const auto bytes = host.size() * sizeof(float);
-      Check(hipMalloc(&cached->data_, bytes));
+      Check(gufo::hip::AllocateDevice(&cached->data_, bytes));
       PinnedUpload upload(stream, bytes);
       upload.Copy(cached->data_, host.data(), bytes);
       remember(key, disk_rows, std::move(host));
@@ -996,7 +1001,7 @@ std::shared_ptr<const Encoder::Embedding> Encoder::EncodeOnDevice(
   auto embedding = std::shared_ptr<Embedding>(new Embedding);
   embedding->rows_ = merged;
   embedding->width_ = impl_->output_width;
-  Check(hipMalloc(&embedding->data_,
+  Check(gufo::hip::AllocateDevice(&embedding->data_,
                   std::size_t{merged} * embedding->width_ * sizeof(float)));
   impl_->Gemm("mm.2.weight", normalized.As<Bf16>(), embedding->data_, merged,
               embedding->width_, kMergeHidden);
