@@ -232,15 +232,40 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
                         num_blocks * kQ8ActTileBytes);
   const bool b_live = b_tile < kTokTiles;
 
-  const auto fetch_stage = [&](int kb0) {
+  const auto fetch_stage = [&](int kb0) GUFO_INLINE_LAMBDA {
 #pragma unroll
     for (int p = 0; p < kPrefetch; ++p) {
       const int kb = kb0 + (((p * 256) + tid) % BK);
       const int kb_clamped = (kb < num_kb) ? kb : (num_kb - 1);
       const Q8_0Block& blk = w_row[p][kb_clamped];
-      __builtin_memcpy(&r_q0[p], blk.qs + 0, 16);
-      __builtin_memcpy(&r_q1[p], blk.qs + 16, 16);
-      r_dw[p] = __half2float(blk.d) * ((kb < num_kb) ? row_live[p] : 0.0F);
+#if defined(GUFO_CUDA_NATIVE)
+      if ((num_kb & 1) == 0) {
+        // Word loads instead of 2-byte ones (see DenseF16GEMMKernel).
+        const bool odd = kb_clamped & 1;
+        const auto* wp = reinterpret_cast<const std::uint32_t*>(
+            reinterpret_cast<const std::uint8_t*>(&blk) - (odd ? 2 : 0));
+        std::uint32_t wd[9];
+#pragma unroll
+        for (int i = 0; i < 9; ++i)
+          wd[i] = wp[i];
+        std::uint32_t qs[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+          qs[i] = odd ? wd[i + 1] : __funnelshift_r(wd[i], wd[i + 1], 16);
+        r_q0[p] = int32x4_t{static_cast<int>(qs[0]), static_cast<int>(qs[1]),
+                            static_cast<int>(qs[2]), static_cast<int>(qs[3])};
+        r_q1[p] = int32x4_t{static_cast<int>(qs[4]), static_cast<int>(qs[5]),
+                            static_cast<int>(qs[6]), static_cast<int>(qs[7])};
+        const std::uint32_t dbits = odd ? (wd[0] >> 16) : (wd[0] & 0xFFFFU);
+        r_dw[p] = __half2float(__ushort_as_half(static_cast<unsigned short>(dbits))) *
+                  ((kb < num_kb) ? row_live[p] : 0.0F);
+      } else
+#endif
+      {
+        __builtin_memcpy(&r_q0[p], blk.qs + 0, 16);
+        __builtin_memcpy(&r_q1[p], blk.qs + 16, 16);
+        r_dw[p] = __half2float(blk.d) * ((kb < num_kb) ? row_live[p] : 0.0F);
+      }
     }
     if (b_live) {
 #pragma unroll
@@ -257,7 +282,7 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
     }
   };
 
-  const auto commit_stage = [&]() {
+  const auto commit_stage = [&]() GUFO_INLINE_LAMBDA {
 #pragma unroll
     for (int p = 0; p < kPrefetch; ++p) {
       const int idx = (p * 256) + tid;
@@ -267,7 +292,11 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
       const int rl = rr % 16;
       s_a[kk][rs][rl] = r_q0[p];
       s_a[kk][rs][16 + rl] = r_q1[p];
+#if defined(GUFO_CUDA_NATIVE)
+      s_dw[kk][rs][rl] = r_dw[p];  // indexed by row: the mma C layout
+#else
       s_dw[kk][rs][AccPos(rl)] = r_dw[p];
+#endif
     }
     if (b_live) {
 #pragma unroll
@@ -290,6 +319,62 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
 
 #pragma unroll
     for (int kb = 0; kb < BK; ++kb) {
+#if defined(GUFO_CUDA_NATIVE)
+      {
+        namespace nm = ::gufo::ext::wmma::cuda_native;
+        // Lane = 4g + t. A: rows g, g + 8 of the K32 block (ldmatrix over the
+        // staged fragments: entries 0-15 hold k 0-15 of rows 0-15, 16-31 hold
+        // k 16-31); B likewise per 8 tokens. The int32 products are exact, so
+        // the scaled accumulation is bit-identical to the emulated path.
+        const int g = (lane_id >> 2) & 7;
+        const int t4 = lane_id & 3;
+        unsigned a[kWaveRowTiles][4];
+        float dw_g[kWaveRowTiles][2];
+#pragma unroll
+        for (int i = 0; i < kWaveRowTiles; ++i) {
+          const int rs = (wave_row * kWaveRowTiles) + i;
+          nm::Ldmatrix4(nm::SmemAddr(&s_a[kb][rs][lane_id]), a[i]);
+          dw_g[i][0] = s_dw[kb][rs][g];
+          dw_g[i][1] = s_dw[kb][rs][g + 8];
+        }
+#pragma unroll
+        for (int j = 0; j < kWaveTokTiles; ++j) {
+          const int ts = (wave_tok * kWaveTokTiles) + j;
+          unsigned b[2][2];
+          {
+            // Matrices: nh0 lo, nh0 hi, nh1 lo, nh1 hi.
+            const int m = lane_id >> 3;
+            const int tok = (8 * (m >> 1)) + (lane_id & 7);
+            unsigned r[4];
+            nm::Ldmatrix4(nm::SmemAddr(&s_b[kb][ts][((m & 1) * 16) + tok]), r);
+            b[0][0] = r[0];
+            b[0][1] = r[1];
+            b[1][0] = r[2];
+            b[1][1] = r[3];
+          }
+          float2 dx[2];
+#pragma unroll
+          for (int nh = 0; nh < 2; ++nh)
+            dx[nh] = *reinterpret_cast<const float2*>(
+                &s_dx[kb][ts][(8 * nh) + (2 * t4)]);
+#pragma unroll
+          for (int i = 0; i < kWaveRowTiles; ++i) {
+#pragma unroll
+            for (int nh = 0; nh < 2; ++nh) {
+              int c[4];
+              nm::MmaS8Product(c, a[i], b[nh][0], b[nh][1]);
+              const float dxs[2] = {dx[nh].x, dx[nh].y};
+#pragma unroll
+              for (int e = 0; e < 4; ++e) {
+                float& cell = acc[i][j][(4 * nh) + e];
+                cell = __fmaf_rn(__fmul_rn(dxs[e & 1], static_cast<float>(c[e])),
+                                 dw_g[i][e >> 1], cell);
+              }
+            }
+          }
+        }
+      }
+#else
       int32x4_t a0[kWaveRowTiles];
       int32x4_t a1[kWaveRowTiles];
       float dw[kWaveRowTiles][8];
@@ -333,6 +418,7 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
           }
         }
       }
+#endif  // GUFO_CUDA_NATIVE
 #if __clang_major__ >= 23
       // LLVM 23 hoists the next K block's operands above this one's WMMAs,
       // which spills registers on gfx1151. ROCm 7.2.3 (LLVM 22) does not, and
@@ -343,6 +429,14 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
     __syncthreads();
   }
 
+#if defined(GUFO_CUDA_NATIVE)
+#pragma unroll
+  for (int i = 0; i < kWaveRowTiles; ++i) {
+#pragma unroll
+    for (int j = 0; j < kWaveTokTiles; ++j)
+      ::gufo::ext::wmma::cuda_native::NativeToGfx11InPlace(acc[i][j]);
+  }
+#endif
   // Transpose the result through LDS, two row tiles at a time, so every
   // global store covers 32 consecutive rows of one token: a full 128-byte
   // line (half lines cost a read-modify-write on the fabric).
@@ -649,7 +743,7 @@ __launch_bounds__(256) __global__
            (c ^ (kChunks == 4 ? ((row >> 1) & 3) : ((row >> 2) & 1)));
   };
 
-  const auto fetch_stage = [&](int kb0) {
+  const auto fetch_stage = [&](int kb0) GUFO_INLINE_LAMBDA {
     if constexpr (kQ5) {
 #pragma unroll
       for (int i = 0; i < kQ5Fetch; ++i) {
@@ -705,7 +799,7 @@ __launch_bounds__(256) __global__
     }
   };
 
-  const auto commit_stage = [&]() {
+  const auto commit_stage = [&]() GUFO_INLINE_LAMBDA {
     if constexpr (kQ5) {
 #pragma unroll
       for (int i = 0; i < kQ5Fetch; ++i) {
@@ -776,7 +870,7 @@ __launch_bounds__(256) __global__
 
   const __half2 magic =
       __floats2half2_rn(kQ8 ? -1152.0F : -1024.0F, kQ8 ? -1152.0F : -1024.0F);
-  const auto compute_stage = [&]() {
+  const auto compute_stage = [&]() GUFO_INLINE_LAMBDA {
     uint4 raw[kWaveRowTiles][BK];
     if constexpr (!kQ8 && !kQ5) {
 #pragma unroll
@@ -896,7 +990,7 @@ __launch_bounds__(256) __global__
     }
   };
 
-  const auto run_stage = [&](int kb0) {
+  const auto run_stage = [&](int kb0) GUFO_INLINE_LAMBDA {
     commit_stage();
     __syncthreads();
     if (kb0 + BK < num_kb) {
@@ -1111,7 +1205,7 @@ __launch_bounds__(256) __global__
 #pragma unroll
   for (int i = 0; i < kActFetch; ++i)
     a_data[i] = make_uint4(0u, 0u, 0u, 0u);
-  const auto fetch_stage = [&]<int S>(int kb0) {
+  const auto fetch_stage = [&]<int S>(int kb0) GUFO_INLINE_LAMBDA {
     if constexpr (kQ5K) {
       // Superblock: d, dmin, 12 scale/min bytes | 32 high-bit bytes |
       // 128 code bytes; kb0 and kb0 + 1 share the same 32-byte nibble group.
@@ -1150,7 +1244,7 @@ __launch_bounds__(256) __global__
 
   constexpr float kMagic = kQ5 || kQ5K ? -1024.0F : -1152.0F;
   const __half2 magic = __floats2half2_rn(kMagic, kMagic);
-  const auto compute_stage = [&]<int S>(int kb0) {
+  const auto compute_stage = [&]<int S>(int kb0) GUFO_INLINE_LAMBDA {
 #pragma unroll
     for (int kb = 0; kb < BK; ++kb) {
       // This lane's K16 half of the row's block, as RoutedF16GEMMKernel
@@ -1284,7 +1378,7 @@ __launch_bounds__(256) __global__
     }
   };
 
-  const auto run_stage = [&]<int S>(int kb0) {
+  const auto run_stage = [&]<int S>(int kb0) GUFO_INLINE_LAMBDA {
 #pragma unroll
     for (int i = 0; i < kActFetch; ++i)
       s_act[a_slot[i]] = a_data[i];
@@ -1447,7 +1541,7 @@ __launch_bounds__(256) __global__
   for (int i = 0; i < kActFetch; ++i)
     a_data[i] = make_uint4(0u, 0u, 0u, 0u);
 
-  const auto fetch_stage = [&]<int G>(int sb) {
+  const auto fetch_stage = [&]<int G>(int sb) GUFO_INLINE_LAMBDA {
     if constexpr (G == 0) {
       const std::uint8_t* blk = w_row + (sb * kBlockBytes);
       const auto* chunks = reinterpret_cast<const uint4*>(blk);
@@ -1473,7 +1567,7 @@ __launch_bounds__(256) __global__
   // Q5_K's high-bit word.
   std::uint32_t own_scale = 0;  ///< block 2G + f_c
   std::uint32_t own_high = 0;   ///< Q5_K: block 2G + f_c
-  const auto commit_stage = [&]<int G>() {
+  const auto commit_stage = [&]<int G>() GUFO_INLINE_LAMBDA {
     if constexpr (G == 0) {
       header = raw_header;
 #pragma unroll
@@ -1528,7 +1622,7 @@ __launch_bounds__(256) __global__
     acc[j] = v8f{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
 
   const __half2 magic = __floats2half2_rn(-1024.0F, -1024.0F);
-  const auto compute_stage = [&]<int G>() {
+  const auto compute_stage = [&]<int G>() GUFO_INLINE_LAMBDA {
     const uint4 c = codes[G];
     const std::uint32_t words[4] = {c.x, c.y, c.z, c.w};
     const std::uint32_t peer_scale = SwapHalves(own_scale);
@@ -1619,7 +1713,7 @@ __launch_bounds__(256) __global__
     }
   };
 
-  const auto run_stage = [&]<int G>(int sb) {
+  const auto run_stage = [&]<int G>(int sb) GUFO_INLINE_LAMBDA {
     commit_stage.template operator()<G>();
     __syncthreads();
     if constexpr (G < 3)
@@ -1698,6 +1792,10 @@ __launch_bounds__(256) __global__
     }
   }
 }
+
+#if defined(GUFO_CUDA_NATIVE)
+#include "src/families/qwen/qwen4exp_engine/rocm/kernels_gemm_cuda_native.inc"
+#endif
 
 /// Compacts the routed assignments by expert with 16-row padded buckets.
 /// One block: exclusive scan of the padded counts into pad_bounds[0..E].
@@ -2010,11 +2108,20 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
       if (out_half == nullptr || swiglu_gate != nullptr)
         return false;
       const dim3 grid(static_cast<unsigned int>((m + 127) / 128), n_tiles);
+#if defined(GUFO_CUDA_NATIVE)
+      // Q5_1's 24-byte blocks need 16-byte loads at 8-byte alignment: not
+      // supported on NVIDIA (Flash-Next only).
+      const auto kernel =
+          type == WeightType::kQ8_0   ? RoutedDownF16NativeKernel<WeightType::kQ8_0>
+          : type == WeightType::kQ5_K ? RoutedDownF16NativeKernel<WeightType::kQ5_K>
+                                      : nullptr;
+#else
       const auto kernel =
           type == WeightType::kQ5_1   ? RoutedDownF16Kernel<WeightType::kQ5_1>
           : type == WeightType::kQ8_0 ? RoutedDownF16Kernel<WeightType::kQ8_0>
           : type == WeightType::kQ5_K ? RoutedDownF16Kernel<WeightType::kQ5_K>
                                       : nullptr;
+#endif
       if (kernel == nullptr)
         return false;
       hipLaunchKernelGGL(kernel, grid, dim3(kThreads), 0, stream, w, x, tiles,
@@ -2038,10 +2145,17 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
     return false;
   }
   const dim3 grid(static_cast<unsigned int>((m + 63) / 64), n_tiles);
+#if defined(GUFO_CUDA_NATIVE)
+  const auto kernel =
+      type == WeightType::kQ4_K   ? RoutedPairF16NativeKernel<WeightType::kQ4_K>
+      : type == WeightType::kQ5_K ? RoutedPairF16NativeKernel<WeightType::kQ5_K>
+                                  : nullptr;
+#else
   const auto kernel =
       type == WeightType::kQ4_K   ? RoutedPairF16Kernel<WeightType::kQ4_K>
       : type == WeightType::kQ5_K ? RoutedPairF16Kernel<WeightType::kQ5_K>
                                   : nullptr;
+#endif
   if (kernel == nullptr)
     return false;
   hipLaunchKernelGGL(kernel, grid, dim3(kThreads), 0, stream, gate, up, x,
@@ -2138,7 +2252,13 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   // 16-bit weight rows staged as they are: F16, or BF16 with BF16
   // activations.
   constexpr bool kRawWeights = kHalfWeights || kBf16;
+#if defined(GUFO_CUDA_NATIVE)
+  // NVIDIA: the SSM weights are staged in LDS like every other variant, so
+  // ldmatrix can feed mma.sync (no per-lane register fragments).
+  constexpr bool kRegisterWeights = false;
+#else
   constexpr bool kRegisterWeights = kSsmConv;
+#endif
 #if defined(__GFX12__)
   constexpr bool kNative = !kBf16;
 #else
@@ -2228,7 +2348,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   std::uint32_t a_d[kAPer];
   uint4 b_data[kBPer][4];
 
-  const auto fetch_stage = [&](int kb0) {
+  const auto fetch_stage = [&](int kb0) GUFO_INLINE_LAMBDA {
 #pragma unroll
     for (int p = 0; p < kAPer; ++p) {
       const int kb = kb0 + (kRegisterWeights ? p : (((p * 256) + tid) % BK));
@@ -2243,9 +2363,35 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
         const std::uint8_t* blk =
             a_ptr[p] +
             (static_cast<std::size_t>(live ? kb : (num_kb - 1)) * 34);
-        a_d[p] = live ? *reinterpret_cast<const std::uint16_t*>(blk) : 0U;
-        __builtin_memcpy(&a_codes[p][0], blk + 2, 16);
-        __builtin_memcpy(&a_codes[p][1], blk + 18, 16);
+#if defined(GUFO_CUDA_NATIVE)
+        if ((num_kb & 1) == 0) {
+          // Rows are 4-byte aligned, and so is every even 34-byte block: nine
+          // word loads instead of seventeen 2-byte ones (the loads of 32 rows
+          // per instruction are what limits this kernel, not the matrix work).
+          // An odd block starts 2 bytes into a word: read from the word before
+          // its scale, which leaves its codes aligned.
+          const bool odd = (live ? kb : (num_kb - 1)) & 1;
+          const auto* wp = reinterpret_cast<const std::uint32_t*>(
+              blk - (odd ? 2 : 0));
+          std::uint32_t wd[9];
+#pragma unroll
+          for (int i = 0; i < 9; ++i)
+            wd[i] = wp[i];
+          std::uint32_t qs[8];
+#pragma unroll
+          for (int i = 0; i < 8; ++i)
+            qs[i] = odd ? wd[i + 1] : __funnelshift_r(wd[i], wd[i + 1], 16);
+          const std::uint32_t d = odd ? (wd[0] >> 16) : (wd[0] & 0xFFFFU);
+          a_d[p] = live ? d : 0U;
+          a_codes[p][0] = make_uint4(qs[0], qs[1], qs[2], qs[3]);
+          a_codes[p][1] = make_uint4(qs[4], qs[5], qs[6], qs[7]);
+        } else
+#endif
+        {
+          a_d[p] = live ? *reinterpret_cast<const std::uint16_t*>(blk) : 0U;
+          __builtin_memcpy(&a_codes[p][0], blk + 2, 16);
+          __builtin_memcpy(&a_codes[p][1], blk + 18, 16);
+        }
       }
     }
 #pragma unroll
@@ -2272,7 +2418,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   // the raw Q8 codes. Each SSM wave owns both of its 16-row output tiles.
   v16h own_a_lo[BK];
   v16h own_a_hi[BK];
-  const auto commit_stage = [&]() {
+  const auto commit_stage = [&]() GUFO_INLINE_LAMBDA {
 #pragma unroll
     for (int p = 0; p < kAPer; ++p) {
       const int idx = (p * 256) + tid;
@@ -2344,7 +2490,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   // omit whole 16-token subtiles in their final partial tile while retaining
   // the original WMMA order for every live output. One launch preserves
   // weight reuse between neighboring token tiles.
-  const auto accumulate = [&]<bool partial>() {
+  const auto accumulate = [&]<bool partial>() GUFO_INLINE_LAMBDA {
     fetch_stage(0);
     for (int kb0 = 0; kb0 < num_kb; kb0 += BK) {
       commit_stage();
@@ -2358,6 +2504,53 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
       __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
       for (int kb = 0; kb < BK; ++kb) {
+#if defined(GUFO_CUDA_NATIVE)
+        {
+          namespace nm = ::gufo::ext::wmma::cuda_native;
+          // ldmatrix: matrix q of the x4 is (rows 0-7 | 8-15) x chunk, so the
+          // four registers are exactly the mma's A operand (K16 = 2 chunks).
+          unsigned a_lo[kWaveRowTiles][4];
+          unsigned a_hi[kWaveRowTiles][4];
+          const int lrow = (lane_id & 7) + (((lane_id >> 3) & 1) * 8);
+          const int lch = lane_id >> 4;
+#pragma unroll
+          for (int i = 0; i < kWaveRowTiles; ++i) {
+            const int row = (((wave_row * kWaveRowTiles) + i) * 16) + lrow;
+            nm::Ldmatrix4(nm::SmemAddr(&s_a[kb][row][swizzle(row, lch)]),
+                          a_lo[i]);
+            nm::Ldmatrix4(nm::SmemAddr(&s_a[kb][row][swizzle(row, 2 + lch)]),
+                          a_hi[i]);
+          }
+#pragma unroll
+          for (int j = 0; j < kWaveTokTiles; ++j) {
+            if constexpr (partial) {
+              if (token_of(((wave_tok * kWaveTokTiles) + j) * 16) >= batch)
+                continue;
+            }
+            unsigned b[2][4];
+#pragma unroll
+            for (int nh = 0; nh < 2; ++nh) {
+              const int t = (((wave_tok * kWaveTokTiles) + j) * 16) +
+                            (nh * 8) + (lane_id & 7);
+              nm::Ldmatrix4(
+                  nm::SmemAddr(&s_b[kb][t][swizzle(t, lane_id >> 3)]), b[nh]);
+            }
+#pragma unroll
+            for (int i = 0; i < kWaveRowTiles; ++i) {
+              if constexpr (kBf16) {
+                nm::MmaK32<1>(acc[i][j], acc[i][j], a_lo[i], a_hi[i], b[0],
+                              b[1]);
+              } else if constexpr (kHalfWeights) {
+                nm::MmaK32<0>(acc[i][j], acc_high[i][j], a_lo[i], a_hi[i],
+                              b[0], b[1]);
+              } else {
+                nm::MmaK32<0>(acc[i][j], acc[i][j], a_lo[i], a_hi[i], b[0],
+                              b[1]);
+              }
+            }
+          }
+        }
+#else
         FragT a_lo[kWaveRowTiles];
         FragT a_hi[kWaveRowTiles];
         if constexpr (kRegisterWeights && kNative) {
@@ -2467,6 +2660,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
             }
           }
         }
+#endif  // GUFO_CUDA_NATIVE
       }
       __syncthreads();
     }
@@ -2488,6 +2682,15 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
         acc[i][j] += acc_high[i][j];
     }
   }
+#if defined(GUFO_CUDA_NATIVE)
+  // The K loop kept mma C layout; the epilogues below read gfx11's.
+#pragma unroll
+  for (int i = 0; i < kWaveRowTiles; ++i) {
+#pragma unroll
+    for (int j = 0; j < kWaveTokTiles; ++j)
+      acc[i][j] = ::gufo::ext::wmma::cuda_native::NativeToGfx11(acc[i][j]);
+  }
+#endif
 
   if constexpr (kAttention) {
     static_assert(BM == 256 && BN == 128 && WM == 8 && WN == 1);
@@ -2999,8 +3202,16 @@ bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
       hipLaunchKernelGGL((DenseF16GEMMKernel<kWideBM, kBN, 1, 4, 2, 2>), grid,
                          dim3(kThreads), 0, stream, w, x, out, batch, m, k);
     } else {
+#if defined(GUFO_CUDA_NATIVE)
+      // 128 x 128 blocks (64 x 32 per wave: 64 accumulator registers) fit two
+      // blocks per SM on NVIDIA, where the 256-row tile needs 255 registers.
+      const dim3 grid128(grid.x, static_cast<unsigned int>((m + 127) / 128));
+      hipLaunchKernelGGL((DenseF16GEMMKernel<128, kBN, 2, 2, 4>), grid128,
+                         dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+#else
       hipLaunchKernelGGL((DenseF16GEMMKernel<kWideBM, kBN, 1, 4, 2>), grid,
                          dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+#endif
     }
   } else {
     constexpr int kBN = 64;

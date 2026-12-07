@@ -544,7 +544,7 @@ __device__ __forceinline__ void GdnEpilogueRow(
   const float total = Materialize(WaveSum(ss));
   const float scale =
       rsqrtf(__builtin_fmaf(total, 1.0F / static_cast<float>(d), eps));
-  const auto normed = [&](std::uint32_t r) {
+  const auto normed = [&](std::uint32_t r) GUFO_INLINE_LAMBDA {
     return Materialize(Materialize(v[r] * scale) * nw[r]) * SigmoidF(zv[r]);
   };
   if (out_q8 == nullptr) {
@@ -741,7 +741,7 @@ __launch_bounds__(kGdnPrefillWaves * 32) __global__
   const int n_windows = (static_cast<int>(n_tokens) + kW - 1) / kW;
 
   // Row rr of this lane within the head.
-  const auto row_local = [&](int rr) {
+  const auto row_local = [&](int rr) GUFO_INLINE_LAMBDA {
     return wave * kRowsPerWave + rr * (32 / kLanesPerRow) + row_group;
   };
 
@@ -790,13 +790,13 @@ __launch_bounds__(kGdnPrefillWaves * 32) __global__
   Window r1;
   Window r2;
   // Past the last token the rows are clamped to it and never used.
-  const auto load_window = [&](int w, Window& r) {
+  const auto load_window = [&](int w, Window& r) GUFO_INLINE_LAMBDA {
     const auto t = static_cast<std::size_t>(min((w * kW) + load_token, last));
     r.x0 = *reinterpret_cast<const float4*>(src0 + t * channels);
     r.x1 = *reinterpret_cast<const float4*>(src1 + t * stride1);
     r.gate = gate_src[t * 2 * v_heads];
   };
-  const auto commit_window = [&](const Window& r, int lds, int zslot) {
+  const auto commit_window = [&](const Window& r, int lds, int zslot) GUFO_INLINE_LAMBDA {
     if (qk_wave) {
       const float4 q4 = r.x0;
       const float4 k4 = r.x1;
@@ -842,7 +842,7 @@ __launch_bounds__(kGdnPrefillWaves * 32) __global__
   for (int r = 0; r < kPerLane; ++r) {
     nw[r] = norm_w[r * 32 + lane];
   }
-  const auto epilogue = [&](int w, int zslot) {
+  const auto epilogue = [&](int w, int zslot) GUFO_INLINE_LAMBDA {
     const int t = (w * kW) + load_token;
     if (t >= static_cast<int>(n_tokens)) {
       return;
@@ -880,7 +880,7 @@ __launch_bounds__(kGdnPrefillWaves * 32) __global__
   lds_barrier();
   // Window w = 3m + k: `cur` held it (committed already) and takes window
   // w + 3; `next` holds window w + 1, committed after this window's tokens.
-  const auto window = [&](int w, int k, Window& cur, const Window& next) {
+  const auto window = [&](int w, int k, Window& cur, const Window& next) GUFO_INLINE_LAMBDA {
     if (w >= n_windows) {
       return;
     }
@@ -1732,7 +1732,7 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
     if (z_ready != nullptr &&
         hipStreamWaitEvent(stream, z_ready, 0) != hipSuccess)
       return false;
-    const auto launch = [&](auto kernel) {
+    const auto launch = [&](auto kernel) GUFO_INLINE_LAMBDA {
       hipLaunchKernelGGL(kernel, dim3(v_heads), dim3(kGdnPrefillWaves * 32), 0,
                          stream, conv_scratch, alpha_beta, a, dt, z, z_stride,
                          norm_w, state, out, out_q8, out_half, out_q8_1_rows,
@@ -1756,7 +1756,7 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                                  (n_tokens * k_heads + waves - 1) / waves +
                                  v_heads * (kGdnDim * kGdnLanes / kThreads) +
                                  (n_tokens * v_heads + waves - 1) / waves;
-    const auto launch = [&]<WeightType type, unsigned tokens>() {
+    const auto launch = [&]<WeightType type, unsigned tokens>() GUFO_INLINE_LAMBDA {
       hipLaunchKernelGGL(
           (GdnDecodeFusedKernel<type, tokens>),
           dim3(blocks + (tokens != 0 ? (2 * v_heads + waves - 1) / waves : 0)),
@@ -1766,7 +1766,7 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
           out_q8_1_rows, state_snapshots, conv_snapshots, n_tokens, k_heads,
           v_heads, eps, static_cast<GdnFusedState*>(fused_state), pending);
     };
-    const auto launch_type = [&]<WeightType type>() {
+    const auto launch_type = [&]<WeightType type>() GUFO_INLINE_LAMBDA {
       switch (n_tokens) {
         case 1:
           return launch.template operator()<type, 1>();

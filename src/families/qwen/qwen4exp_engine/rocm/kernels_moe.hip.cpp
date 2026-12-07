@@ -1516,7 +1516,7 @@ __global__ void SsmConv4StreamsKernel(
   const std::uint32_t col = c % 1024;
   const std::uint32_t t0 = blockIdx.y * kSsmConvTokensPerThread;
   const float4 taps = *reinterpret_cast<const float4*>(w + c * kSsmConvTaps);
-  const auto raw = [&](std::uint32_t gt) {
+  const auto raw = [&](std::uint32_t gt) GUFO_INLINE_LAMBDA {
     const std::uint8_t* stream =
         streams[static_cast<std::size_t>(gt / stream_tokens) * stream_stride +
                 slice];

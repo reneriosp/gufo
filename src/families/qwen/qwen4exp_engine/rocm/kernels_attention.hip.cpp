@@ -1192,7 +1192,13 @@ constexpr std::uint32_t kWmmaMemberShift = 28;
 /// versus 2,478 selected blocks against 512 per query).
 template<std::uint32_t kQueryRows, std::uint32_t kKeys, bool kPackHeads,
          std::uint32_t kQueryHeads>
-__launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
+#if defined(GUFO_CUDA_NATIVE)
+// Two blocks per SM at 128 registers spill on NVIDIA; one block with all 255 does not.
+__launch_bounds__(256, 1)
+#else
+__launch_bounds__(256, 2)
+#endif
+__global__ void WmmaCausalAttentionKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
     const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
     const std::uint32_t* __restrict__ mask, std::uint32_t mask_words,
@@ -1247,15 +1253,15 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   constexpr float attention_scale = 1.0F / 16.0F;
 
   // Row (row block rb, row r) -> (local query, query head, live).
-  const auto row_query = [&](std::uint32_t rb, std::uint32_t r) {
+  const auto row_query = [&](std::uint32_t rb, std::uint32_t r) GUFO_INLINE_LAMBDA {
     return kPackHeads ? query_start + (rb * 16 + r) / kWmmaGqa
                       : query_start + ((rb / kWmmaHeads) * 16) + r;
   };
-  const auto row_head = [&](std::uint32_t rb, std::uint32_t r) {
+  const auto row_head = [&](std::uint32_t rb, std::uint32_t r) GUFO_INLINE_LAMBDA {
     return kPackHeads ? first_query_head + (rb * 16 + r) % kWmmaGqa
                       : first_query_head + (rb % kWmmaHeads);
   };
-  const auto row_live = [&](std::uint32_t rb, std::uint32_t r) {
+  const auto row_live = [&](std::uint32_t rb, std::uint32_t r) GUFO_INLINE_LAMBDA {
     return row_query(rb, r) < n_tokens &&
            (!kPackHeads || rb * 16 + r < kQueryRows * kWmmaGqa);
   };
@@ -1285,6 +1291,39 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   const std::uint32_t s_rb = s_tile % kRowBlocks;
   const std::uint32_t s_kb = s_tile / kRowBlocks;
 
+#if defined(GUFO_CUDA_NATIVE)
+  // mma.m16n8k16 A operand of Q (rows g, g + 8; k 2t.. and 2t + 8..), see the
+  // scores() native branch. Lane = 4 g + t.
+  unsigned q_nat[kKStepsPerWave][4];
+  if (wave < 2 * kSTiles) {
+    const std::uint32_t g8 = (lane >> 2) & 7u;
+    const std::uint32_t t4 = lane & 3u;
+#pragma unroll
+    for (std::uint32_t rr = 0; rr < 2; ++rr) {
+      const std::uint32_t qrow = g8 + (8 * rr);
+      const bool live = row_live(s_rb, qrow);
+      const float* q_row =
+          q +
+          (static_cast<std::size_t>(live ? row_query(s_rb, qrow) : 0) *
+           kWmmaAttnWidth) +
+          (static_cast<std::size_t>(live ? row_head(s_rb, qrow) : 0) *
+           kHeadDim);
+#pragma unroll
+      for (std::uint32_t ks = 0; ks < kKStepsPerWave; ++ks) {
+        const std::uint32_t d0 = ((s_kh * kKStepsPerWave) + ks) * 16;
+#pragma unroll
+        for (std::uint32_t c = 0; c < 2; ++c) {
+          const float2 f = live ? *reinterpret_cast<const float2*>(
+                                      q_row + d0 + (2 * t4) + (8 * c))
+                                : make_float2(0.0F, 0.0F);
+          const __half2 h = __floats2half2_rn(f.x * attention_scale,
+                                              f.y * attention_scale);
+          q_nat[ks][(2 * c) + rr] = __builtin_bit_cast(std::uint32_t, h);
+        }
+      }
+    }
+  }
+#else
   v16h q_frag[kKStepsPerWave];
   if (wave < 2 * kSTiles) {
     const std::uint32_t local_query = row_query(s_rb, sub);
@@ -1307,6 +1346,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       }
     }
   }
+#endif  // GUFO_CUDA_NATIVE
 
   // This wave owns dim tiles `wave` and `wave + 8` for every row block.
   v8f o_acc[kRowBlocks][2] = {};
@@ -1351,7 +1391,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   const bool words_in_lds = word_count <= kListCapacity;
   const unsigned live_rows = min(kQueryRows, n_tokens - query_start);
   // Union word `w` once the always-visible tail and the live extent apply.
-  const auto clip_word = [&](unsigned w, unsigned bits) {
+  const auto clip_word = [&](unsigned w, unsigned bits) GUFO_INLINE_LAMBDA {
     if (w * 32 >= tail_block)
       bits = ~0u;
     else if ((w + 1) * 32 > tail_block)
@@ -1369,7 +1409,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     unsigned pass_first = 0;
     unsigned pass_words = 0;
     unsigned words_per_thread = 0;
-    const auto load_pass = [&](unsigned first_word) {
+    const auto load_pass = [&](unsigned first_word) GUFO_INLINE_LAMBDA {
       pass_first = first_word;
       pass_words = min(word_count - first_word, kWmmaPassWords);
       words_per_thread = (pass_words + 255) / 256;
@@ -1398,7 +1438,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       return count;
     };
     // Block-wide exclusive prefix of `count` in thread order, and the total.
-    const auto scan_counts = [&](unsigned count, unsigned* prefix) {
+    const auto scan_counts = [&](unsigned count, unsigned* prefix) GUFO_INLINE_LAMBDA {
       unsigned scan = count;
 #pragma unroll
       for (unsigned offset = 1; offset < 32; offset *= 2) {
@@ -1422,7 +1462,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     };
     // This thread's list entries of the loaded pass from `index` on; a
     // bounded emission drops the entries past the list capacity.
-    const auto emit_entries = [&](unsigned index, bool bounded) {
+    const auto emit_entries = [&](unsigned index, bool bounded) GUFO_INLINE_LAMBDA {
 #pragma unroll
       for (unsigned j = 0; j < 8; ++j) {
         const unsigned word = pass_first + tid * words_per_thread + j;
@@ -1440,7 +1480,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
         }
       }
     };
-    const auto store_words = [&] {
+    const auto store_words = [&] GUFO_INLINE_LAMBDA {
 #pragma unroll
       for (unsigned j = 0; j < 8; ++j) {
         const unsigned offset = tid * words_per_thread + j;
@@ -1480,7 +1520,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     __syncthreads();
   }
   // Word `w` of the non-compact union.
-  const auto union_word = [&](std::uint32_t w) -> std::uint32_t {
+  const auto union_word = [&](std::uint32_t w) GUFO_INLINE_LAMBDA -> std::uint32_t {
     if (words_in_lds)
       return union_words[w];
     unsigned bits = 0;
@@ -1493,7 +1533,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   };
   // First visible block at or after `b` (n_blocks when none). Uniform across
   // the block: every thread walks the same words.
-  const auto next_block = [&](std::uint32_t b) -> std::uint32_t {
+  const auto next_block = [&](std::uint32_t b) GUFO_INLINE_LAMBDA -> std::uint32_t {
     if (!sparse) {
       return b;
     }
@@ -1515,7 +1555,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   };
   // Gathers the next tile starting the search at block `b`; returns the
   // block to continue from.
-  const auto gather_tile = [&](std::uint32_t b, Tile& tile) {
+  const auto gather_tile = [&](std::uint32_t b, Tile& tile) GUFO_INLINE_LAMBDA {
     if constexpr (!sparse) {
       // The dense window's tiles are four consecutive blocks.
       tile.count = min(kBlocksPerTile, n_blocks - min(b, n_blocks));
@@ -1550,7 +1590,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     return b;
   };
   // Key position of tile row `r` (0..15), or context_end past the tile.
-  const auto tile_key = [&](const Tile& tile, std::uint32_t r) {
+  const auto tile_key = [&](const Tile& tile, std::uint32_t r) GUFO_INLINE_LAMBDA {
     if constexpr (!sparse) {
       const std::uint32_t blk = tile.block[0] + (r / ratio);
       return blk < n_blocks ? (blk * ratio) + (r % ratio) : context_end;
@@ -1577,7 +1617,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       v_cache + (static_cast<std::size_t>(kv_head) * kHeadDim) + v_slice;
   const auto* k_base = k_cache + (static_cast<std::size_t>(kv_head) * kHeadDim);
 
-  const auto load_v = [&](const Tile& tile, uint4* dst) {
+  const auto load_v = [&](const Tile& tile, uint4* dst) GUFO_INLINE_LAMBDA {
     const std::uint32_t key_position = tile_key(tile, v_key);
     const bool live = key_position < context_end;
     const auto* src =
@@ -1590,7 +1630,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     }
   };
   // Coalesced: a wave reads one key row's 512 contiguous bytes.
-  const auto load_k = [&](const Tile& tile, uint4* dst) {
+  const auto load_k = [&](const Tile& tile, uint4* dst) GUFO_INLINE_LAMBDA {
 #pragma unroll
     for (std::uint32_t n = 0; n < kKRegs; ++n) {
       const std::uint32_t idx = tid + (n * 256);
@@ -1606,7 +1646,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     }
   };
 
-  const auto stage_k = [&](const uint4* regs) {
+  const auto stage_k = [&](const uint4* regs) GUFO_INLINE_LAMBDA {
 #pragma unroll
     for (std::uint32_t n = 0; n < kKRegs; ++n) {
       const std::uint32_t idx = tid + (n * 256);
@@ -1616,7 +1656,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
           regs[n];
     }
   };
-  const auto stage_v = [&](const uint4* regs) {
+  const auto stage_v = [&](const uint4* regs) GUFO_INLINE_LAMBDA {
     // Neighbouring lanes hold neighbouring keys of the same dims. Swapping
     // one half with the partner lets each lane store a key pair of one dim
     // as a word: the even lane the even dim, the odd lane the odd dim.
@@ -1643,7 +1683,38 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
 
   // --- S = Q K^T of the tile in k_lds. Each half writes its own slot; the
   // reader sums them.
-  const auto scores = [&] {
+  const auto scores = [&] GUFO_INLINE_LAMBDA {
+#if defined(GUFO_CUDA_NATIVE)
+    if (wave < 2 * kSTiles) {
+      namespace nm = ::gufo::ext::wmma::cuda_native;
+      v8f s_acc = {};  // two n8 key halves, mma C layout
+      // ldmatrix.x4: (keys 0-7 | 8-15) x (dims d0.. | d0 + 8..): b[0..1] is
+      // the B operand of the first key half, b[2..3] of the second.
+      const std::uint32_t lane_key = (lane & 7u) + (8u * (lane >> 4));
+      const std::uint32_t lane_d8 = 8u * ((lane >> 3) & 1u);
+#pragma unroll
+      for (std::uint32_t ks = 0; ks < kKStepsPerWave; ++ks) {
+        const std::uint32_t d0 = ((s_kh * kKStepsPerWave) + ks) * 16;
+        unsigned b[4];
+        nm::Ldmatrix4(
+            nm::SmemAddr(&k_lds[(((s_kb * 16) + lane_key) * kWmmaKStride) +
+                                d0 + lane_d8]),
+            b);
+        nm::MmaHalf<0, 0>(s_acc, q_nat[ks], b[0], b[1]);
+        nm::MmaHalf<0, 4>(s_acc, q_nat[ks], b[2], b[3]);
+      }
+      const std::uint32_t g8 = (lane >> 2) & 7u;
+      const std::uint32_t t4 = lane & 3u;
+#pragma unroll
+      for (std::uint32_t nh = 0; nh < 2; ++nh) {
+#pragma unroll
+        for (std::uint32_t c = 0; c < 4; ++c) {
+          s_lds[s_kh][s_tile][g8 + (8 * (c >> 1))]
+               [(8 * nh) + (2 * t4) + (c & 1)] = s_acc[(4 * nh) + c];
+        }
+      }
+    }
+#else
     if (wave < 2 * kSTiles) {
       v8f s_acc = {};
 #pragma unroll
@@ -1664,11 +1735,12 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
         s_lds[s_kh][s_tile][AccRow(i, half_id)][sub] = s_acc[i];
       }
     }
+#endif  // GUFO_CUDA_NATIVE
   };
 
   // --- online softmax of the scores in s_lds: kSoftmaxLanes threads per
   // query row ---
-  const auto softmax = [&](const Tile& tile) {
+  const auto softmax = [&](const Tile& tile) GUFO_INLINE_LAMBDA {
     const std::uint32_t rg = tid / kSoftmaxLanes;
     if (rg < kRows) {
       const std::uint32_t seg = tid % kSoftmaxLanes;
@@ -1780,7 +1852,96 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   // --- rescale the running O by the tile's new maximum, then O += P V. A
   // lane touches only rows 2i + half_id, so the factors are read once per
   // row block.
-  const auto accumulate = [&](const Tile& tile) {
+#if defined(GUFO_CUDA_NATIVE)
+  // mma.sync version: o_acc stays in mma C layout (per 16-dim tile: two n8
+  // dim halves, c0/c1 = row g, c2/c3 = row g + 8, dims 8 nh + 2 t + {0, 1}) and
+  // is converted to gfx11's layout after the sweep.
+  const auto accumulate = [&](const Tile& tile) GUFO_INLINE_LAMBDA {
+    namespace nm = ::gufo::ext::wmma::cuda_native;
+    const std::uint32_t g8 = (lane >> 2) & 7u;
+    const std::uint32_t t4 = lane & 3u;
+#pragma unroll
+    for (std::uint32_t rb = 0; rb < kRowBlocks; ++rb) {
+      float scale[2];
+#pragma unroll
+      for (std::uint32_t rr = 0; rr < 2; ++rr) {
+        const std::uint32_t row = g8 + (8 * rr);
+        scale[rr] = row_scale[kVectorSoftmax ? (rb * 16) + AccPos(row)
+                                             : (rb * 16) + row];
+      }
+#pragma unroll
+      for (std::uint32_t t = 0; t < 2; ++t) {
+#pragma unroll
+        for (std::uint32_t nh = 0; nh < 2; ++nh)
+#pragma unroll
+          for (std::uint32_t c = 0; c < 4; ++c)
+            o_acc[rb][t][(4 * nh) + c] *= scale[c >> 1];
+      }
+    }
+    // Fragment roles: P (A operand) rows 0-15 x keys kb * 16.. from p_lds;
+    // V^T (B operand) dims x keys from v_lds, two n8 dim halves per x4.
+    const std::uint32_t a_row = (lane & 7u) + (8u * ((lane >> 3) & 1u));
+    const std::uint32_t a_col = 8u * (lane >> 4);
+    const std::uint32_t b_dim = (lane & 7u) + (8u * (lane >> 4));
+    const std::uint32_t b_key = 8u * ((lane >> 3) & 1u);
+#pragma unroll
+    for (std::uint32_t t = 0; t < 2; ++t) {
+      const std::uint32_t dim_tile = wave + (t * 8);
+      unsigned v_frag[kKeyBlocks][4];
+#pragma unroll
+      for (std::uint32_t kb = 0; kb < kKeyBlocks; ++kb) {
+        nm::Ldmatrix4(
+            nm::SmemAddr(&v_lds[(((dim_tile * 16) + b_dim) * kVtStride) +
+                                (kb * 16) + b_key]),
+            v_frag[kb]);
+      }
+#pragma unroll
+      for (std::uint32_t rb = 0; rb < kRowBlocks; ++rb) {
+#pragma unroll
+        for (std::uint32_t kb = 0; kb < kKeyBlocks; ++kb) {
+          unsigned p_frag[4];
+          nm::Ldmatrix4(
+              nm::SmemAddr(&p_lds[(rb * 16) + a_row][(kb * 16) + a_col]),
+              p_frag);
+          v8f next = o_acc[rb][t];
+          nm::MmaHalf<0, 0>(next, p_frag, v_frag[kb][0], v_frag[kb][1]);
+          nm::MmaHalf<0, 4>(next, p_frag, v_frag[kb][2], v_frag[kb][3]);
+          if constexpr (!kPackHeads) {
+            const std::uint32_t first_key = tile.block[0] * ratio;
+            // The last partial tile of each query accumulates over its
+            // visible keys only (see the gfx11 path below).
+            if (first_key + kKeys - 1 > start_pos + query_start) {
+#pragma unroll
+              for (std::uint32_t nh = 0; nh < 2; ++nh) {
+#pragma unroll
+                for (std::uint32_t c = 0; c < 4; ++c) {
+                  const std::uint32_t row = g8 + (8 * (c >> 1));
+                  const std::uint32_t dim =
+                      (dim_tile * 16) + (8 * nh) + (2 * t4) + (c & 1);
+                  const std::uint32_t absolute_query =
+                      start_pos + row_query(rb, row);
+                  if (absolute_query < first_key + kKeys - 1) {
+                    float acc = o_acc[rb][t][(4 * nh) + c];
+                    for (std::uint32_t key = 0;
+                         key < kKeys && first_key + key <= absolute_query;
+                         ++key) {
+                      acc = fmaf(__half2float(p_lds[(rb * 16) + row][key]),
+                                 __half2float(v_lds[dim * kVtStride + key]),
+                                 acc);
+                    }
+                    next[(4 * nh) + c] = acc;
+                  }
+                }
+              }
+            }
+          }
+          o_acc[rb][t] = next;
+        }
+      }
+    }
+  };
+#else
+  const auto accumulate = [&](const Tile& tile) GUFO_INLINE_LAMBDA {
 #pragma unroll
     for (std::uint32_t rb = 0; rb < kRowBlocks; ++rb) {
       float scale[8];
@@ -1853,6 +2014,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       }
     }
   };
+#endif  // GUFO_CUDA_NATIVE
 
   // Software-pipelined key sweep. Phase A of step j accumulates tile j's PV
   // while the score waves compute tile j + 1's S; phase B runs tile j + 1's
@@ -1921,6 +2083,14 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   if (tid < kRows * kSoftmaxLanes && tid % kSoftmaxLanes == 0)
     row_sum[tid / kSoftmaxLanes] = running_sum;
   SyncLds();
+#if defined(GUFO_CUDA_NATIVE)
+#pragma unroll
+  for (std::uint32_t rb = 0; rb < kRowBlocks; ++rb)
+#pragma unroll
+    for (std::uint32_t t = 0; t < 2; ++t)
+      o_acc[rb][t] =
+          ::gufo::ext::wmma::cuda_native::NativeToGfx11(o_acc[rb][t]);
+#endif
 
   // --- epilogue: normalize and apply the sigmoid output gate ---
 #pragma unroll

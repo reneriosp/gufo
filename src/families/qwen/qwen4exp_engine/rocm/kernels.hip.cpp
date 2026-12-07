@@ -1483,7 +1483,7 @@ bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
       (inject_w != nullptr && (gamma == nullptr || prior_out == nullptr))) {
     return false;
   }
-  const auto launch = [&]<std::uint32_t kMaxChunks>() {
+  const auto launch = [&]<std::uint32_t kMaxChunks>() GUFO_INLINE_LAMBDA {
     const auto combine =
         inject_w != nullptr
             ? HcCombineMoeF16Kernel<true, true, true, kMaxChunks>
@@ -1571,7 +1571,7 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
                   float* defer_w, float* inject_out, const float* inject_w) {
   // F16 prefill keeps the same reduction even for a one-token tail.
   if (streams == 4 && hidden % 128 == 0 && hidden <= kMaxKnownHidden) {
-    const auto launch = [&]<std::uint32_t kMaxChunks>() {
+    const auto launch = [&]<std::uint32_t kMaxChunks>() GUFO_INLINE_LAMBDA {
       if (inject_w != nullptr && defer_w != nullptr && gamma != nullptr) {
         // The inject partials may replace the logits this combine reads;
         // every thread reads them before its first barrier.

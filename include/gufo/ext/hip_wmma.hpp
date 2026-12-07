@@ -273,6 +273,133 @@ __device__ __forceinline__ Acc MmaInt8(const Int4& a, const Int4& b,
 }
 
 }  // namespace cuda_detail
+
+// ---------------------------------------------------------------------------
+// Native NVIDIA fragments (GUFO_CUDA_NATIVE). The engine's prefill kernels
+// feed mma.m16n8k16 / m16n8k32 directly from shared memory (ldmatrix) or from
+// registers laid out for the mma, and keep their accumulators in the mma's C
+// layout during the K loop: a 16 x 16 tile held in a v8f / float[8] is the
+// two n8 halves back to back (elements 0..3 = columns 0..7, 4..7 = columns
+// 8..15; within a half c0,c1 = row g, columns 2t, 2t+1 and c2,c3 = row g + 8
+// for lane = 4g + t). NativeToGfx11 converts a finished tile to the gfx11
+// layout the epilogues use (once per tile, not per K step).
+// The sum over k inside one mma is order-free, so operands may use any k
+// permutation as long as A and B agree; accumulation inside an mma is
+// hardware defined, so f16/bf16 results are not bit-identical to the
+// emulation (int8 results are). Define GUFO_CUDA_NATIVE_MMA=0 to disable.
+// ---------------------------------------------------------------------------
+#ifndef GUFO_CUDA_NATIVE_MMA
+#define GUFO_CUDA_NATIVE_MMA 1
+#endif
+#if GUFO_CUDA_NATIVE_MMA
+#define GUFO_CUDA_NATIVE 1
+namespace cuda_native {
+
+__device__ __forceinline__ unsigned SmemAddr(const void* p) {
+  return static_cast<unsigned>(__cvta_generic_to_shared(p));
+}
+
+/// Four 8x8 b16 matrices; lane l supplies the address of row (l & 7) of
+/// matrix (l >> 3); r[i] is this lane's fragment of matrix i.
+__device__ __forceinline__ void Ldmatrix4(unsigned addr, unsigned (&r)[4]) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(addr));
+}
+
+/// d (four floats at `base` of any float vector/array) += A(16x16) * B(16x8).
+template<int Kind, int Base, typename Acc>  // Kind 0 = f16, 1 = bf16
+__device__ __forceinline__ void MmaHalf(Acc& acc, const unsigned (&a)[4],
+                                        unsigned b0, unsigned b1) {
+  constexpr int base = Base;  // compile-time: the accumulators stay in registers
+  float r0 = acc[base], r1 = acc[base + 1], r2 = acc[base + 2],
+        r3 = acc[base + 3];
+  if constexpr (Kind == 0) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(r0), "+f"(r1), "+f"(r2), "+f"(r3)
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  } else {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(r0), "+f"(r1), "+f"(r2), "+f"(r3)
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  }
+  acc[base] = r0;
+  acc[base + 1] = r1;
+  acc[base + 2] = r2;
+  acc[base + 3] = r3;
+}
+
+/// One 16 x 16 tile over a K32 block: both n8 halves, K16 lo then hi. `b0` /
+/// `b1` are the ldmatrix results of tokens 0-7 / 8-15 (chunks 0..3 of the K32
+/// block); `c_hi` may be `c_lo` (one chain) or a separate accumulator.
+template<int Kind, typename AccLo, typename AccHi>
+__device__ __forceinline__ void MmaK32(AccLo& c_lo, AccHi& c_hi,
+                                       const unsigned (&a_lo)[4],
+                                       const unsigned (&a_hi)[4],
+                                       const unsigned (&b0)[4],
+                                       const unsigned (&b1)[4]) {
+  MmaHalf<Kind, 0>(c_lo, a_lo, b0[0], b0[1]);
+  MmaHalf<Kind, 0>(c_hi, a_hi, b0[2], b0[3]);
+  MmaHalf<Kind, 4>(c_lo, a_lo, b1[0], b1[1]);
+  MmaHalf<Kind, 4>(c_hi, a_hi, b1[2], b1[3]);
+}
+
+/// Exact int32 product of A(16x32) * B(32x8) (s8), no accumulation.
+__device__ __forceinline__ void MmaS8Product(int (&d)[4],
+                                             const unsigned (&a)[4],
+                                             unsigned b0, unsigned b1) {
+  int r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3)
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  d[0] = r0;
+  d[1] = r1;
+  d[2] = r2;
+  d[3] = r3;
+}
+
+/// A finished tile (two n8 halves of mma C registers) in the gfx11 layout.
+template<typename Acc>
+__device__ __forceinline__ Acc NativeToGfx11(const Acc& acc) {
+  unsigned d[2][4];
+#pragma unroll
+  for (int j = 0; j < 2; ++j)
+#pragma unroll
+    for (int e = 0; e < 4; ++e)
+      d[j][e] = __float_as_uint(acc[4 * j + e]);
+  unsigned out[8];
+  cuda_detail::ScatterD(d, out);
+  Acc result = acc;
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    result[i] = __uint_as_float(out[i]);
+  return result;
+}
+
+/// In-place form for plain float[8] accumulators.
+template<typename Acc>
+__device__ __forceinline__ void NativeToGfx11InPlace(Acc& acc) {
+  unsigned d[2][4];
+#pragma unroll
+  for (int j = 0; j < 2; ++j)
+#pragma unroll
+    for (int e = 0; e < 4; ++e)
+      d[j][e] = __float_as_uint(acc[4 * j + e]);
+  unsigned out[8];
+  cuda_detail::ScatterD(d, out);
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    acc[i] = __uint_as_float(out[i]);
+}
+
+}  // namespace cuda_native
+#endif  // GUFO_CUDA_NATIVE_MMA
 #endif  // GUFO_WMMA_CUDA
 
 #if defined(__GFX12__)

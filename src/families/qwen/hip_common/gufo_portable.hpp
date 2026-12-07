@@ -73,7 +73,11 @@ __device__ __forceinline__ void* GufoSharedBase(void* static_storage) {
   __shared__ __attribute__((aligned(16))) T name##_static_[(sizeof(T) * (N) <= GUFO_STATIC_SMEM_MAX) ? (N) : 1]; \
   T(&name)[N] = *reinterpret_cast<T(*)[N]>(GufoSharedBase<sizeof(T) * (N)>(name##_static_))
 #define GUFO_DYN_SMEM(bytes) ((bytes) > GUFO_STATIC_SMEM_MAX ? (bytes) : 0)
+// NVPTX does not inline the kernels' big stage lambdas, which forces everything they capture by
+// reference (the accumulators, the staging registers) into local memory: force it.
+#define GUFO_INLINE_LAMBDA __attribute__((always_inline))
 #else
+#define GUFO_INLINE_LAMBDA
 #define GUFO_SHARED_ARRAY(T, name, N) __shared__ __attribute__((aligned(16))) T name[N]
 #define GUFO_DYN_SMEM(bytes) 0
 #endif
