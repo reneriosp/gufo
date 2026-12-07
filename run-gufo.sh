@@ -2,7 +2,7 @@
 # run-gufo.sh - launcher for the Gufo text server (Qwen3.8 Flash-Next Q4_K_XL, MTP drafting) in a container.
 #
 # USAGE
-#   run-gufo.sh [--gpu igpu|r9700|cuda|LIST|both|split|expert] [--split layers|experts] [--npu|--no-npu] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
+#   run-gufo.sh [--gpu igpu|r9700|LIST|both] [--split experts|layers] [--npu|--no-npu] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
 #
 #   The old form `run-gufo.sh [--npu] [context] [sessions]` still works (the context default is unchanged; sessions now default to 3).
 #   Every setting is an environment variable with the default shown below; a variable that is unset is simply
@@ -60,19 +60,19 @@
 #           experts; default tools/expert-hot/qwen38-flash-next.txt: decode picks over 46 varied prompts, thinking on and off), EXPERT_DECODE_STATS=<file> (the server rewrites it
 #           with how often each expert was picked in decode passes: the same format, to use as EXPERT_HOT; its log
 #           line "[expert-split] ... hot experts took N% of decode picks" shows how well the hot sets fit the workload).
-#   --gpu LIST   (EXPERIMENTAL when it includes cuda) the GPUs to use, comma separated from igpu, r9700, cuda; the launcher picks their roles:
-#           Flash-Next: the main GPU that holds the model is the iGPU if listed, else the R9700; every other listed GPU holds copies of the hottest
-#           experts (igpu,cuda | igpu,r9700,cuda as a chain on disjoint hot sets | r9700,cuda without the iGPU, which is slow: the model streams from
-#           host RAM). igpu,r9700 is the expert split; --split layers asks for the layer split instead (not with cuda). The R9700 helper's hot sets
-#           are as for `expert` (EXPERT_COUNT, EXPERT_RESERVE_MIB, EXPERT_HOT, EXPERT_DECODE_STATS); EXPERT_CUDA_COUNT / EXPERT_CUDA_RESERVE_MIB
-#           (GUFO_EXPERT_CUDA_*) size the NVIDIA card's; EXPERT_FREE and GUFO_EXPERT_ADAPT are refused with a CUDA helper.
-#           Qwen4 (--model qwen4): r9700,cuda = the R9700 plus a CUDA layer stage: the R9700 holds the first and the last layers, the NVIDIA card a
-#           range in between (GUFO_CUDA_STAGE=auto|a:b: the largest range that fits the card, less GUFO_CUDA_STAGE_RESERVE_MIB; CUDA_STAGE_LAYERS=a:b
-#           picks it yourself, a >= 2, b < 40); container gufo-qwen4-r9700, port 8083. Single value, one server: --gpu igpu, --gpu r9700.
-#           For the NVIDIA card the launcher passes the /dev/nvidia* nodes, a read-only bind of the host's libcuda (LIBCUDA=<file> overrides the
-#           lookup), GUFO_CUDA_DEVICE=<PCI address from nvidia-smi> (CUDA_PCI=<address> picks the card) and CUDA_DEVICE_ORDER=PCI_BUS_ID, and refuses
-#           when nvidia-smi or the card is missing or it has under 4 GiB free. The plugin libgufo_cuda.so must sit next to the gufo binary (a
-#           GUFO_ENABLE_CUDA=ON build puts it there). See docs/internal/cuda-backend-plan.md.
+#   --gpu LIST --split experts|layers   (EXPERIMENTAL when it includes cuda) several GPUs, comma separated from igpu, r9700, cuda; --split is required:
+#           --split experts   Flash-Next: the iGPU (else the R9700) runs the whole model; every other listed GPU holds copies of the hottest experts:
+#                             igpu,r9700 (= the old `expert`) | igpu,cuda | igpu,r9700,cuda (a chain on disjoint hot sets) | r9700,cuda (no iGPU: slow,
+#                             the model streams from host RAM). Hot sets: EXPERT_COUNT, EXPERT_RESERVE_MIB, EXPERT_HOT, EXPERT_DECODE_STATS for the R9700;
+#                             EXPERT_CUDA_COUNT / EXPERT_CUDA_RESERVE_MIB (GUFO_EXPERT_CUDA_*) for the NVIDIA card; EXPERT_FREE and GUFO_EXPERT_ADAPT are
+#                             refused with a CUDA helper.
+#           --split layers    each GPU runs different layers: Flash-Next igpu,r9700 (= the old `split`); Qwen4 (--model qwen4) r9700,cuda = the R9700 holds the
+#                             first and the last layers, the NVIDIA card a range in between (GUFO_CUDA_STAGE=auto|a:b: the largest range that fits the card,
+#                             less GUFO_CUDA_STAGE_RESERVE_MIB; CUDA_STAGE_LAYERS=a:b picks it yourself, a >= 2, b < 40); container gufo-qwen4-r9700, port 8083.
+#           A single GPU needs no --split: --gpu igpu, --gpu r9700. For the NVIDIA card the launcher passes the /dev/nvidia* nodes, a read-only bind of the
+#           host's libcuda (LIBCUDA=<file> overrides the lookup), GUFO_CUDA_DEVICE=<PCI address from nvidia-smi> (CUDA_PCI=<address> picks the card) and
+#           CUDA_DEVICE_ORDER=PCI_BUS_ID, and refuses when nvidia-smi or the card is missing or it has under 4 GiB free. The plugin libgufo_cuda.so must sit
+#           next to the gufo binary (a GUFO_ENABLE_CUDA=ON build puts it there). See docs/internal/cuda-backend-plan.md.
 #   DRY_RUN=1 (any mode) prints the final `podman run` command, one argument per line, and exits without running anything.
 #   The HIP device of each card is looked up by its KFD gfx_target_version (gfx1151 = 110501, gfx1201 = 120001),
 #   never by position, because adding a card renumbers the others.
@@ -257,42 +257,46 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-# --gpu takes ONE GPU or a LIST of the GPUs to use (comma separated: igpu, r9700, cuda); the launcher picks the roles:
-#   Flash-Next   main GPU = the iGPU if listed, else the R9700; the other listed GPUs hold copies of the hottest experts (the expert split);
-#                igpu,r9700 is the expert split unless --split layers asks for the layer split
-#   Qwen4        r9700,cuda = the R9700 plus a CUDA layer stage on the NVIDIA card (the model does not use the iGPU)
-# The old single values (igpu, r9700, both, split, expert) keep their meaning. CUDA_MODE is the internal result (exported so the re-run
-# as RUN_AS keeps it; that re-run passes the already resolved GPU).
+# --gpu takes ONE GPU or a LIST of the GPUs to use (comma separated: igpu, r9700, cuda). With two or more GPUs, --split says how they share the model:
+#   --split experts   one GPU (the iGPU if listed, else the R9700) runs the whole model, the others hold copies of the hottest experts   (Flash-Next)
+#   --split layers    each GPU runs different layers: igpu,r9700 = first layers on the iGPU, the last on the R9700 (Flash-Next);
+#                     r9700,cuda = the R9700 plus a CUDA layer stage in the middle (Qwen4)
+# The old single values (igpu, r9700, both, split, expert) keep their meaning (split = igpu,r9700 --split layers; expert = igpu,r9700 --split experts).
+# CUDA_MODE is the internal result (exported so the re-run as RUN_AS keeps it; that re-run passes the already resolved GPU).
 CUDA_MODE=${CUDA_MODE:-}
 SPLIT_KIND=${SPLIT_KIND:-}
-case "$SPLIT_KIND" in ''|layers|experts) ;; *) echo "bad --split: '$SPLIT_KIND' (layers or experts)" >&2; exit 2 ;; esac
+case "$SPLIT_KIND" in ''|layers|experts) ;; *) echo "bad --split: '$SPLIT_KIND' (experts or layers)" >&2; exit 2 ;; esac
 case "$GPU" in
   *,*|cuda)
-    g_igpu=0; g_r9700=0; g_cuda=0
+    g_igpu=0; g_r9700=0; g_cuda=0; g_n=0
     for g in $(printf '%s' "$GPU" | tr ',' ' '); do
       case "$g" in
         igpu) [ $g_igpu = 1 ] && { echo "--gpu: igpu listed twice" >&2; exit 2; }; g_igpu=1 ;;
         r9700) [ $g_r9700 = 1 ] && { echo "--gpu: r9700 listed twice" >&2; exit 2; }; g_r9700=1 ;;
         cuda) [ $g_cuda = 1 ] && { echo "--gpu: cuda listed twice" >&2; exit 2; }; g_cuda=1 ;;
-        *) echo "bad --gpu entry: '$g' (igpu, r9700 or cuda; modes both, split and expert are single values)" >&2; exit 2 ;;
+        *) echo "bad --gpu entry: '$g' (igpu, r9700 or cuda; both, split and expert are single legacy values)" >&2; exit 2 ;;
       esac
+      g_n=$((g_n + 1))
     done
+    [ $g_n -lt 2 ] && { echo "--gpu cuda: the NVIDIA card needs another GPU that holds (part of) the model: --gpu igpu,cuda --split experts (Flash-Next) or --model qwen4 --gpu r9700,cuda --split layers" >&2; exit 2; }
+    [ -z "$SPLIT_KIND" ] && { echo "--gpu $GPU: say how the GPUs share the model: --split experts or --split layers" >&2; exit 2; }
     if [ "${MODEL_FAMILY:-}" = qwen4 ]; then
-      if [ $g_igpu = 0 ] && [ $g_r9700 = 1 ] && [ $g_cuda = 1 ]; then GPU=r9700; CUDA_MODE=r9700+cuda     # CUDA layer stage next to the R9700
-      else echo "--gpu $GPU with --model qwen4: use r9700 or r9700,cuda (the CUDA card takes a layer stage; the iGPU is not used by Qwen4)" >&2; exit 2; fi
+      if [ $g_igpu = 0 ] && [ $g_r9700 = 1 ] && [ $g_cuda = 1 ] && [ "$SPLIT_KIND" = layers ]; then GPU=r9700; CUDA_MODE=r9700+cuda    # CUDA layer stage next to the R9700
+      else echo "--model qwen4 supports only --gpu r9700,cuda --split layers for several GPUs (a CUDA layer stage; the iGPU and expert helpers are not used by Qwen4)" >&2; exit 2; fi
+    elif [ "$SPLIT_KIND" = layers ]; then
+      if [ $g_igpu = 1 ] && [ $g_r9700 = 1 ] && [ $g_cuda = 0 ]; then GPU=split
+      else echo "--split layers for Flash-Next is --gpu igpu,r9700 (the CUDA layer stage is for --model qwen4)" >&2; exit 2; fi
     else
-      [ $g_igpu = 0 ] && [ $g_r9700 = 0 ] && { echo "--gpu cuda: the NVIDIA card needs a main GPU that holds the model: add igpu (Flash-Next, 104 GiB) or r9700" >&2; exit 2; }
+      [ $g_cuda = 0 ] && [ $g_igpu = 1 ] && [ $g_r9700 = 1 ] && GPU=expert
       if [ $g_cuda = 1 ]; then
-        [ "$SPLIT_KIND" = layers ] && { echo "--split layers is not supported with the CUDA card for Flash-Next (the NVIDIA card holds experts)" >&2; exit 2; }
         if [ $g_igpu = 1 ] && [ $g_r9700 = 1 ]; then GPU=expert; CUDA_MODE=expert+cuda      # iGPU + R9700 experts + CUDA experts, a chain
         elif [ $g_igpu = 1 ]; then GPU=igpu; CUDA_MODE=expert-cuda                           # iGPU + CUDA experts
         else GPU=r9700; CUDA_MODE=expert-cuda; fi                                            # R9700 holds the model, CUDA experts (no iGPU)
-      else
-        if [ "$SPLIT_KIND" = layers ]; then GPU=split; else GPU=expert; fi                   # iGPU + R9700
       fi
     fi ;;
+  *) [ -n "$SPLIT_KIND" ] && case "$GPU" in igpu|r9700|both) { echo "--split needs two or more GPUs in --gpu (e.g. --gpu igpu,r9700 --split experts)" >&2; exit 2; } ;; esac ;;
 esac
-case "$GPU" in igpu|r9700|both|split|expert) ;; *) echo "bad --gpu: '$GPU' (igpu, r9700, cuda, a comma list of them, or the modes both, split, expert)" >&2; exit 2 ;; esac
+case "$GPU" in igpu|r9700|both|split|expert) ;; *) echo "bad --gpu: '$GPU' (igpu, r9700, cuda, a comma list of them with --split, or the legacy modes both, split, expert)" >&2; exit 2 ;; esac
 export CUDA_MODE
 case "$CUDA_MODE" in expert-cuda|expert+cuda) [ "${MODEL_FAMILY:-}" = qwen4 ] && { echo "NVIDIA GPU ($CUDA_MODE): the CUDA expert helper is for Flash-Next only (Qwen4 uses r9700,cuda = a layer stage)" >&2; exit 2; } ;; esac
 [ "$CUDA_MODE" = expert+cuda ] && [ -n "${EXPERT_FREE:-}" ] && [ "$EXPERT_FREE" != 0 ] && { echo "--gpu igpu,r9700,cuda: EXPERT_FREE is not supported with two helpers" >&2; exit 2; }
@@ -637,6 +641,11 @@ if [ -n "$CUDA_MODE" ]; then
     [ "${MODEL_FAMILY:-}" = qwen4 ] || { echo "--gpu r9700,cuda: with Qwen4 this is the CUDA layer stage; use --model qwen4" >&2; exit 2; }
     set -- "$@" -e "GUFO_CUDA_STAGE=${CUDA_STAGE_LAYERS:-auto}"
     [ -n "${CUDA_STAGE_RESERVE_MIB:-}" ] && set -- "$@" -e "GUFO_CUDA_STAGE_RESERVE_MIB=$CUDA_STAGE_RESERVE_MIB"
+    # Prefill through the stage: CUDA_STAGE_WIDE_ROWS = widest chunk of one wide call (default 1024, 0 = the 8-row route only; the
+    # plugin's scratch grows ~0.27 MiB per row), CUDA_STAGE_PART_ROWS = rows of one part of a chunk pipelined across front,
+    # stage and back (default 1024, 0 = no pipelining).
+    [ -n "${CUDA_STAGE_WIDE_ROWS:-}" ] && set -- "$@" -e "GUFO_CUDA_STAGE_WIDE_ROWS=$CUDA_STAGE_WIDE_ROWS"
+    [ -n "${CUDA_STAGE_PART_ROWS:-}" ] && set -- "$@" -e "GUFO_CUDA_STAGE_PART_ROWS=$CUDA_STAGE_PART_ROWS"
   fi
 fi
 if [ $DETACH = 1 ]; then set -- "$@" -d; else set -- "$@" --rm; fi
