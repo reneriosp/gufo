@@ -313,3 +313,5 @@ Flash-Next, 32k, 1 session, no NPU. iGPU memory without freeing: 83 GiB.
 | R9700 | 54 | 84 / 54 / 119 / 70 | 1690-1850 (not freed: 1680-1840) |
 | R9700 + 5070 Ti | 40 | 78 / 55 / 118 / 73 | 1300-1470 (not freed: 1620-1830) |
 Long-prompt answers correct in all. Not tested with EXPERT_FREE: NPU, paged KV/preemption under load, several sessions, long contexts, vision, soak.
+
+Freed-mode prefill, helper input by DMA instead of kernel loads of host memory (`GUFO_CUDA_HELPER_DMA=0` = old) [measured, iGPU + 5070 Ti, A/B/A/B]: 17-22k prompts 1336-1496 -> 1468-1573 tok/s (about +8%; not freed: 1660-1850). Answers and golden text identical.

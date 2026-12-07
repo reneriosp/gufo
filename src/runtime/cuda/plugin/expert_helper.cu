@@ -156,6 +156,18 @@ __global__ void LoadWideKernel(const void* mailbox, const int32_t* map, const ui
   }
 }
 
+// After the DMA copies of the mailbox: the same mapping as LoadWideKernel, in place on the card.
+__global__ void MapWideKernel(const int32_t* map, const uint32_t* fault, int32_t* ids, float* weights, uint32_t count,
+                              uint32_t experts) {
+  const bool ok = __hip_atomic_load(fault, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) == 0;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+    const int32_t e = ids[i];
+    const int32_t local = ok && e >= 0 && static_cast<uint32_t>(e) < experts ? map[e] : -1;
+    ids[i] = local;
+    if (local < 0) weights[i] = 0.0F;
+  }
+}
+
 __global__ void AnswerKernel(uint32_t* answers) {
   __threadfence_system();
   AddRelease(answers);
@@ -437,8 +449,26 @@ gufo_cuda_status gufo_cuda_expert_helper::LaunchWide(uint32_t l, uint32_t n) {
   WaitRequestKernel<<<1, 1, 0, stream>>>(requests, answers, fault, l, timeout_ticks);
   const uint32_t blocks = static_cast<uint32_t>(
       std::min<size_t>(1024, std::max<size_t>(1, (size_t{n} * hidden / 8 + kThreads - 1) / kThreads)));
-  LoadWideKernel<<<blocks, kThreads, 0, stream>>>(wide_in, map_dev + size_t{l} * experts, fault, wx, wids, ww, n, hidden,
-                                                  used, experts);
+  // Rows and routing by the copy engine (kernel loads of host memory are slow over PCIe); GUFO_CUDA_HELPER_DMA=0 is the
+  // kernel-load path.
+  static const bool dma = [] {
+    const char* v = std::getenv("GUFO_CUDA_HELPER_DMA");
+    return v == nullptr || std::atoi(v) != 0;
+  }();
+  if (dma) {
+    const char* h = static_cast<const char*>(wide_host);
+    const size_t x_bytes = size_t{n} * hidden * 2;
+    const size_t slot_bytes = size_t{n} * used * 4;
+    if ((e = cudaMemcpyAsync(wx, h, x_bytes, cudaMemcpyHostToDevice, stream)) != cudaSuccess ||
+        (e = cudaMemcpyAsync(wids, h + x_bytes, slot_bytes, cudaMemcpyHostToDevice, stream)) != cudaSuccess ||
+        (e = cudaMemcpyAsync(ww, h + x_bytes + slot_bytes, slot_bytes, cudaMemcpyHostToDevice, stream)) != cudaSuccess)
+      return FailCuda(e, "wide input copy");
+    MapWideKernel<<<(n * used + kThreads - 1) / kThreads, kThreads, 0, stream>>>(map_dev + size_t{l} * experts, fault, wids, ww,
+                                                                                 n * used, experts);
+  } else {
+    LoadWideKernel<<<blocks, kThreads, 0, stream>>>(wide_in, map_dev + size_t{l} * experts, fault, wx, wids, ww, n, hidden,
+                                                    used, experts);
+  }
   if (n_tiles != 0) {
     if ((e = cudaMemsetAsync(wcounts, 0, size_t{hot} * 4, stream)) != cudaSuccess) return FailCuda(e, "wide counts clear");
     rk::ExpertCounts(wids, wcounts, n, hot, used, stream);
