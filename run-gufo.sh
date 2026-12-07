@@ -2,8 +2,10 @@
 # run-gufo.sh - launcher for the Gufo text server (Qwen3.8 Flash-Next Q4_K_XL, MTP drafting) in a container.
 #
 # USAGE
-#   run-gufo.sh [--gpu igpu|r9700|LIST|both] [--split experts|layers] [--npu|--no-npu] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
+#   run-gufo.sh [--gpu igpu|r9700|LIST|both] [--split experts|layers] [--npu|--no-npu] [--kv-bits 8|16] [--detach] [--stop] [--help] [PROFILE] [CONTEXT [SESSIONS]]
 #
+#   --kv-bits 8 (or KV_BITS=8) keeps the K/V cache in 8-bit FP8 E4M3 instead of 16-bit: half the memory and half the
+#   bytes attention reads, at some loss of precision. Not with the NPU, a CUDA layer stage or YaRN scaling.
 #   The old form `run-gufo.sh [--npu] [context] [sessions]` still works (the context default is unchanged; sessions now default to 3).
 #   Every setting is an environment variable with the default shown below; a variable that is unset is simply
 #   not passed, so the server's own default applies. 
@@ -246,6 +248,8 @@ while [ $# -gt 0 ]; do
     --stop) STOP=1 ;;
     --npu) NPU=1 ;;
     --no-npu) NPU=0 ;;
+    --kv-bits) shift; KV_BITS=${1:-} ;;
+    --kv-bits=*) KV_BITS=${1#--kv-bits=} ;;
     -h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     plain|paged|preempt|preempt-partial) PROFILE=$1 ;;
     [0-9]*) NUMS=$((NUMS + 1))
@@ -265,6 +269,7 @@ done
 # CUDA_MODE is the internal result (exported so the re-run as RUN_AS keeps it; that re-run passes the already resolved GPU).
 CUDA_MODE=${CUDA_MODE:-}
 SPLIT_KIND=${SPLIT_KIND:-}
+case "${KV_BITS:-16}" in 8|16) ;; *) echo "bad --kv-bits: '$KV_BITS' (8 or 16)" >&2; exit 2 ;; esac
 case "$SPLIT_KIND" in ''|layers|experts) ;; *) echo "bad --split: '$SPLIT_KIND' (experts or layers)" >&2; exit 2 ;; esac
 case "$GPU" in
   *,*|cuda)
@@ -647,6 +652,7 @@ if [ -n "$CUDA_MODE" ]; then
   fi
 fi
 if [ $DETACH = 1 ]; then set -- "$@" -d; else set -- "$@" --rm; fi
+[ "${KV_BITS:-16}" = 8 ] && set -- "$@" -e GUFO_KV_BITS=8
 for v in GUFO_STATE_HOST_MIB GUFO_STATE_DEVICE_RESERVE_MIB; do eval "x=\${$v:-}"; [ -n "$x" ] && set -- "$@" -e "$v=$x"; done
 [ -n "${CACHE_DISK_BACKING_MIB:-}" ] && set -- "$@" -e "GUFO_CACHE_DISK_BACKING_MIB=$CACHE_DISK_BACKING_MIB"
 [ -n "${PREFILL_LAYER_GROUPS:-}" ] && set -- "$@" -e "GUFO_PREFILL_LAYER_GROUPS=$PREFILL_LAYER_GROUPS"

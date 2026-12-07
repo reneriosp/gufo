@@ -2,6 +2,7 @@
 #define GUFO_CORE_HIP_MANAGED_ALLOC_HPP_
 
 #if defined(ENGINE_ENABLE_HIP)
+#include <cstdio>
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
@@ -132,8 +133,17 @@ private:
       return Placement::kManaged;
     // A discrete card whose engine registered its working set keeps exactly that much free; everything else keeps the
     // flat reserve.
-    if (const std::uint64_t planned = PlannedWorkingSet(); planned != 0 && CurrentDeviceIsDiscrete())
-      return ChooseWeightPlacement(free_bytes, total_weight_bytes, planned);
+    if (const std::uint64_t planned = PlannedWorkingSet(); planned != 0 && CurrentDeviceIsDiscrete()) {
+      const PlannedPlacement chosen =
+          ChoosePlannedWeightPlacement(free_bytes, total_weight_bytes, planned, PlannedWithoutKv());
+      if (chosen.placement == Placement::kMalloc && chosen.reserve != planned)
+        std::fprintf(stderr,
+                     "[mem-plan] the %.1f MiB working set does not fit beside %.1f MiB of weights: keeping %.1f MiB "
+                     "(everything but K/V) free; K/V takes the rest of the card, then host memory\n",
+                     static_cast<double>(planned) / (1 << 20), static_cast<double>(total_weight_bytes) / (1 << 20),
+                     static_cast<double>(chosen.reserve) / (1 << 20));
+      return chosen.placement;
+    }
     return ChooseWeightPlacement(free_bytes, total_weight_bytes);
   }
 

@@ -1,4 +1,5 @@
 #include <gufo/ext/platform/tuning.hpp>
+#include "src/families/qwen/qwen4exp_engine/rocm/kv_format.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/cuda_stage.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
@@ -2350,7 +2351,7 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
     return 0;
   }
   const std::uint64_t kv_bytes =
-      std::uint64_t{h.position} * h.kv_row * sizeof(__half);
+      std::uint64_t{h.position} * h.kv_row * KvElementBytes();
   const std::uint64_t index_row_bytes =
       std::uint64_t{h.indexer_head_dim} * sizeof(float);
   const std::uint32_t index_begin = h.blocks * h.compress_ratio;
@@ -2361,9 +2362,9 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
     if (((il + 1) % h.full_attention_interval) == 0) {
       const auto* at = attention(il);
       if (!region(at != nullptr ? at->k_cache : nullptr, kv_bytes, "K cache",
-                  std::uint64_t{h.kv_row} * sizeof(__half)) ||
+                  std::uint64_t{h.kv_row} * KvElementBytes()) ||
           !region(at != nullptr ? at->v_cache : nullptr, kv_bytes, "V cache",
-                  std::uint64_t{h.kv_row} * sizeof(__half))) {
+                  std::uint64_t{h.kv_row} * KvElementBytes())) {
         return 0;
       }
       // Serialize only unpooled rows, in chronological order. The physical
@@ -2411,12 +2412,12 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
             std::uint64_t{h.indexer_head_dim} * sizeof(__half), true, true))
       return 0;
     const std::uint64_t mtp_kv_bytes =
-        std::uint64_t{h.mtp_position} * h.kv_row * sizeof(__half);
+        std::uint64_t{h.mtp_position} * h.kv_row * KvElementBytes();
     if (!region(mtp != nullptr ? mtp->k_cache : nullptr, mtp_kv_bytes,
-                "draft K cache", std::uint64_t{h.kv_row} * sizeof(__half),
+                "draft K cache", std::uint64_t{h.kv_row} * KvElementBytes(),
                 true) ||
         !region(mtp != nullptr ? mtp->v_cache : nullptr, mtp_kv_bytes,
-                "draft V cache", std::uint64_t{h.kv_row} * sizeof(__half),
+                "draft V cache", std::uint64_t{h.kv_row} * KvElementBytes(),
                 true) ||
         !region(
             mtp != nullptr ? mtp->h : nullptr,

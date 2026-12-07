@@ -9,6 +9,7 @@
 #include "src/runtime/hip/address_space.hpp"
 #include "src/runtime/hip/state_page_pool.hpp"
 #include "src/runtime/hip/state_shared_page.hpp"
+#include "src/runtime/hip/working_set.hpp"
 #include "src/runtime/mem/ledger.hpp"
 #include "src/runtime/mem/remap_barrier.hpp"
 
@@ -68,7 +69,8 @@ bool DemandMapped() {
 
 std::shared_ptr<Region> Region::Create(
     const RegionShape& shape, std::string* error,
-    const std::shared_ptr<StateAccount>& account, std::size_t tokens_per_row) {
+    const std::shared_ptr<StateAccount>& account, std::size_t tokens_per_row,
+    bool keep_on_device) {
   std::shared_ptr<Region> region(new Region());
   region->shape_ = shape;
   if (!CheckedShape(shape, &region->stride_, &region->bytes_)) {
@@ -132,24 +134,34 @@ std::shared_ptr<Region> Region::Create(
   // No virtual memory management, or no address range: the whole buffer,
   // zeroed like the demand-mapped pages and the buffers regions replace.
   void* data = nullptr;
-  // GUFO_STATE_HOST_MIB: a large buffer that would leave the device less than
-  // GUFO_STATE_DEVICE_RESERVE_MIB free goes to pinned host memory instead.
-  if (std::getenv("GUFO_STATE_HOST_MIB") != nullptr &&
+  // GUFO_STATE_HOST_MIB: K/V that does not fit the card goes to pinned host memory. A buffer that is read in full every
+  // pass (keep_on_device: the indexer's block keys) stays on the card; only a refused allocation moves it. For K/V the
+  // card keeps free what the engine's plan says is still to come (working_set.hpp). An engine without a plan keeps
+  // 2048 MiB. GUFO_STATE_DEVICE_RESERVE_MIB overrides either.
+  const bool may_spill = std::getenv("GUFO_STATE_HOST_MIB") != nullptr;
+  if (may_spill && !keep_on_device &&
       region->bytes_ >= (std::size_t{16} << 20)) {
-    const char* const v = std::getenv("GUFO_STATE_DEVICE_RESERVE_MIB");
-    const std::size_t reserve =
-        (v != nullptr ? std::strtoull(v, nullptr, 10) : 2048) << 20;
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
-    region->host_ =
-        hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess &&
-        free_bytes < region->bytes_ + reserve;
+    if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
+      std::uint64_t reserve = std::uint64_t{2048} << 20;
+      if (const char* const v = std::getenv("GUFO_STATE_DEVICE_RESERVE_MIB"))
+        reserve = std::strtoull(v, nullptr, 10) << 20;
+      else if (hip::FreeAfterWeights() != 0)
+        reserve = hip::PendingNonKvBytes(hip::PlannedWithoutKv(), hip::FreeAfterWeights(), free_bytes,
+                                         hip::KvOnCardBytes());
+      region->host_ = free_bytes < region->bytes_ + reserve;
+    }
   }
-  const hipError_t allocated =
-      region->host_
-          ? hipHostMalloc(&data, region->bytes_,
-                          hipHostMallocMapped | hipHostMallocNonCoherent)
-          : hipMalloc(&data, region->bytes_);
+  hipError_t allocated = hipErrorOutOfMemory;
+  if (!region->host_)
+    allocated = hipMalloc(&data, region->bytes_);
+  if (!region->host_ && allocated != hipSuccess && may_spill) {
+    (void)hipGetLastError();
+    region->host_ = true;
+  }
+  if (region->host_)
+    allocated = hipHostMalloc(&data, region->bytes_, hipHostMallocMapped | hipHostMallocNonCoherent);
   if (allocated != hipSuccess) {
     (void)hipGetLastError();
     SetError(error, "state region allocation failed");
@@ -166,6 +178,10 @@ std::shared_ptr<Region> Region::Create(
     SetError(error, "state region clear failed");
     return nullptr;
   }
+  if (may_spill && !keep_on_device && !region->host_) {
+    region->kv_on_card_ = true;
+    hip::AddKvOnCard(region->bytes_);
+  }
   region->base_ = static_cast<std::uint8_t*>(data);
   region->requested_rows_ = shape.rows;
   region->backed_rows_.store(shape.rows, std::memory_order_release);
@@ -177,6 +193,8 @@ Region::~Region() {
   if (base_ == nullptr)
     return;
   if (!pool_) {
+    if (kv_on_card_)
+      hip::RemoveKvOnCard(bytes_);
     (void)(host_ ? hipFreeHost(base_) : hipFree(base_));
     return;
   }

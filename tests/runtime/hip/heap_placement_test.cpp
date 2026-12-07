@@ -98,5 +98,33 @@ int main() {
     Expect(gufo::hip::DiscreteFallbackBytes() == 4096, "fallbacks are counted");
   }
 
+  // R9700, Qwen4: 500k context makes the computed set too large to sit beside
+  // the weights; they must not move to host memory for that.
+  {
+    using gufo::hip::ChoosePlannedWeightPlacement;
+    constexpr std::uint64_t kFree = 31 * kGiB;
+    constexpr std::uint64_t kWeights = 26 * kGiB;
+    const auto small = ChoosePlannedWeightPlacement(kFree, kWeights, 4 * kGiB, 3 * kGiB);
+    Expect(small.placement == Placement::kMalloc && small.reserve == 4 * kGiB, "a set that fits is kept");
+    const auto large = ChoosePlannedWeightPlacement(kFree, kWeights, 14 * kGiB, 4 * kGiB);
+    Expect(large.placement == Placement::kMalloc && large.reserve == 4 * kGiB, "only the part without K/V is kept free");
+    const auto none = ChoosePlannedWeightPlacement(kFree, 30 * kGiB, 14 * kGiB, 4 * kGiB);
+    Expect(none.placement == Placement::kManaged, "weights that do not fit at all are managed");
+    gufo::hip::WorkingSetTerms t;
+    t.sessions = 2;
+    t.session_kv_bytes = 700;
+    t.scratch_bytes = 10;
+    t.rollback_bytes = 5;
+    Expect(gufo::hip::WorkingSetWithoutKvBytes(t) == 20, "the set without K/V");
+  }
+
+  // What K/V must leave free: the set without K/V, less what has been taken for it already.
+  {
+    using gufo::hip::PendingNonKvBytes;
+    Expect(PendingNonKvBytes(4060, 6300, 4128, 0) == 4060 - 2172, "what is still to come stays free");
+    Expect(PendingNonKvBytes(4060, 6300, 3152, 976) == 4060 - 2172, "K/V on the card is not taken for the rest");
+    Expect(PendingNonKvBytes(4060, 9000, 100, 0) == 0, "nothing pending once the set is taken");
+  }
+
   std::cout << "Weight placement checks passed.\n";
 }

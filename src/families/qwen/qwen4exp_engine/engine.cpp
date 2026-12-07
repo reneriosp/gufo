@@ -1,3 +1,4 @@
+#include "src/families/qwen/qwen4exp_engine/rocm/kv_format.hpp"
 #include "src/runtime/cuda/memory_plan.hpp"
 #include "src/families/qwen/qwen4exp_engine/engine.hpp"
 
@@ -140,7 +141,7 @@ hip::WorkingSetTerms DiscreteWorkingSetTerms(
   std::uint64_t linear = 0, attention = 0;
   for (std::uint32_t il = 0; il < c.num_layers; ++il)
     (c.IsLinearLayer(il) ? linear : attention) += 1;
-  const std::uint64_t kv_row = std::uint64_t{c.AttentionKvDim()} * sizeof(std::uint16_t);
+  const std::uint64_t kv_row = std::uint64_t{c.AttentionKvDim()} * rocm::KvElementBytes();
   const std::uint64_t index_bytes =
       std::bit_ceil(std::min<std::uint64_t>(ctx, std::uint64_t{c.indexer_top_k} + rows)) *
       c.indexer_head_dim * sizeof(float);
@@ -255,7 +256,7 @@ SplitPlan PlanSplit(const ModelWeights& w, const MtpWeights* mtp,
     const std::uint64_t raw_rows = std::bit_ceil(std::min<std::uint64_t>(
         ctx, std::uint64_t{c.indexer_top_k} + max_batch));
     const std::uint64_t attention_bytes =
-        2 * ctx * c.AttentionKvDim() * sizeof(std::uint16_t) +
+        2 * ctx * c.AttentionKvDim() * rocm::KvElementBytes() +
         raw_rows * c.indexer_head_dim * sizeof(float) +
         (ctx / std::max<std::uint32_t>(c.compress_ratio, 1) + 1) *
             c.indexer_head_dim * sizeof(std::uint16_t);
@@ -474,6 +475,13 @@ std::shared_ptr<Model> Model::Load(
                 m->PrefillThroughCapacity(), error_msg);
   if (split.requested && !split.valid)
     return nullptr;
+  if (const char* npu = std::getenv("GUFO_NPU_DIR");
+      rocm::KvFp8() && npu != nullptr && npu[0] != '\0' && c.hidden_size == 2560) {
+    AssignError(error_msg, "GUFO_KV_BITS=8 is not available with the NPU (start with --no-npu)");
+    return nullptr;
+  }
+  if (rocm::KvFp8())
+    std::fprintf(stderr, "K/V cache: 8-bit (FP8 E4M3)\n");
   // CUDA layer stage (GUFO_CUDA_STAGE=a:b|auto): layers [a,b) on an NVIDIA
   // card between a front [0,a) and a back [b,L) executor on this same device
   // (docs/internal/cuda-backend-plan.md, section 13). It rides on the layer
@@ -502,6 +510,8 @@ std::shared_ptr<Model> Model::Load(
       return refuse("with DFlash2");
     if (adapter)
       return refuse("with an abliteration LoRA adapter");
+    if (rocm::KvFp8())
+      return refuse("with an 8-bit K/V cache (the stage reads 16-bit)");
     if (const char* npu = std::getenv("GUFO_NPU_DIR");
         npu != nullptr && npu[0] != '\0' && c.hidden_size == 2560)
       return refuse("with the NPU (start with --no-npu)");
@@ -694,6 +704,7 @@ std::shared_ptr<Model> Model::Load(
   // A discrete main card keeps exactly the engine's computed working set free after the weights (no flat reserve); the
   // integrated GPU and every other configuration keep kDispatchReserve.
   hip::SetPlannedWorkingSet(0);
+  hip::SetFreeAfterWeights(0);
   std::size_t free_before_weights = 0, total_before_weights = 0;
   bool planned_working_set = false;
   hip::WorkingSetTerms working_set_terms;
@@ -721,14 +732,7 @@ std::shared_ptr<Model> Model::Load(
     working_set_terms = DiscreteWorkingSetTerms(c, options, mtp, pass_rows, logits, logits, vision_bytes);
     std::uint64_t planned = hip::DiscreteWorkingSetBytes(working_set_terms);
     planned_working_set = hipMemGetInfo(&free_before_weights, &total_before_weights) == hipSuccess;
-    if (planned_working_set && planned > total_before_weights / 2) {
-      // A plan that takes half the card is a miscount, not a requirement: keep the flat reserve.
-      std::fprintf(stderr, "[mem-plan] working set %.1f MiB is over half the card (%.1f MiB): ignored, flat reserve kept\n",
-                   static_cast<double>(planned) / (1 << 20), static_cast<double>(total_before_weights) / (1 << 20));
-      planned_working_set = false;
-      planned = 0;
-    }
-    hip::SetPlannedWorkingSet(planned);
+    hip::SetPlannedWorkingSet(planned, hip::WorkingSetWithoutKvBytes(working_set_terms));
     if (planned != 0)
     std::fprintf(stderr,
                  "[mem-plan] discrete card: working set %.1f MiB (state %.1f + K/V %.1f + rollback %.1f per session x %llu, scratch %.1f, "
@@ -874,6 +878,8 @@ std::shared_ptr<Model> Model::Load(
     return nullptr;
   }
   if (planned_working_set) {
+    const std::uint64_t resident = m->device_->resident_bytes();
+    hip::SetFreeAfterWeights(free_before_weights > resident ? free_before_weights - resident : 0);
     std::size_t free_now = 0, total_now = 0;
     if (hipMemGetInfo(&free_now, &total_now) == hipSuccess) {
       const std::uint64_t taken = free_before_weights > free_now ? free_before_weights - free_now : 0;

@@ -28,8 +28,13 @@ std::unique_ptr<SessionState> SessionState::Create(
     state->account_ =
         std::make_shared<StateAccount>(declaration.margin_tokens());
   bool cleared = false;
+  // Fixed and whole buffers first, context buffers after: where K/V may spill
+  // to host memory, it takes what the others have left.
+  for (int pass = 0; pass < 2; ++pass)
   for (StateBufferId id = 0; id < buffers.size(); ++id) {
     const StateBuffer& buffer = buffers[id];
+    if ((buffer.kind == StateKind::kContext) != (pass == 1))
+      continue;
     if (buffer.kind == StateKind::kFixed) {
       const std::size_t bytes = buffer.shape.row_bytes;
       void* p = nullptr;
@@ -53,7 +58,7 @@ std::unique_ptr<SessionState> SessionState::Create(
     const bool context = buffer.kind == StateKind::kContext;
     auto region =
         Region::Create(buffer.shape, error, context ? state->account_ : nullptr,
-                       context ? buffer.tokens_per_row : 1);
+                       context ? buffer.tokens_per_row : 1, !context);
     if (!region)
       return nullptr;
     if (!context && !region->Ensure(buffer.shape.rows, error))

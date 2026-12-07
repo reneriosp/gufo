@@ -5,6 +5,7 @@
 // and their tile plans. They follow the layouts and operator formulas in
 // reference.cpp.
 
+#include "src/families/qwen/qwen4exp_engine/rocm/kv_format.hpp"
 namespace gufo::models::qwen4exp::rocm {
 
 namespace {
@@ -2229,6 +2230,7 @@ struct AttentionProjectionOutput {
   float eps;
   const qwen::vision::DeviceRope* rope;
   YarnRope yarn;
+  bool fp8;  ///< keys and values are an 8-bit cache (kv_format.hpp)
 };
 
 /// Dense F16 WMMA GEMM over Q8_0 or F16 weights: block = BM rows x BN tokens,
@@ -2778,13 +2780,14 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
               attention.query[tok * width + head * dim + col] = v[c];
             else if (gate)
               attention.gate[tok * width + head * dim + col] = v[c];
-            else if (key)
-              attention.keys[std::size_t(*attention.position + tok) * kvwidth +
-                             head * dim + col] = __float2half_rn(v[c]);
-            else
-              attention
-                  .values[std::size_t(*attention.position + tok) * kvwidth +
-                          head * dim + col] = __float2half_rn(v[c]);
+            else {
+              __half* const cache = key ? attention.keys : attention.values;
+              const std::size_t at = std::size_t(*attention.position + tok) * kvwidth + head * dim + col;
+              if (attention.fp8)
+                StoreKvElement<true>(cache, at, v[c]);
+              else
+                cache[at] = __float2half_rn(v[c]);
+            }
           }
         }
       }
@@ -3014,7 +3017,7 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
     return false;
   const AttentionProjectionOutput output{q_gamma, k_gamma, query,    gate,
                                          keys,    values,  position, theta,
-                                         eps,     rope,    yarn};
+                                         eps,     rope,    yarn,     KvFp8()};
   // One 256-row tile per query, gate, key or value head (52). Four row
   // tiles per token tile in launch order share each activation tile's read
   // (8.8 to 7.9 ms at 4,096 tokens). One K block per LDS stage halves the

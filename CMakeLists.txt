@@ -1085,6 +1085,11 @@ endfunction()
   add_test(NAME heap_placement_test COMMAND heap_placement_test)
   set_tests_properties(heap_placement_test PROPERTIES LABELS "cpu;hip;core")
 
+  add_executable(kv_format_test tests/runtime/hip/kv_format_test.cpp)
+  target_link_libraries(kv_format_test PRIVATE gufo_core)
+  add_test(NAME kv_format_test COMMAND kv_format_test)
+  set_tests_properties(kv_format_test PROPERTIES LABELS "cpu;hip;core")
+
   add_executable(admission_memory_test tests/runtime/hip/admission_memory_test.cpp)
   target_link_libraries(admission_memory_test PRIVATE gufo_core)
   add_test(NAME admission_memory_test COMMAND admission_memory_test)

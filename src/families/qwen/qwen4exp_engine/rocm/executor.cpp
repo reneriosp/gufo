@@ -7,6 +7,7 @@
 #include <unistd.h>
 #endif
 #include <gufo/ext/platform/tuning.hpp>
+#include "src/families/qwen/qwen4exp_engine/rocm/kv_format.hpp"
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/cuda_stage.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
@@ -787,6 +788,11 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   const Config& c = model.config();
   if (options.max_context > c.MaxContextLength()) {
     AssignError(error_msg, "executor context exceeds the model context");
+    return nullptr;
+  }
+  if (KvFp8() && c.rope_scaling.Enabled()) {
+    if (error_msg)
+      *error_msg = "GUFO_KV_BITS=8 does not support YaRN rope scaling (it re-rotates cached 16-bit keys)";
     return nullptr;
   }
   e->context_capacity_ = std::max(c.context_length, options.max_context);
@@ -2082,7 +2088,7 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
   const Config& c = config();
   SessionStateLayout layout(kKvTileRows);
   auto& state = layout.state;
-  const std::size_t kv_row = c.AttentionKvDim() * sizeof(__half);
+  const std::size_t kv_row = c.AttentionKvDim() * KvElementBytes();
   const std::size_t index_bytes =
       std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
       c.indexer_head_dim * sizeof(float);

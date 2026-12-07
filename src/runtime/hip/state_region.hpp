@@ -40,10 +40,12 @@ class Region : public std::enable_shared_from_this<Region> {
 public:
   /// With `account`, the region's pages are charged to that session
   /// (StateAccount), and its rows are `tokens_per_row` tokens each.
+  /// `keep_on_device`: read in full every pass, so GUFO_STATE_HOST_MIB does
+  /// not move it to host memory.
   [[nodiscard]] static std::shared_ptr<Region> Create(
       const RegionShape& shape, std::string* error,
       const std::shared_ptr<StateAccount>& account = nullptr,
-      std::size_t tokens_per_row = 1);
+      std::size_t tokens_per_row = 1, bool keep_on_device = false);
   ~Region();
   Region(const Region&) = delete;
   Region& operator=(const Region&) = delete;
@@ -173,6 +175,8 @@ private:
   std::shared_ptr<PagePool> pool_;
   /// base_ is pinned host memory (GUFO_STATE_HOST_MIB).
   bool host_{false};
+  /// Counted in hip::KvOnCardBytes().
+  bool kv_on_card_{false};
   std::shared_ptr<StateAccount> account_;
   std::size_t tokens_per_row_{1};
   RegionShape shape_{};

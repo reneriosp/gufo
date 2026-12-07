@@ -36,7 +36,34 @@ struct WorkingSetTerms {
   return std::max<std::uint64_t>(t.sessions, 1) * per_session + t.scratch_bytes + t.vision_bytes + t.pool_bytes + t.other_bytes;
 }
 
+/// The set without the K/V: what must be on the card whatever the context.
+[[nodiscard]] constexpr std::uint64_t WorkingSetWithoutKvBytes(WorkingSetTerms t) {
+  t.session_kv_bytes = 0;
+  return DiscreteWorkingSetBytes(t);
+}
+
+/// What is still to be taken from the card for everything that is not K/V, when K/V is about to be placed: the planned
+/// set without K/V, less what the card has already given to it (everything taken since the weights, except the K/V there).
+[[nodiscard]] constexpr std::uint64_t PendingNonKvBytes(std::uint64_t without_kv, std::uint64_t free_after_weights,
+                                                        std::uint64_t free_now, std::uint64_t kv_on_card) {
+  const std::uint64_t taken = free_after_weights > free_now ? free_after_weights - free_now : 0;
+  const std::uint64_t others = taken > kv_on_card ? taken - kv_on_card : 0;
+  return without_kv > others ? without_kv - others : 0;
+}
+
 namespace detail {
+inline std::atomic<std::uint64_t>& AfterWeightsSlot() {
+  static std::atomic<std::uint64_t> slot{0};
+  return slot;
+}
+inline std::atomic<std::uint64_t>& KvOnCardSlot() {
+  static std::atomic<std::uint64_t> slot{0};
+  return slot;
+}
+inline std::atomic<std::uint64_t>& WithoutKvSlot() {
+  static std::atomic<std::uint64_t> slot{0};
+  return slot;
+}
 inline std::atomic<std::uint64_t>& PlannedSlot() {
   static std::atomic<std::uint64_t> slot{0};
   return slot;
@@ -49,8 +76,18 @@ inline std::atomic<std::uint64_t>& FallbackSlot() {
 
 /// The engine registers its computed working set before it uploads weights; 0 clears it. Engines that register nothing keep
 /// the flat kDispatchReserve on every card.
-inline void SetPlannedWorkingSet(std::uint64_t bytes) { detail::PlannedSlot().store(bytes, std::memory_order_relaxed); }
+inline void SetPlannedWorkingSet(std::uint64_t bytes, std::uint64_t without_kv = 0) {
+  detail::PlannedSlot().store(bytes, std::memory_order_relaxed);
+  detail::WithoutKvSlot().store(without_kv != 0 ? without_kv : bytes, std::memory_order_relaxed);
+}
+[[nodiscard]] inline std::uint64_t PlannedWithoutKv() { return detail::WithoutKvSlot().load(std::memory_order_relaxed); }
 [[nodiscard]] inline std::uint64_t PlannedWorkingSet() { return detail::PlannedSlot().load(std::memory_order_relaxed); }
+/// Card memory free once the weights were in; 0 until the engine has uploaded them.
+inline void SetFreeAfterWeights(std::uint64_t bytes) { detail::AfterWeightsSlot().store(bytes, std::memory_order_relaxed); }
+[[nodiscard]] inline std::uint64_t FreeAfterWeights() { return detail::AfterWeightsSlot().load(std::memory_order_relaxed); }
+inline void AddKvOnCard(std::uint64_t bytes) { detail::KvOnCardSlot().fetch_add(bytes, std::memory_order_relaxed); }
+inline void RemoveKvOnCard(std::uint64_t bytes) { detail::KvOnCardSlot().fetch_sub(bytes, std::memory_order_relaxed); }
+[[nodiscard]] inline std::uint64_t KvOnCardBytes() { return detail::KvOnCardSlot().load(std::memory_order_relaxed); }
 /// Bytes of session state or scratch that a discrete card could not take and that went to host memory instead (a gap in the
 /// plan; each costs decode speed). Counted by AllocateDevice.
 inline void NoteDiscreteFallback(std::uint64_t bytes) { detail::FallbackSlot().fetch_add(bytes, std::memory_order_relaxed); }

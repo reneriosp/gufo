@@ -1,3 +1,4 @@
+#include "src/families/qwen/qwen4exp_engine/rocm/kv_format.hpp"
 #include "src/families/qwen/qwen4exp_engine/continuation_identity.hpp"
 
 #include <algorithm>
@@ -53,6 +54,9 @@ std::vector<std::uint8_t> Qwen4expCompatibilityIdentity(
            << "position_policy=" << position_policy << '\n'
            << "adapters="
            << (adapter_identity.empty() ? "none" : adapter_identity) << '\n';
+  // Only the 8-bit cache is named, so 16-bit entries keep their identity.
+  if (rocm::KvFp8())
+    identity << "kv_cache=fp8-e4m3\n";
   if (has_mtp) {
     identity << "draft_backend=qfn-mtp-v1\n"
              << "draft_artifact_id=" << draft_scheme << ':' << mtp_fingerprint
