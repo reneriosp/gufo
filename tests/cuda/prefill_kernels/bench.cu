@@ -498,7 +498,7 @@ void AddRouted() {
   }
   // kind 2 (Q5_1 down) is Flash-Next only and its 24-byte blocks need 16-byte loads at 8-byte
   // alignment (misaligned on NVIDIA); Qwen4 never uses it, so it is not benchmarked.
-  for (int kind = 0; kind < 2; ++kind) {
+  for (int kind = 0; kind < 3; ++kind) {
     const WeightType wt = kind == 0 ? WeightType::kQ5_K : kind == 1 ? WeightType::kQ8_0 : WeightType::kQ5_1;
     const char* nm = kind == 0 ? "routed_down_q5k" : kind == 1 ? "routed_down_q8" : "routed_down_q51";
     g_cases.push_back(

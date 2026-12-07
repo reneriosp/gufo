@@ -28,6 +28,25 @@ constexpr uint64_t ExpertHelperFixedBytes(uint64_t layers, uint64_t experts, uin
          + RegionBuffer(64);                          // arrival counter
 }
 
+// The wide (prefill) route's buffers for passes of up to `rows` rows over `hot` experts, in the order both helpers
+// allocate them (RoutedCompactRows(slots, hot) is bounded by slots + 16 * hot).
+constexpr uint64_t ExpertHelperWideBytes(uint64_t rows, uint64_t used, uint64_t hidden, uint64_t ff, uint64_t hot) {
+  if (rows == 0) return 0;
+  const uint64_t slots = rows * used;
+  const uint64_t compact = slots + 16 * hot;
+  const uint64_t tiles = slots / 128 + hot + 8;
+  return RegionBuffer(rows * hidden * 2)       // input rows, F16
+         + 2 * RegionBuffer(slots * 4)         // weights, ids
+         + 2 * RegionBuffer(hot * 4)           // counts, cursors
+         + RegionBuffer((hot + 1) * 4)         // bounds
+         + 2 * RegionBuffer(compact * 4)       // row and slot maps
+         + RegionBuffer(4 * tiles * 4)         // ring of 4 tile maps
+         + RegionBuffer(slots * ff * 2)        // up rows
+         + RegionBuffer(slots * hidden * 2)    // down rows
+         + 2 * RegionBuffer(rows * hidden * 4) // partial sums, zeros
+         + RegionBuffer(64);                   // zero gate
+}
+
 // Device bytes of a helper holding `hot_weight_bytes` (sum of the aligned per-tensor sizes): two regions, each rounded
 // up to the allocation granule by the driver.
 constexpr uint64_t ExpertHelperTotalBytes(uint64_t fixed, uint64_t hot_weight_bytes) {

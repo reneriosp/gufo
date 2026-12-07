@@ -56,6 +56,10 @@ public:
     /// chain holds) and take the next `hot_per_layer` by the same ranking.
     /// 0 = plain top-ranked sets (single helper; plans unchanged).
     std::uint32_t skip_per_layer{0};
+    /// Create only: rows of the wide route to come. Its scratch is allocated
+    /// before the hot experts (a nearly full card cannot place it after them).
+    /// The planner's share for it is in `reserve_bytes`.
+    std::uint32_t wide_rows{0};
   };
 
   /// Copies the hot experts of every layer of `model` (resident on the
@@ -64,7 +68,8 @@ public:
   /// copies were left out of the upload are filled from the model file.
   static std::unique_ptr<ExpertHelper> Create(
       const DeviceModel& model, const Options& options, std::string* error_msg,
-      const ModelWeights* host = nullptr, const ExpertPlan* plan = nullptr);
+      const ModelWeights* host = nullptr, const ExpertPlan* plan = nullptr,
+      const ExpertPlan* drops = nullptr);
   /// Decides each layer's hot experts before the main device uploads
   /// anything, from the model's tensor shapes and the helper device's free
   /// memory (and `options`); with `free_main` the layers that can be served
@@ -173,6 +178,9 @@ private:
       const ModelWeights& weights, const Options& options, bool free_main,
       const std::function<bool(std::size_t*, std::string*)>& query_free,
       ExpertPlan* plan, std::string* error_msg);
+
+  char* wide_region_{nullptr};  // EnableWide's buffers, carved from it
+  std::size_t wide_region_bytes_{0};
 
   struct Layer {
     void* gate{nullptr};

@@ -86,7 +86,8 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
                                                    const Options& options,
                                                    std::string* error_msg,
                                                    const ModelWeights* host,
-                                                   const ExpertPlan* plan) {
+                                                   const ExpertPlan* plan,
+                                                   const ExpertPlan* drops) {
   std::unique_ptr<ExpertHelper> h(new ExpertHelper());
   const Config& c = model.config();
   const auto& layers = model.layers();
@@ -272,6 +273,14 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
     return nullptr;
   }
   h->hot_ = hot;
+  if (options.wide_rows != 0) {
+    h->wide_region_bytes_ = gufo::cuda::ExpertHelperWideBytes(options.wide_rows, h->used_, h->hidden_, h->ff_, hot);
+    if (const auto err = hipMalloc(reinterpret_cast<void**>(&h->wide_region_), h->wide_region_bytes_); err != hipSuccess) {
+      Fail(error_msg, "wide scratch", err);
+      return nullptr;
+    }
+    h->allocations_.push_back(h->wide_region_);
+  }
   if (options.account_own_bytes)
     std::fprintf(stderr, "[expert-helper] plan: card free %.1f MiB after code objects, %u hot experts per layer (%s)\n",
                  static_cast<double>(free_bytes) / (1 << 20), hot, plan != nullptr ? "from the plan" : "computed here");
@@ -362,6 +371,8 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
       xc.freed.assign(h->layers_, false);
       for (std::uint32_t l = 0; l < h->layers_; ++l)
         xc.freed[l] = plan->Freed(l);
+      if (drops != nullptr)
+        xc.main_drops = drops->local;
     }
     xc.local.resize(h->layers_);
     for (std::uint32_t l = 0; l < h->layers_; ++l)
@@ -603,7 +614,8 @@ std::unique_ptr<ExpertHelper> ExpertHelper::Create(const DeviceModel& model,
           for (int t = 0; t < 3; ++t)
             hot_weights += std::uint64_t{hot} * h->layer_[l].slab[t];
       const std::uint64_t planned = gufo::cuda::ExpertHelperTotalBytes(
-          0, h->arena_bytes_);  // one region (granule rounded) + the quantized tier's block
+          0, h->arena_bytes_) +  // one region (granule rounded) + the quantized tier's block
+          gufo::cuda::AlignUp(h->wide_region_bytes_, gufo::cuda::kAllocGranule);
       const std::uint64_t used = h->free_at_create_ > free_now ? h->free_at_create_ - free_now : 0;
       std::size_t cap = 0, peak = 0;
       qwen4exp_mmq_scratch_bytes(h->device_, h->stream_, &cap, &peak);
@@ -1081,36 +1093,39 @@ bool ExpertHelper::EnableWide(std::uint32_t rows, std::string* error_msg) {
       mailbox_->DevicePointer(device_, mailbox_->wide_host()));
   if (wide_in_helper_ == nullptr)
     return Fail(error_msg, "wide mapped memory (helper)");
-  const auto alloc = [&](void** p, std::size_t bytes, const char* what) {
-    if (const auto err = hipMalloc(p, bytes); err != hipSuccess)
-      return Fail(error_msg, what, err);
-    allocations_.push_back(*p);
-    return true;
+  // ONE region of exactly the size the planner took out of the budget
+  // (separate allocations cost more than their sizes on a full card).
+  const std::size_t total = gufo::cuda::ExpertHelperWideBytes(rows, used_, hidden_, ff_, hot_);
+  char* region = wide_region_;
+  if (region == nullptr || total > wide_region_bytes_) {
+    if (const auto err = hipMalloc(reinterpret_cast<void**>(&region), total); err != hipSuccess)
+      return Fail(error_msg, "wide scratch", err);
+    allocations_.push_back(region);
+  }
+  std::size_t at = 0;
+  const auto take = [&](auto*& p, std::size_t bytes) {
+    p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(region + at);
+    at += gufo::cuda::RegionBuffer(bytes);
   };
-  const std::size_t compact = RoutedCompactRows(slots, hot_);
-  if (!alloc(reinterpret_cast<void**>(&wx_),
-             std::size_t{rows} * hidden_ * sizeof(__half), "wide rows") ||
-      !alloc(reinterpret_cast<void**>(&ww_), slots * 4, "wide weights") ||
-      !alloc(reinterpret_cast<void**>(&wids_), slots * 4, "wide ids") ||
-      !alloc(reinterpret_cast<void**>(&wcounts_), hot_ * 4, "wide counts") ||
-      !alloc(reinterpret_cast<void**>(&wbounds_), (hot_ + 1) * 4,
-             "wide bounds") ||
-      !alloc(reinterpret_cast<void**>(&wcursors_), hot_ * 4, "wide cursors") ||
-      !alloc(reinterpret_cast<void**>(&wrows_token_), compact * 4,
-             "wide row map") ||
-      !alloc(reinterpret_cast<void**>(&wrows_slot_), compact * 4,
-             "wide slot map") ||
-      !alloc(reinterpret_cast<void**>(&wtiles_),
-             4 * wide_tile_cap_ * sizeof(std::int32_t), "wide tiles") ||
-      !alloc(reinterpret_cast<void**>(&wup_), slots * ff_ * sizeof(__half),
-             "wide up rows") ||
-      !alloc(reinterpret_cast<void**>(&wdown_),
-             slots * hidden_ * sizeof(__half), "wide down rows") ||
-      !alloc(reinterpret_cast<void**>(&wpartial_), out_bytes,
-             "wide partial sums") ||
-      !alloc(reinterpret_cast<void**>(&wzeros_), out_bytes, "wide zeros") ||
-      !alloc(reinterpret_cast<void**>(&wzero_gate_), 64, "wide zero gate"))
-    return false;
+  const std::size_t compact = slots + std::size_t{16} * hot_;
+  if (RoutedCompactRows(slots, hot_) > compact)
+    return Fail(error_msg, "wide row map bound is too small");
+  take(wx_, std::size_t{rows} * hidden_ * sizeof(__half));
+  take(ww_, slots * 4);
+  take(wids_, slots * 4);
+  take(wcounts_, hot_ * 4);
+  take(wcursors_, hot_ * 4);
+  take(wbounds_, (hot_ + 1) * 4);
+  take(wrows_token_, compact * 4);
+  take(wrows_slot_, compact * 4);
+  take(wtiles_, 4 * wide_tile_cap_ * sizeof(std::int32_t));
+  take(wup_, slots * ff_ * sizeof(__half));
+  take(wdown_, slots * hidden_ * sizeof(__half));
+  take(wpartial_, out_bytes);
+  take(wzeros_, out_bytes);
+  take(wzero_gate_, 64);
+  if (at > total)
+    return Fail(error_msg, "wide scratch accounting");
   if (hipMemset(wzeros_, 0, out_bytes) != hipSuccess ||
       hipMemset(wzero_gate_, 0, 64) != hipSuccess ||
       hipMemset(wdown_, 0, slots * hidden_ * sizeof(__half)) != hipSuccess ||

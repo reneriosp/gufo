@@ -1223,7 +1223,13 @@ __launch_bounds__(256) __global__
           const uint2 head = *reinterpret_cast<const uint2*>(blk);
           w_head[S][b] = head.x;
           w_high[S][b] = head.y;
+#if defined(GUFO_CUDA)
+          const uint2 c_lo = *reinterpret_cast<const uint2*>(blk + 8);
+          const uint2 c_hi = *reinterpret_cast<const uint2*>(blk + 16);
+          w_codes[S][b] = make_uint4(c_lo.x, c_lo.y, c_hi.x, c_hi.y);
+#else
           w_codes[S][b] = *reinterpret_cast<const uint4*>(blk + 8);
+#endif
         } else {
           w_head[S][b] = *reinterpret_cast<const std::uint16_t*>(blk);
           __builtin_memcpy(&w_codes[S][b], blk + 2 + (16 * f_c), 16);
@@ -2109,10 +2115,9 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
         return false;
       const dim3 grid(static_cast<unsigned int>((m + 127) / 128), n_tiles);
 #if defined(GUFO_CUDA_NATIVE)
-      // Q5_1's 24-byte blocks need 16-byte loads at 8-byte alignment: not
-      // supported on NVIDIA (Flash-Next only).
       const auto kernel =
-          type == WeightType::kQ8_0   ? RoutedDownF16NativeKernel<WeightType::kQ8_0>
+          type == WeightType::kQ5_1   ? RoutedDownF16NativeKernel<WeightType::kQ5_1>
+          : type == WeightType::kQ8_0 ? RoutedDownF16NativeKernel<WeightType::kQ8_0>
           : type == WeightType::kQ5_K ? RoutedDownF16NativeKernel<WeightType::kQ5_K>
                                       : nullptr;
 #else

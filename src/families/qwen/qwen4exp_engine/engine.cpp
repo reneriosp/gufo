@@ -1,3 +1,4 @@
+#include "src/runtime/cuda/memory_plan.hpp"
 #include "src/families/qwen/qwen4exp_engine/engine.hpp"
 
 #include <hip/hip_runtime.h>
@@ -608,15 +609,6 @@ std::shared_ptr<Model> Model::Load(
                   "GUFO_EXPERT_CUDA and GUFO_SPLIT_DEVICE are alternatives");
       return nullptr;
     }
-    if (const char* f = std::getenv("GUFO_EXPERT_FREE");
-        f != nullptr && std::atoi(f) != 0) {
-      AssignError(error_msg,
-                  "GUFO_EXPERT_FREE=1 is not supported with GUFO_EXPERT_CUDA "
-                  "(the CUDA helper only holds a copy of the hot experts; "
-                  "this includes the GUFO_EXPERT_DEVICE + GUFO_EXPERT_CUDA "
-                  "chain)");
-      return nullptr;
-    }
     if (const char* a = std::getenv("GUFO_EXPERT_ADAPT");
         expert_split && a != nullptr && std::atoi(a) != 0) {
       AssignError(error_msg,
@@ -641,14 +633,56 @@ std::shared_ptr<Model> Model::Load(
       cuda_options.reserve_bytes = std::uint64_t(std::atoll(v)) << 20;
   }
   const char* free_env = std::getenv("GUFO_EXPERT_FREE");
-  const bool free_main =
-      expert_split && free_env != nullptr && std::atoi(free_env) != 0;
+  const bool free_main = (expert_split || expert_cuda) && free_env != nullptr &&
+                         std::atoi(free_env) != 0;
+  // Prefill through the helpers (always with freed copies): their wide
+  // scratch comes out of each card's budget before the hot experts.
+  const char* wide_env = std::getenv("GUFO_EXPERT_WIDE");
+  const std::uint32_t expert_wide_rows =
+      free_main || (wide_env != nullptr && std::atoi(wide_env) != 0)
+          ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                std::max(kWidePrefillChunkTokens + kPrefillTailTokens,
+                         m->PrefillThroughCapacity()),
+                options.max_context))
+          : 0;
+  if (expert_wide_rows != 0) {
+    const std::uint64_t wide = gufo::cuda::ExpertHelperWideBytes(
+        expert_wide_rows, c.num_experts_used, c.hidden_size, c.expert_ff,
+        c.num_experts);
+    // Not all of the free memory ROCm reports on the R9700 can be allocated:
+    // with 17 MiB to spare on paper the last allocation failed, with 98 MiB
+    // it succeeds [measured]. Keep 96 MiB.
+    helper_options.reserve_bytes += wide + (std::uint64_t{96} << 20);
+    helper_options.wide_rows = expert_wide_rows;
+    cuda_options.reserve_bytes += wide + (std::uint64_t{2} << 20);
+  }
+  // With freed copies the hot sets are decided now. Each helper has its own
+  // plan; `expert_plan` is their union, which the main device leaves out.
+  // The last helper of a chain renumbers the main device's experts.
   std::unique_ptr<rocm::ExpertPlan> expert_plan;
+  rocm::ExpertPlan hip_plan;
+  rocm::ExpertPlan cuda_plan;
   if (free_main) {
-    expert_plan = std::make_unique<rocm::ExpertPlan>();
-    if (!rocm::ExpertHelper::MakePlan(*m->weights_, helper_options, true,
-                                      expert_plan.get(), error_msg))
+    if (expert_split &&
+        !rocm::ExpertHelper::MakePlan(*m->weights_, helper_options, true,
+                                      &hip_plan, error_msg))
       return nullptr;
+    if (expert_cuda) {
+      rocm::ExpertHelper::Options planning = cuda_options;
+      planning.skip_per_layer = expert_split ? hip_plan.hot : 0;
+      if (!rocm::PlanCudaExpertHelper(*m->weights_, planning, true, &cuda_plan,
+                                      error_msg))
+        return nullptr;
+    }
+    expert_plan = std::make_unique<rocm::ExpertPlan>(expert_split ? hip_plan
+                                                                  : cuda_plan);
+    if (expert_split && expert_cuda) {
+      for (std::size_t l = 0; l < expert_plan->local.size(); ++l)
+        for (std::size_t e = 0; e < expert_plan->local[l].size(); ++e)
+          if (cuda_plan.local[l][e] >= 0)
+            expert_plan->local[l][e] = 0;  // only ">= 0" is read from a union
+      hip_plan.freed.assign(hip_plan.freed.size(), false);
+    }
     std::size_t freed_layers = 0;
     for (const bool f : expert_plan->freed)
       freed_layers += f;
@@ -908,10 +942,10 @@ std::shared_ptr<Model> Model::Load(
   if (expert_split) {
     auto helper = rocm::ExpertHelper::Create(
         *m->device_, helper_options, error_msg,
-        free_main ? m->weights_.get() : nullptr, expert_plan.get());
+        free_main ? m->weights_.get() : nullptr,
+        free_main ? &hip_plan : nullptr,
+        free_main && !expert_cuda ? expert_plan.get() : nullptr);
     if (!helper)
-      return nullptr;
-    if (free_main && !helper->EnableWide(exec.max_batch, error_msg))
       return nullptr;
     const auto log_helper = [&](const rocm::IExpertHelper* h) {
       std::fprintf(stderr,
@@ -937,16 +971,19 @@ std::shared_ptr<Model> Model::Load(
   // model's host tensors; the main device keeps the whole model.
   if (expert_cuda) {
     std::string cuda_name;
-    auto helper = rocm::CreateCudaExpertHelper(*m->weights_, cuda_options,
-                                               error_msg, &cuda_name);
+    auto helper = rocm::CreateCudaExpertHelper(
+        *m->weights_, cuda_options, error_msg, &cuda_name,
+        free_main ? &cuda_plan : nullptr,
+        free_main ? expert_plan.get() : nullptr);
     if (!helper)
       return nullptr;
     std::fprintf(stderr,
                  "expert split (CUDA): %u hot experts per layer on %s "
-                 "(%.1f GiB), expected share of picks %.0f%%\n",
+                 "(%.1f GiB), expected share of picks %.0f%%%s\n",
                  helper->hot_per_layer(), cuda_name.c_str(),
                  static_cast<double>(helper->resident_bytes()) / (1 << 30),
-                 100.0 * helper->expected_share());
+                 100.0 * helper->expected_share(),
+                 free_main ? ", main-device copies freed" : "");
     if (chain_first) {
       std::vector<std::unique_ptr<rocm::IExpertHelper>> helpers;
       helpers.push_back(std::move(chain_first));

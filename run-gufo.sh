@@ -64,7 +64,7 @@
 #           --split experts   Flash-Next: the iGPU (else the R9700) runs the whole model; every other listed GPU holds copies of the hottest experts:
 #                             igpu,r9700 (= the old `expert`) | igpu,cuda | igpu,r9700,cuda (a chain on disjoint hot sets) | r9700,cuda (no iGPU: slow,
 #                             the model streams from host RAM). Hot sets: EXPERT_COUNT, EXPERT_RESERVE_MIB, EXPERT_HOT, EXPERT_DECODE_STATS for the R9700;
-#                             EXPERT_CUDA_COUNT / EXPERT_CUDA_RESERVE_MIB (GUFO_EXPERT_CUDA_*) for the NVIDIA card; EXPERT_FREE and GUFO_EXPERT_ADAPT are
+#                             EXPERT_CUDA_COUNT / EXPERT_CUDA_RESERVE_MIB (GUFO_EXPERT_CUDA_*) for the NVIDIA card; EXPERT_FREE=1 works with any of these (each helper then holds the only copy of its experts); GUFO_EXPERT_ADAPT is
 #                             refused with a CUDA helper.
 #           --split layers    each GPU runs different layers: Flash-Next igpu,r9700 (= the old `split`); Qwen4 (--model qwen4) r9700,cuda = the R9700 holds the
 #                             first and the last layers, the NVIDIA card a range in between (GUFO_CUDA_STAGE=auto|a:b: the largest range that fits the card,
@@ -299,7 +299,6 @@ esac
 case "$GPU" in igpu|r9700|both|split|expert) ;; *) echo "bad --gpu: '$GPU' (igpu, r9700, cuda, a comma list of them with --split, or the legacy modes both, split, expert)" >&2; exit 2 ;; esac
 export CUDA_MODE
 case "$CUDA_MODE" in expert-cuda|expert+cuda) [ "${MODEL_FAMILY:-}" = qwen4 ] && { echo "NVIDIA GPU ($CUDA_MODE): the CUDA expert helper is for Flash-Next only (Qwen4 uses r9700,cuda = a layer stage)" >&2; exit 2; } ;; esac
-[ "$CUDA_MODE" = expert+cuda ] && [ -n "${EXPERT_FREE:-}" ] && [ "$EXPERT_FREE" != 0 ] && { echo "--gpu igpu,r9700,cuda: EXPERT_FREE is not supported with two helpers" >&2; exit 2; }
 # DRY_RUN=1: no NPU power handling and no root re-run, the command is only printed (see below)
 [ -n "${DRY_RUN:-}" ] && NPU_POWER_DONE=${NPU_POWER_DONE:-1}
 APP_DIR_FOR_QWEN4=$(dirname "$(readlink -f "$0")")
@@ -571,7 +570,6 @@ if [ -n "$GPU_DEVICE" ] && [ "$GPU_DEVICE" != all ]; then
       [ -e "$EXPERT_DECODE_STATS" ] || : > "$EXPERT_DECODE_STATS"
       set -- "$@" -v "$EXPERT_DECODE_STATS":/expert-decode-stats.txt:Z -e GUFO_EXPERT_DECODE_STATS=/expert-decode-stats.txt
     fi
-    [ -n "${EXPERT_FREE:-}" ] && echo "note: EXPERT_FREE is not supported with a CUDA expert helper (the server will refuse GUFO_EXPERT_FREE=1)" >&2
     [ -n "${EXPERT_FREE:-}" ] && set -- "$@" -e "GUFO_EXPERT_FREE=$EXPERT_FREE"
     [ -n "${EXPERT_COUNT:-}" ] && set -- "$@" -e "GUFO_EXPERT_COUNT=$EXPERT_COUNT"
     [ -n "${EXPERT_RESERVE_MIB:-}" ] && set -- "$@" -e "GUFO_EXPERT_RESERVE_MIB=$EXPERT_RESERVE_MIB"

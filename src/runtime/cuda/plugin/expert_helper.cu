@@ -18,6 +18,7 @@
 
 #include "gufo/cuda_plugin_abi.h"
 #include "qwen4exp_mmq_cuda.h"
+#include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/expert_mailbox_layout.hpp"
 #include "src/runtime/cuda/memory_plan.hpp"
 #include "src/runtime/cuda/plugin/expert_helper.hpp"
@@ -25,6 +26,7 @@
 
 namespace layout_ns = gufo::models::qwen4exp::rocm;
 namespace gui = gufo::cuda;
+namespace rk = gufo::models::qwen4exp::rocm;
 
 namespace gufo::cuda::plugin_internal {
 namespace {
@@ -119,6 +121,44 @@ __global__ void FinishKernel(const float* expert_out, const float* weights, cons
       AddRelease(answers);
     }
   }
+}
+
+// ---- wide (prefill) route: F16 rows, one layer per launch_wide -------------------------------------
+
+__global__ void WaitRequestKernel(const uint32_t* requests, const uint32_t* answers, uint32_t* fault, uint32_t layer,
+                                  uint64_t timeout_ticks) {
+  const uint32_t target = LoadAcquire(answers) + 1;
+  if (!Spin([&] { return static_cast<int32_t>(LoadAcquire(requests) - target) >= 0; }, fault, timeout_ticks))
+    RaiseFault(fault, layer);
+}
+
+// Rows and routing from the wide mailbox: ids become local hot indices (-1 if not held); zeros after a fault.
+__global__ void LoadWideKernel(const void* mailbox, const int32_t* map, const uint32_t* fault, __half* x_half,
+                               int32_t* ids_hot, float* weights, uint32_t n, uint32_t hidden, uint32_t used,
+                               uint32_t experts) {
+  const bool ok = __hip_atomic_load(fault, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) == 0;
+  const size_t x_bytes = size_t{n} * hidden * 2;
+  const auto* mx = static_cast<const uint4*>(mailbox);
+  const auto* mids = reinterpret_cast<const int32_t*>(static_cast<const char*>(mailbox) + x_bytes);
+  const auto* mw = reinterpret_cast<const float*>(mids + size_t{n} * used);
+  const size_t t0 = size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  const size_t stride = size_t{gridDim.x} * blockDim.x;
+  auto* dst = reinterpret_cast<uint4*>(x_half);
+  for (size_t i = t0; i < x_bytes / sizeof(uint4); i += stride) dst[i] = ok ? __ldcv(mx + i) : make_uint4(0, 0, 0, 0);
+  for (size_t i = t0; i < size_t{n} * used; i += stride) {
+    int32_t local = -1;
+    if (ok) {
+      const int32_t e = LoadMailboxI(mids + i);
+      if (e >= 0 && static_cast<uint32_t>(e) < experts) local = map[e];
+    }
+    ids_hot[i] = local;
+    weights[i] = ok && local >= 0 ? LoadMailboxF(mw + i) : 0.0F;
+  }
+}
+
+__global__ void AnswerKernel(uint32_t* answers) {
+  __threadfence_system();
+  AddRelease(answers);
 }
 
 // ------------------------------------------------------------------------------------------------ host code
@@ -221,6 +261,22 @@ struct gufo_cuda_expert_helper {
     return Fail(s, std::string(what) + ": " + cudaGetErrorName(e) + " (" + cudaGetErrorString(e) + ")");
   }
 
+  // Wide route (EnableWide).
+  uint32_t wide_rows = 0;
+  uint32_t wide_ring = 0;
+  size_t wide_tile_cap = 0;
+  void* wide_host = nullptr;
+  bool wide_registered = false;
+  const char* wide_in = nullptr;          // device view of the wide mailbox
+  layout_ns::ExpertWideLayout wide_lay;
+  __half *wx = nullptr, *wup = nullptr, *wdown = nullptr;
+  float *ww = nullptr, *wpartial = nullptr, *wzeros = nullptr, *wzero_gate = nullptr;
+  int32_t *wids = nullptr, *wbounds = nullptr, *wcursors = nullptr, *wrows_token = nullptr, *wrows_slot = nullptr,
+          *wtiles = nullptr;
+  uint32_t* wcounts = nullptr;
+  gufo_cuda_status EnableWide(uint32_t rows, void* mailbox, uint64_t mailbox_bytes);
+  gufo_cuda_status LaunchWide(uint32_t layer, uint32_t n);
+
   bool Serves(uint32_t l, uint32_t n) const {
     return l < layers && layer[l].served && (n <= gufo::cuda::plugin_internal::kNarrowRows || layer[l].wide_ok);
   }
@@ -300,6 +356,111 @@ gufo_cuda_status gufo_cuda_expert_helper::Launch(uint32_t n, uint32_t lo, uint32
   return GUFO_CUDA_OK;
 }
 
+gufo_cuda_status gufo_cuda_expert_helper::EnableWide(uint32_t rows, void* mailbox, uint64_t mailbox_bytes) {
+  if (wide_rows != 0) return Fail(GUFO_CUDA_INVALID_ARGUMENT, "enable_wide called twice");
+  wide_lay = layout_ns::ExpertWideLayout::Compute(rows, used, hidden, hot);
+  if (rows == 0 || mailbox == nullptr || mailbox_bytes < wide_lay.total_bytes)
+    return Fail(GUFO_CUDA_INVALID_ARGUMENT, "enable_wide: no rows or a wide mailbox that is too small");
+  gufo::cuda::plugin_internal::DeviceScope scope(device);
+  if (scope.status != cudaSuccess) return FailCuda(scope.status, "cudaSetDevice");
+  cudaError_t e = cudaHostRegister(mailbox, mailbox_bytes, cudaHostRegisterMapped | cudaHostRegisterPortable);
+  if (e != cudaSuccess) return FailCuda(e, "cudaHostRegister(wide mailbox)");
+  wide_host = mailbox;
+  wide_registered = true;
+  void* dev = nullptr;
+  if ((e = cudaHostGetDevicePointer(&dev, mailbox, 0)) != cudaSuccess) return FailCuda(e, "wide mailbox device pointer");
+  wide_in = static_cast<const char*>(dev);
+  const size_t slots = size_t{rows} * used;
+  const size_t bytes_wanted = gui::ExpertHelperWideBytes(rows, used, hidden, ff, hot);
+  char* region = nullptr;
+  if ((e = cudaMalloc(reinterpret_cast<void**>(&region), bytes_wanted)) != cudaSuccess)
+    return FailCuda(e, "wide scratch (one region)");
+  allocations.push_back(region);
+  if ((e = cudaMemset(region, 0, bytes_wanted)) != cudaSuccess) return FailCuda(e, "wide scratch clear");
+  size_t at = 0;
+  const auto take = [&](auto*& p, size_t bytes_of) {
+    p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(region + at);
+    at += gui::RegionBuffer(bytes_of);
+  };
+  const size_t compact = slots + size_t{16} * hot;
+  if (rk::RoutedCompactRows(slots, hot) > compact) return Fail(GUFO_CUDA_INTERNAL, "wide row map bound is too small");
+  wide_tile_cap = wide_lay.tile_cap;
+  take(wx, size_t{rows} * hidden * 2);
+  take(ww, slots * 4);
+  take(wids, slots * 4);
+  take(wcounts, size_t{hot} * 4);
+  take(wcursors, size_t{hot} * 4);
+  take(wbounds, size_t{hot + 1} * 4);
+  take(wrows_token, compact * 4);
+  take(wrows_slot, compact * 4);
+  take(wtiles, 4 * wide_tile_cap * 4);
+  take(wup, slots * ff * 2);
+  take(wdown, slots * hidden * 2);
+  take(wpartial, size_t{rows} * hidden * 4);
+  take(wzeros, size_t{rows} * hidden * 4);
+  take(wzero_gate, 64);
+  if (at > bytes_wanted)
+    return Fail(GUFO_CUDA_INTERNAL, "wide scratch accounting: carved " + std::to_string(at) + " of " + std::to_string(bytes_wanted));
+  wide_rows = rows;
+  std::fprintf(stderr, "[cuda-plugin] expert helper wide route: %u rows, %.1f MiB scratch\n", rows,
+               static_cast<double>(bytes_wanted) / (1 << 20));
+  return GUFO_CUDA_OK;
+}
+
+gufo_cuda_status gufo_cuda_expert_helper::LaunchWide(uint32_t l, uint32_t n) {
+  using namespace gufo::cuda::plugin_internal;
+  if (poisoned) return Fail(GUFO_CUDA_DEVICE_LOST, "helper poisoned by an earlier CUDA failure: " + error);
+  if (wide_rows == 0 || n == 0 || n > wide_rows || l >= layers || !layer[l].served)
+    return Fail(GUFO_CUDA_UNSUPPORTED_SHAPE, "wide pass shape (layer " + std::to_string(l) + ", n=" + std::to_string(n) + ")");
+  gufo::cuda::plugin_internal::DeviceScope scope(device);
+  if (scope.status != cudaSuccess) return FailCuda(scope.status, "cudaSetDevice");
+  const LayerData& d = layer[l];
+  // Tile map: 128-row tiles over each local expert's rows, from the counts the main device gathered.
+  const auto* counts_host = reinterpret_cast<const uint32_t*>(static_cast<const char*>(wide_host) + wide_lay.counts_offset);
+  auto* tiles_host = reinterpret_cast<int32_t*>(static_cast<char*>(wide_host) + wide_lay.tiles_offset) +
+                     size_t{wide_ring % 4} * wide_tile_cap;
+  int32_t* tiles_dev = wtiles + size_t{wide_ring % 4} * wide_tile_cap;
+  ++wide_ring;
+  uint32_t n_tiles = 0;
+  for (uint32_t j = 0; j < hot; ++j)
+    for (uint32_t t = 0; t < (counts_host[j] + 127) / 128; ++t) {
+      if (n_tiles >= wide_tile_cap) return Fail(GUFO_CUDA_INTERNAL, "wide tile map overflow");
+      tiles_host[n_tiles++] = static_cast<int32_t>(j | (t << 16));
+    }
+  auto* requests = reinterpret_cast<uint32_t*>(mailbox_dev + lay.RequestsOffset(l));
+  auto* answers = reinterpret_cast<uint32_t*>(mailbox_dev + lay.AnswersOffset(l));
+  auto* fault = reinterpret_cast<uint32_t*>(mailbox_dev + lay.fault_offset);
+  cudaError_t e;
+  if (n_tiles != 0 &&
+      (e = cudaMemcpyAsync(tiles_dev, tiles_host, size_t{n_tiles} * 4, cudaMemcpyHostToDevice, stream)) != cudaSuccess)
+    return FailCuda(e, "wide tile upload");
+  WaitRequestKernel<<<1, 1, 0, stream>>>(requests, answers, fault, l, timeout_ticks);
+  const uint32_t blocks = static_cast<uint32_t>(
+      std::min<size_t>(1024, std::max<size_t>(1, (size_t{n} * hidden / 8 + kThreads - 1) / kThreads)));
+  LoadWideKernel<<<blocks, kThreads, 0, stream>>>(wide_in, map_dev + size_t{l} * experts, fault, wx, wids, ww, n, hidden,
+                                                  used, experts);
+  if (n_tiles != 0) {
+    if ((e = cudaMemsetAsync(wcounts, 0, size_t{hot} * 4, stream)) != cudaSuccess) return FailCuda(e, "wide counts clear");
+    rk::ExpertCounts(wids, wcounts, n, hot, used, stream);
+    rk::RoutedCompact(wids, wcounts, wbounds, wcursors, wrows_token, wrows_slot, n, used, hot, stream);
+    const auto gate_type = d.gate_type == kQ5K ? rk::WeightType::kQ5_K : rk::WeightType::kQ4_K;
+    const auto down_type = d.down_type == kQ8_0 ? rk::WeightType::kQ8_0 : rk::WeightType::kQ5_1;
+    if (!rk::RoutedGatedF16Gemm(d.w[0], d.w[1], gate_type, wx, tiles_dev, n_tiles, wbounds, wrows_token, wrows_slot, wup,
+                                ff, hidden, stream) ||
+        !rk::RoutedF16Gemm(d.w[2], down_type, wup, tiles_dev, n_tiles, 128, wbounds, wrows_slot, wrows_slot, nullptr,
+                           nullptr, wdown, hidden, ff, stream))
+      return Fail(GUFO_CUDA_INTERNAL, "wide expert GEMM failed");
+  }
+  rk::MoeEpilogueVec4F16(wdown, ww, wzeros, wzero_gate, 0, wpartial, n, used, hidden, stream);
+  void* out_host = static_cast<char*>(wide_host) + wide_lay.out_offset;
+  if ((e = cudaMemcpyAsync(out_host, wpartial, size_t{n} * hidden * 4, cudaMemcpyDeviceToHost, stream)) != cudaSuccess)
+    return FailCuda(e, "wide partial download");
+  AnswerKernel<<<1, 1, 0, stream>>>(answers);
+  if ((e = cudaGetLastError()) != cudaSuccess) return FailCuda(e, "wide launch");
+  ++launched;
+  return GUFO_CUDA_OK;
+}
+
 gufo_cuda_status gufo_cuda_expert_helper::Sync() {
   if (poisoned) return Fail(GUFO_CUDA_DEVICE_LOST, "helper poisoned by an earlier CUDA failure: " + error);
   gufo::cuda::plugin_internal::DeviceScope scope(device);
@@ -318,6 +479,8 @@ void gufo_cuda_expert_helper::Destroy() {
   graphs.clear();
   if (registered) (void)cudaHostUnregister(mailbox_host);  // before the host unregisters it from HIP
   registered = false;
+  if (wide_registered) (void)cudaHostUnregister(wide_host);
+  wide_registered = false;
   for (void* p : allocations) (void)cudaFree(p);
   allocations.clear();
   map_dev = nullptr;  // inside the region freed above
@@ -358,11 +521,19 @@ gufo_cuda_status OpSync(Helper* h) {
   }
 }
 void OpNotePass(Helper* h) { ++h->passes; }
-gufo_cuda_status OpEnableWide(Helper* h, uint32_t) {
-  return h->Fail(GUFO_CUDA_UNSUPPORTED_SHAPE, "the wide (prefill) route is not supported by the CUDA helper in v1");
+gufo_cuda_status OpEnableWide(Helper* h, uint32_t rows, void* mailbox, uint64_t bytes) {
+  try {
+    return h->EnableWide(rows, mailbox, bytes);
+  } catch (...) {
+    return h->Fail(GUFO_CUDA_INTERNAL, "exception in expert helper");
+  }
 }
-gufo_cuda_status OpLaunchWide(Helper* h, uint32_t, uint32_t) {
-  return h->Fail(GUFO_CUDA_UNSUPPORTED_SHAPE, "the wide (prefill) route is not supported by the CUDA helper in v1");
+gufo_cuda_status OpLaunchWide(Helper* h, uint32_t layer, uint32_t n) {
+  try {
+    return h->LaunchWide(layer, n);
+  } catch (...) {
+    return h->Fail(GUFO_CUDA_INTERNAL, "exception in expert helper");
+  }
 }
 const char* OpLastError(const Helper* h) { return h->error.c_str(); }
 

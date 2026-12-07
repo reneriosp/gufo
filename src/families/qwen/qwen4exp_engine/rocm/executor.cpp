@@ -1621,16 +1621,16 @@ bool Executor::SetExpertHelper(std::unique_ptr<IExpertHelper> helper,
                 "the expert split and the layer split cannot be combined");
     return false;
   }
+  for (const auto& layer : model_->layers())
+    main_freed_ = main_freed_ || layer.cold_only;
   const char* wide = std::getenv("GUFO_EXPERT_WIDE");
-  // Off by default: it moves about half the prefill picks to the helper but
-  // measured no prefill gain (see the plan file); GUFO_EXPERT_WIDE=1 enables
-  // it.
-  if (wide != nullptr && std::atoi(wide) != 0 &&
+  // The wide (prefill) route: needed when the main device left experts out;
+  // otherwise off by default (it moves about half the prefill picks to the
+  // helper but measured no prefill gain; GUFO_EXPERT_WIDE=1 enables it).
+  if ((main_freed_ || (wide != nullptr && std::atoi(wide) != 0)) &&
       !helper->EnableWide(options_.max_batch, error_msg))
     return false;
   helper_ = std::move(helper);
-  for (const auto& layer : model_->layers())
-    main_freed_ = main_freed_ || layer.cold_only;
   return true;
 }
 

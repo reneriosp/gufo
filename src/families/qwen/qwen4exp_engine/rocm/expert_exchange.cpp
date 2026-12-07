@@ -133,7 +133,9 @@ std::unique_ptr<ExpertExchange> ExpertExchange::Create(
     std::int32_t next = 0;
     for (std::uint32_t e = 0; e < config.experts; ++e) {
       const bool freed = l < config.freed.size() && config.freed[l];
-      const bool is_hot = map[std::size_t{l} * config.experts + e] >= 0;
+      const bool is_hot = config.main_drops.empty()
+                              ? map[std::size_t{l} * config.experts + e] >= 0
+                              : config.main_drops[l][e] >= 0;
       cold[std::size_t{l} * config.experts + e] =
           freed ? (is_hot ? -1 : next++) : static_cast<std::int32_t>(e);
     }

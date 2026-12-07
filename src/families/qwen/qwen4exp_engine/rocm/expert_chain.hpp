@@ -29,7 +29,8 @@ namespace gufo::models::qwen4exp::rocm {
 /// the float sum order differs from a single helper's, so results are not
 /// bit-identical to a single-helper run.
 ///
-/// The wide (prefill) route and Rebalance are not supported.
+/// The wide (prefill) route chains the same way: each PostWide masks its
+/// experts out of `ids` in place. Rebalance is not supported.
 class ChainedExpertHelper final : public IExpertHelper {
 public:
   /// `helpers` in chain order (at least two); destroyed in reverse order.
@@ -75,10 +76,10 @@ public:
   }
 
   bool EnableWide(std::uint32_t rows, std::string* error_msg) override {
-    if (rows == 0)
-      return true;
-    return Fail(error_msg, "the wide (prefill) route is not supported with "
-                           "chained expert helpers");
+    for (auto& h : helpers_)
+      if (!h->EnableWide(rows, error_msg))
+        return false;
+    return true;
   }
   /// Launches every helper's side of the pass. If one fails, the ones already
   /// launched would wait for posts that never come: abandon them all.
@@ -92,10 +93,15 @@ public:
       }
     return true;
   }
-  bool LaunchWide(std::uint32_t, std::uint32_t,
+  bool LaunchWide(std::uint32_t layer, std::uint32_t n,
                   std::string* error_msg) override {
-    return Fail(error_msg, "the wide route is not supported with chained "
-                           "expert helpers");
+    for (auto& h : helpers_)
+      if (h->ServesWide(layer) && !h->LaunchWide(layer, n, error_msg)) {
+        for (auto& other : helpers_)
+          other->Abandon();
+        return false;
+      }
+    return true;
   }
   /// Every helper is checked (and resynchronized) even after a failure; the
   /// first error message is reported.
@@ -160,14 +166,30 @@ public:
       if (h->Serves(layer, n))
         h->WaitAdd(layer, out, n, stream);
   }
-  [[nodiscard]] std::uint32_t wide_rows() const noexcept override { return 0; }
-  [[nodiscard]] bool ServesWide(std::uint32_t) const noexcept override {
+  [[nodiscard]] std::uint32_t wide_rows() const noexcept override {
+    std::uint32_t rows = helpers_.front()->wide_rows();
+    for (const auto& h : helpers_)
+      rows = std::min(rows, h->wide_rows());
+    return rows;
+  }
+  [[nodiscard]] bool ServesWide(std::uint32_t layer) const noexcept override {
+    for (const auto& h : helpers_)
+      if (h->ServesWide(layer))
+        return true;
     return false;
   }
-  void PostWide(std::uint32_t, const __half*, std::int32_t*, float*,
-                std::uint32_t, hipStream_t) override {}
-  void WaitAddWide(std::uint32_t, float*, std::uint32_t,
-                   hipStream_t) const override {}
+  void PostWide(std::uint32_t layer, const __half* x_half, std::int32_t* ids,
+                float* weights, std::uint32_t n, hipStream_t stream) override {
+    for (auto& h : helpers_)
+      if (h->ServesWide(layer))
+        h->PostWide(layer, x_half, ids, weights, n, stream);
+  }
+  void WaitAddWide(std::uint32_t layer, float* out, std::uint32_t n,
+                   hipStream_t stream) const override {
+    for (const auto& h : helpers_)
+      if (h->ServesWide(layer))
+        h->WaitAddWide(layer, out, n, stream);
+  }
 
 private:
   static bool Fail(std::string* error_msg, const char* what) {

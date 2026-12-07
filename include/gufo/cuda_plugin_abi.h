@@ -119,8 +119,10 @@ typedef struct gufo_cuda_expert_helper_ops {
   gufo_cuda_status (*synchronize)(gufo_cuda_expert_helper* h);
   /* Statistics only. */
   void (*note_pass)(gufo_cuda_expert_helper* h);
-  /* Wide route and rebalance are not supported in v1: return GUFO_CUDA_UNSUPPORTED_SHAPE. */
-  gufo_cuda_status (*enable_wide)(gufo_cuda_expert_helper* h, uint32_t rows);
+  /* Wide (prefill) route. enable_wide allocates scratch for passes of up to `rows` rows and registers the wide mailbox
+   * (layout ExpertWideLayout::Compute(rows, used, hidden, hot_per_layer)); launch_wide queues one layer once the main
+   * device's PostWide of it has completed. Rebalance is not supported. */
+  gufo_cuda_status (*enable_wide)(gufo_cuda_expert_helper* h, uint32_t rows, void* wide_mailbox, uint64_t wide_bytes);
   gufo_cuda_status (*launch_wide)(gufo_cuda_expert_helper* h, uint32_t layer, uint32_t n);
   /* Text of the last failure of this helper (never NULL). */
   const char* (*last_error)(const gufo_cuda_expert_helper* h);

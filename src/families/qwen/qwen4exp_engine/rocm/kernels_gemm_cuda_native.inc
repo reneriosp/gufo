@@ -298,7 +298,7 @@ __launch_bounds__(256) __global__
   }
 }
 
-/// Down projection (Q5_K / Q8_0 weights, F16 rows in and out) over 128-token
+/// Down projection (Q5_1 / Q5_K / Q8_0 weights, F16 rows in and out) over 128-token
 /// tiles; each wave owns 16 rows (g and g + 8 of its lane).
 template<WeightType kType>
 __launch_bounds__(256) __global__
@@ -310,7 +310,11 @@ __launch_bounds__(256) __global__
                                    const std::int32_t* __restrict__ rows_out,
                                    __half* __restrict__ out, std::size_t m,
                                    std::size_t k) {
-  static_assert(kType == WeightType::kQ5_K || kType == WeightType::kQ8_0);
+  static_assert(kType == WeightType::kQ5_1 || kType == WeightType::kQ5_K || kType == WeightType::kQ8_0);
+  constexpr bool kQ51 = kType == WeightType::kQ5_1;
+  // 24-byte Q5_1 blocks (d | m, 32 high bits, 16 code bytes) start on 8-byte
+  // boundaries: only 8- and 4-byte loads of them.
+  constexpr int kBlockBytes = kQ51 ? 24 : 34;
   constexpr int BN = 128;
   constexpr int BK = 2;  // K32 blocks per stage
   constexpr int kTokTiles = BN / 16;
@@ -334,7 +338,7 @@ __launch_bounds__(256) __global__
   const int num_kb = static_cast<int>(k / 32);
   const int m_i = static_cast<int>(m);
   const std::size_t row_bytes =
-      kQ5K ? (k / 256) * kQ5KBlockBytes : (k / 32) * 34;
+      kQ5K ? (k / 256) * kQ5KBlockBytes : (k / 32) * kBlockBytes;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int wave_id = tid >> 5;
@@ -377,6 +381,8 @@ __launch_bounds__(256) __global__
   std::uint32_t q5k_c[2][2][2];         // [set][row][half] code words (nibble group)
   std::uint32_t q8_d[2][2][BK];         // [set][row][kb] scale
   std::uint32_t q8_c[2][2][BK][2];      // [set][row][kb][half] code words
+  uint2 q51_head[2][2][BK];             // [set][row][kb] d | m, high bits
+  std::uint32_t q51_c[2][2][BK];        // [set][row][kb] code word t4
   uint4 a_data[kActFetch];
 #pragma unroll
   for (int i = 0; i < kActFetch; ++i)
@@ -395,6 +401,13 @@ __launch_bounds__(256) __global__
         // chunks 3 + (sb32 / 2) * 2 + {0, 1}; word t of each
         q5k_c[S][r][0] = sb[12 + ((sb32 / 2) * 8) + t4];
         q5k_c[S][r][1] = sb[12 + ((sb32 / 2) * 8) + 4 + t4];
+      } else if constexpr (kQ51) {
+#pragma unroll
+        for (int b = 0; b < BK; ++b) {
+          const std::uint8_t* blk = w_row[r] + ((kb0 + b) * kBlockBytes);
+          q51_head[S][r][b] = *reinterpret_cast<const uint2*>(blk);
+          q51_c[S][r][b] = *reinterpret_cast<const std::uint32_t*>(blk + 8 + (4 * t4));
+        }
       } else {
 #pragma unroll
         for (int b = 0; b < BK; ++b) {
@@ -417,7 +430,7 @@ __launch_bounds__(256) __global__
   for (int j = 0; j < kTokTiles; ++j)
     acc[j] = v8f{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
 
-  constexpr float kMagic = kQ5K ? -1024.0F : -1152.0F;
+  constexpr float kMagic = kQ5K || kQ51 ? -1024.0F : -1152.0F;
   const __half2 magic = __floats2half2_rn(kMagic, kMagic);
   const auto compute_stage = [&]<int S>(int kb0) GUFO_INLINE_LAMBDA {
 #pragma unroll
@@ -428,6 +441,8 @@ __launch_bounds__(256) __global__
         std::uint32_t scale_bias;
         if constexpr (kQ5K) {
           scale_bias = KQuantScaleBias(q5k_h[S][r], (kb0 % 8) + kb, row_live[r]);
+        } else if constexpr (kQ51) {
+          scale_bias = q51_head[S][r][kb].x;  // half2 (d, m)
         } else {
           scale_bias = row_live[r] ? q8_d[S][r][kb] : 0U;  // half2 (d, 0)
         }
@@ -440,6 +455,10 @@ __launch_bounds__(256) __global__
           if constexpr (kQ5K) {
             nib = ((q5k_c[S][r][half] >> (4U * kb)) & 0x0F0F0F0FU) |
                   SpreadHighBits(GatherBit(q5k_qh[S][r][half], (kb0 % 8) + kb));
+          } else if constexpr (kQ51) {
+            // Elements 16 * half .. + 15: low or high nibbles, high bits from the same half of the word.
+            nib = ((q51_c[S][r][kb] >> (4U * half)) & 0x0F0F0F0FU) |
+                  SpreadHighBits((q51_head[S][r][kb].y >> (16 * half + 4 * t4)) & 0xFU);
           } else {
             nib = q8_c[S][r][kb][half] ^ 0x80808080U;
           }

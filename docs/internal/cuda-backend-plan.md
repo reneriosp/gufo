@@ -303,3 +303,13 @@ No guessed reserve on discrete cards (only the iGPU keeps 4 GiB). The plugin run
 - Greedy goldens and long answers identical on/off; 3 cancelled prefills followed by identical answers.
 - Memory: two more 32 MiB buffers plus 2 MiB for the copy streams, all in the plan (planned = used). The auto range is one layer shorter (17-38).
 - Tried, no gain: downloading in 256 KiB pieces.
+
+## 17. EXPERT_FREE with any mix of helpers (2026-12-06) [measured]
+The CUDA expert helper has the wide (prefill) route, the chain forwards it, and in a chain the last helper renumbers the main device's experts for the union of the hot sets. Both helpers' wide scratch (1227 MiB at 14336 rows) is taken out of their budgets; the HIP helper allocates it before the experts and keeps 96 MiB (ROCm reports memory free on the R9700 that it cannot allocate: failed with 17 MiB spare, works with 98). Q5_1 routed down now runs on NVIDIA (native kernel, bit-exact to the emulation; the emulated path's misaligned 16-byte load is fixed).
+Flash-Next, 32k, 1 session, no NPU. iGPU memory without freeing: 83 GiB.
+| helpers (EXPERT_FREE=1) | iGPU GiB | warm decode code/prose/JSON/B-tree | 17-22k prefill tok/s |
+|---|---|---|---|
+| 5070 Ti | 70 | 79-85 / 49 / 107 / 66 | 1340-1480 (not freed: 1660-1850) |
+| R9700 | 54 | 84 / 54 / 119 / 70 | 1690-1850 (not freed: 1680-1840) |
+| R9700 + 5070 Ti | 40 | 78 / 55 / 118 / 73 | 1300-1470 (not freed: 1620-1830) |
+Long-prompt answers correct in all. Not tested with EXPERT_FREE: NPU, paged KV/preemption under load, several sessions, long contexts, vision, soak.

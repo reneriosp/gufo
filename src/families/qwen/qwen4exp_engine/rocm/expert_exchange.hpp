@@ -37,6 +37,10 @@ struct ExpertExchangeConfig {
   /// Per layer, size `experts`: expert -> local index on the helper or -1.
   /// (`LocalFromHotIds` builds one row from a list of hot expert ids.)
   std::vector<std::vector<std::int32_t>> local;
+  /// The experts the main device left out of the freed layers (>= 0 = left
+  /// out); empty = `local`. In a chain the last helper renumbers for all of
+  /// them: it gets the union of the hot sets here.
+  std::vector<std::vector<std::int32_t>> main_drops;
   /// Wall-clock rates (kHz) used for the spin timeout: the helper device's
   /// (0: same as main) ; < 0 = unknown, then both fall back to 100000.
   int helper_khz{0};

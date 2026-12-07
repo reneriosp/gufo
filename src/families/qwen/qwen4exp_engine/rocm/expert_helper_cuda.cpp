@@ -95,17 +95,19 @@ public:
     return p_.share;
   }
 
+  // The wide mailbox exists already (the exchange enables first).
   bool EnableWide(std::uint32_t rows, std::string* error_msg) override {
-    if (rows == 0)
+    if (rows == 0 || wide_)
       return true;
-    return Fail(error_msg,
-                "the wide (prefill) route is not supported by the CUDA expert "
-                "helper in this version (unset GUFO_EXPERT_WIDE)");
+    wide_ = true;
+    return Check(p_.ops->enable_wide(p_.helper, rows, p_.mailbox->wide_host(),
+                                     p_.mailbox->wide_size()),
+                 "enable_wide", error_msg);
   }
-  bool LaunchWide(std::uint32_t, std::uint32_t, std::string* error_msg) override {
-    return Fail(error_msg,
-                "the wide (prefill) route is not supported by the CUDA expert "
-                "helper in this version");
+  bool LaunchWide(std::uint32_t layer, std::uint32_t n,
+                  std::string* error_msg) override {
+    return Check(p_.ops->launch_wide(p_.helper, layer, n), "launch_wide",
+                 error_msg);
   }
   int Rebalance(std::span<const double>, std::uint32_t, std::uint32_t,
                 std::string* error_msg) override {
@@ -187,6 +189,7 @@ private:
   }
 
   Parts p_;
+  bool wide_{false};
   std::uint64_t passes_{0};
   std::vector<std::uint32_t> logged_;
   std::string decode_stats_path_;
@@ -194,20 +197,18 @@ private:
 
 }  // namespace
 
-std::unique_ptr<IExpertHelper> CreateCudaExpertHelper(
-    const ModelWeights& weights, const ExpertHelper::Options& options,
-    std::string* error_msg, std::string* device_name) {
-  const Config& c = weights.config;
+namespace {
+
+// The card the helper goes on, with its free memory.
+bool PickDevice(const gufo_cuda_plugin_v1** api_out, std::int32_t* index_out,
+                gufo_cuda_device_info* info, std::uint64_t* free_out,
+                std::string* error_msg) {
   std::string load_error;
   const gufo_cuda_plugin_v1* api = gufo::cuda::LoadPlugin(&load_error);
-  if (api == nullptr) {
-    Fail(error_msg, load_error);
-    return nullptr;
-  }
-  if (api->create_expert_helper == nullptr) {
-    Fail(error_msg, "the CUDA plugin was built without the expert helper");
-    return nullptr;
-  }
+  if (api == nullptr)
+    return Fail(error_msg, load_error);
+  if (api->create_expert_helper == nullptr)
+    return Fail(error_msg, "the CUDA plugin was built without the expert helper");
   const auto plugin_error = [&](const char* what, gufo_cuda_status st) {
     const char* detail = api->get_last_error != nullptr ? api->get_last_error() : "";
     Fail(error_msg, std::string(what) + ": " + StatusName(st) + ": " +
@@ -221,22 +222,29 @@ std::unique_ptr<IExpertHelper> CreateCudaExpertHelper(
     if (const auto st = api->select_device_by_uuid_or_pci(spec, &index);
         st != GUFO_CUDA_OK) {
       plugin_error((std::string("GUFO_CUDA_DEVICE=") + spec + " names no CUDA device").c_str(), st);
-      return nullptr;
+      return false;
     }
   }
-  gufo_cuda_device_info info{};
-  info.size = sizeof(info);
-  if (const auto st = api->get_device_info(index, &info); st != GUFO_CUDA_OK) {
+  info->size = sizeof(*info);
+  if (const auto st = api->get_device_info(index, info); st != GUFO_CUDA_OK) {
     plugin_error("cannot query the CUDA device", st);
-    return nullptr;
+    return false;
   }
-  std::uint64_t free_bytes = info.free_bytes;
+  std::uint64_t free_bytes = info->free_bytes;
   if (api->query_memory != nullptr) {
     std::uint64_t f = 0, t = 0;
     if (api->query_memory(index, &f, &t) == GUFO_CUDA_OK && f != 0)
       free_bytes = f;
   }
 
+  *api_out = api;
+  *index_out = index;
+  *free_out = free_bytes;
+  return true;
+}
+
+// Options with the helper's own memory added to the reserve.
+ExpertHelper::Options PlannedOptions(const Config& c, const ExpertHelper::Options& options) {
   // Hot sets from the byte budget (no HIP device involved). The helper's own memory is computed exactly (fixed buffers,
   // the quantized tier's scratch block, the driver's 2 MiB granule on its two regions, 256-byte alignment of the three
   // tensors per layer); only the user's reserve (default 0) is headroom.
@@ -247,9 +255,47 @@ std::unique_ptr<IExpertHelper> CreateCudaExpertHelper(
       2 * gufo::cuda::kAllocGranule + std::uint64_t{3} * gufo::cuda::kRegionAlign * c.num_layers;
   ExpertHelper::Options planned_options = options;
   planned_options.reserve_bytes = options.reserve_bytes + own_bytes;
+  return planned_options;
+}
+
+}  // namespace
+
+bool PlanCudaExpertHelper(const ModelWeights& weights,
+                          const ExpertHelper::Options& options, bool free_main,
+                          ExpertPlan* plan, std::string* error_msg) {
+  const gufo_cuda_plugin_v1* api = nullptr;
+  std::int32_t index = 0;
+  gufo_cuda_device_info info{};
+  std::uint64_t free_bytes = 0;
+  return PickDevice(&api, &index, &info, &free_bytes, error_msg) &&
+         ExpertHelper::MakePlanForBudget(weights, PlannedOptions(weights.config, options),
+                                         free_main, free_bytes, plan, error_msg);
+}
+
+std::unique_ptr<IExpertHelper> CreateCudaExpertHelper(
+    const ModelWeights& weights, const ExpertHelper::Options& options,
+    std::string* error_msg, std::string* device_name,
+    const ExpertPlan* given, const ExpertPlan* drops) {
+  const Config& c = weights.config;
+  const gufo_cuda_plugin_v1* api = nullptr;
+  std::int32_t index = 0;
+  gufo_cuda_device_info info{};
+  std::uint64_t free_bytes = 0;
+  if (!PickDevice(&api, &index, &info, &free_bytes, error_msg))
+    return nullptr;
+  const auto plugin_error = [&](const char* what, gufo_cuda_status st) {
+    const char* detail = api->get_last_error != nullptr ? api->get_last_error() : "";
+    Fail(error_msg, std::string(what) + ": " + StatusName(st) + ": " +
+                        (detail != nullptr ? detail : ""));
+  };
+  const ExpertHelper::Options planned_options = PlannedOptions(c, options);
+  const std::uint64_t fixed_bytes = gufo::cuda::ExpertHelperFixedBytes(
+      c.num_layers, c.num_experts, c.num_experts_used, c.hidden_size, c.expert_ff);
   ExpertPlan plan;
-  if (!ExpertHelper::MakePlanForBudget(weights, planned_options, /*free_main=*/false,
-                                       free_bytes, &plan, error_msg))
+  if (given != nullptr)
+    plan = *given;
+  else if (!ExpertHelper::MakePlanForBudget(weights, planned_options, /*free_main=*/false,
+                                            free_bytes, &plan, error_msg))
     return nullptr;
   const std::uint32_t layers = c.num_layers;
   const std::uint32_t experts = c.num_experts;
@@ -321,6 +367,9 @@ std::unique_ptr<IExpertHelper> CreateCudaExpertHelper(
   xc.served = plan.served;
   xc.wide_ok = wide_ok;
   xc.local = plan.local;
+  xc.freed = plan.freed;
+  if (drops != nullptr)
+    xc.main_drops = drops->local;
   xc.helper_khz = 0;  // same tick rate as the main device; each side times itself out
   std::unique_ptr<ExpertExchange> exchange =
       ExpertExchange::Create(*mailbox, xc, error_msg);
@@ -387,9 +436,18 @@ std::unique_ptr<IExpertHelper> CreateCudaExpertHelper(
 
 #else  // built without CUDA support
 
+bool PlanCudaExpertHelper(const ModelWeights&, const ExpertHelper::Options&, bool,
+                          ExpertPlan*, std::string* error_msg) {
+  if (error_msg != nullptr)
+    *error_msg =
+        "expert split (CUDA): this build has no CUDA support (configure with "
+        "-DGUFO_ENABLE_CUDA=ON)";
+  return false;
+}
+
 std::unique_ptr<IExpertHelper> CreateCudaExpertHelper(
     const ModelWeights&, const ExpertHelper::Options&, std::string* error_msg,
-    std::string*) {
+    std::string*, const ExpertPlan*, const ExpertPlan*) {
   if (error_msg != nullptr)
     *error_msg =
         "expert split (CUDA): this build has no CUDA support (configure with "
