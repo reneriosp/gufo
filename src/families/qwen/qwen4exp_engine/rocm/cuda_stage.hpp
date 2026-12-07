@@ -39,7 +39,7 @@ public:
   };
 
   /// `spec` is "auto" (the longest range counted back from the last layer that
-  /// fits the card, less GUFO_CUDA_STAGE_RESERVE_MIB, default 1536) or "a:b".
+  /// fits the card, less GUFO_CUDA_STAGE_RESERVE_MIB, default 64) or "a:b".
   /// Loads the plugin and reads the card's free memory; no allocation yet.
   /// False with a message in `error` when nothing fits or the build has no CUDA.
   [[nodiscard]] static bool MakePlan(const ModelWeights& weights,

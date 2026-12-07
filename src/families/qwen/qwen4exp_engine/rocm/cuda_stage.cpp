@@ -257,8 +257,8 @@ bool CudaLayerStage::MakePlan(const ModelWeights& w, std::uint32_t max_context, 
   // Per layer inputs of the budget calculator.
   gufo::cuda::BudgetInput in;
   in.free_vram_bytes = free_bytes;
-  in.margin_bytes = EnvMiB("GUFO_CUDA_STAGE_RESERVE_MIB", 1536) << 20;
-  in.context_overhead_bytes = std::uint64_t{600} << 20;
+  in.margin_bytes = EnvMiB("GUFO_CUDA_STAGE_RESERVE_MIB", 64) << 20;
+  in.context_overhead_bytes = std::uint64_t{192} << 20;  // module load etc.; the CUDA context is already out of the free memory
   std::uint32_t wide_rows = 1024;
   if (const char* v = std::getenv("GUFO_CUDA_STAGE_WIDE_ROWS"); v != nullptr && v[0] != '\0')
     wide_rows = static_cast<std::uint32_t>(std::max(0, std::atoi(v)));

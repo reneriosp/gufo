@@ -56,7 +56,7 @@
 #           EXPERT_FREE=1 leaves the hot experts out of the iGPU's upload altogether (about 27 GiB of RAM back; the R9700
 #           then holds the only copy and prefill goes through it too; layers the helper cannot serve completely keep theirs).
 #           An alternative to `split`, not combined with it. EXPERT_COUNT=N (hot experts per layer, default: what fits),
-#           EXPERT_RESERVE_MIB (R9700 memory kept free, default 4096), EXPERT_HOT=<file> (routing histogram ranking the
+#           EXPERT_RESERVE_MIB (R9700 memory kept free, default 512; 4096 only on an integrated GPU), EXPERT_HOT=<file> (routing histogram ranking the
 #           experts; default tools/expert-hot/qwen38-flash-next.txt: decode picks over 46 varied prompts, thinking on and off), EXPERT_DECODE_STATS=<file> (the server rewrites it
 #           with how often each expert was picked in decode passes: the same format, to use as EXPERT_HOT; its log
 #           line "[expert-split] ... hot experts took N% of decode picks" shows how well the hot sets fit the workload).
@@ -68,10 +68,10 @@
 #                             refused with a CUDA helper.
 #           --split layers    each GPU runs different layers: Flash-Next igpu,r9700 (= the old `split`); Qwen4 (--model qwen4) r9700,cuda = the R9700 holds the
 #                             first and the last layers, the NVIDIA card a range in between (GUFO_CUDA_STAGE=auto|a:b: the largest range that fits the card,
-#                             less GUFO_CUDA_STAGE_RESERVE_MIB; CUDA_STAGE_LAYERS=a:b picks it yourself, a >= 2, b < 40); container gufo-qwen4-r9700, port 8083.
+#                             less GUFO_CUDA_STAGE_RESERVE_MIB (default 64); CUDA_STAGE_LAYERS=a:b picks it yourself, a >= 2, b < 40); container gufo-qwen4-r9700, port 8083.
 #           A single GPU needs no --split: --gpu igpu, --gpu r9700. For the NVIDIA card the launcher passes the /dev/nvidia* nodes, a read-only bind of the
 #           host's libcuda (LIBCUDA=<file> overrides the lookup), GUFO_CUDA_DEVICE=<PCI address from nvidia-smi> (CUDA_PCI=<address> picks the card) and
-#           CUDA_DEVICE_ORDER=PCI_BUS_ID, and refuses when nvidia-smi or the card is missing or it has under 4 GiB free. The plugin libgufo_cuda.so must sit
+#           CUDA_DEVICE_ORDER=PCI_BUS_ID, and refuses when nvidia-smi or the card is missing or it has under 1 GiB free. The plugin libgufo_cuda.so must sit
 #           next to the gufo binary (a GUFO_ENABLE_CUDA=ON build puts it there). See docs/internal/cuda-backend-plan.md.
 #   DRY_RUN=1 (any mode) prints the final `podman run` command, one argument per line, and exits without running anything.
 #   The HIP device of each card is looked up by its KFD gfx_target_version (gfx1151 = 110501, gfx1201 = 120001),
@@ -624,7 +624,7 @@ if [ -n "$CUDA_MODE" ]; then
   case "$cuda_pci" in ????????:*) cuda_pci=${cuda_pci#????} ;; esac   # nvidia-smi: 00000000:03:00.0 -> 0000:03:00.0
   cuda_pci=$(echo "$cuda_pci" | tr 'A-F' 'a-f')
   case "$cuda_free" in ''|*[!0-9]*) echo "NVIDIA GPU ($CUDA_MODE): cannot read the free memory of $cuda_pci (got '$cuda_free')" >&2; exit 1 ;; esac
-  [ "$cuda_free" -ge 4096 ] || { echo "NVIDIA GPU ($CUDA_MODE): the NVIDIA GPU $cuda_pci has only $cuda_free MiB free (need at least 4096); stop whatever uses it" >&2; exit 1; }
+  [ "$cuda_free" -ge 1024 ] || { echo "NVIDIA GPU ($CUDA_MODE): the NVIDIA GPU $cuda_pci has only $cuda_free MiB free (need at least 1024); stop whatever uses it" >&2; exit 1; }
   cuda_lib=${LIBCUDA:-}
   if [ -z "$cuda_lib" ]; then
     [ -e "/usr/lib/x86_64-linux-gnu/libcuda.so.$cuda_drv" ] && cuda_lib=/usr/lib/x86_64-linux-gnu/libcuda.so.$cuda_drv

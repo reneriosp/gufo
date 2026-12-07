@@ -496,6 +496,18 @@ std::shared_ptr<Model> Model::Load(
     if (const char* v = std::getenv("GUFO_EXPERT_HOT");
         v != nullptr && v[0] != '\0')
       helper_options.hot_file = v;
+    // Only an integrated GPU (shared with the PC's RAM) needs a large reserve;
+    // a discrete helper card keeps just 512 MiB for its own scratch.
+    {
+      int integrated = 1;
+      if (hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated,
+                                helper_options.device) != hipSuccess) {
+        (void)hipGetLastError();
+        integrated = 1;
+      }
+      if (integrated == 0)
+        helper_options.reserve_bytes = std::uint64_t{512} << 20;
+    }
     if (const char* v = std::getenv("GUFO_EXPERT_RESERVE_MIB");
         v != nullptr && v[0] != '\0')
       helper_options.reserve_bytes = std::uint64_t(std::atoll(v)) << 20;
@@ -534,7 +546,7 @@ std::shared_ptr<Model> Model::Load(
       return nullptr;
     }
     expert_cuda = true;
-    cuda_options.reserve_bytes = std::uint64_t{1536} << 20;
+    cuda_options.reserve_bytes = std::uint64_t{256} << 20;  // an eGPU: the context is already out of the free memory it reports
     const char* count_name =
         expert_split ? "GUFO_EXPERT_CUDA_COUNT" : "GUFO_EXPERT_COUNT";
     const char* reserve_name = expert_split ? "GUFO_EXPERT_CUDA_RESERVE_MIB"
@@ -745,7 +757,7 @@ std::shared_ptr<Model> Model::Load(
   // Expert split: GUFO_EXPERT_DEVICE=<hip device> keeps a copy of each layer's
   // hottest routed experts there. GUFO_EXPERT_HOT=<histogram> ranks them
   // (GUFO_EXPERT_STATS output), GUFO_EXPERT_COUNT fixes how many per layer
-  // (default: what fits, less GUFO_EXPERT_RESERVE_MIB, default 4096).
+  // (default: what fits, less GUFO_EXPERT_RESERVE_MIB, default 4096 on an integrated GPU, 512 on a discrete one).
   // GUFO_EXPERT_FREE=1 leaves those copies out of the main device altogether
   // (the wide route then serves prefill too).
   std::unique_ptr<rocm::IExpertHelper> chain_first;  // HIP helper of a chain
