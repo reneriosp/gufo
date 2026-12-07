@@ -332,7 +332,13 @@ bool Executor::ForwardPipelined(Session& session,
       }
       bool ok = false;
       try {
-        ok = worker_error.empty() && run_back(j);
+        // The stage's output copy of this part may still be in flight.
+      ok = worker_error.empty() &&
+           (!cuda_stage_ ||
+            cuda_stage_->WaitOutput(static_cast<std::uint32_t>(j % 3)));
+      if (!ok && worker_error.empty())
+        worker_error = "CUDA layer stage output copy failed";
+      ok = ok && run_back(j);
       } catch (const std::exception& e) {
         worker_error = e.what();
       }
@@ -349,6 +355,9 @@ bool Executor::ForwardPipelined(Session& session,
   // in order, on its own thread: while it works on part j the front computes
   // part j + 1 and the back finishes part j - 1.
   std::thread stage_worker;
+  // Non-zero once the front half of a part has written its rows (read by the
+  // stage between layers, to start that part's upload early).
+  std::vector<std::uint32_t> written(parts + 1, 0);
   if (cuda_stage_) {
     stage_worker = std::thread([&] {
       for (std::size_t j = 0; j < parts; ++j) {
@@ -361,10 +370,16 @@ bool Executor::ForwardPipelined(Session& session,
         bool ok = false;
         std::string error;
         try {
-          ok = cuda_stage_->Forward(
+          ok = cuda_stage_->ForwardOverlapped(
               &session, start0 + static_cast<std::uint32_t>(first[j]),
-              static_cast<std::uint32_t>(first[j + 1] - first[j]), false,
-              PrefillBuffer(j), &error);
+              static_cast<std::uint32_t>(first[j + 1] - first[j]),
+              PrefillBuffer(j),
+              j + 1 < parts ? PrefillBuffer(j + 1) : nullptr,
+              j + 1 < parts
+                  ? static_cast<std::uint32_t>(first[j + 2] - first[j + 1])
+                  : 0,
+              &written[j + 1],
+              static_cast<std::uint32_t>(j % 3), &error);
         } catch (const std::exception& e) {
           error = e.what();
         }
@@ -417,6 +432,8 @@ bool Executor::ForwardPipelined(Session& session,
                         error_msg, {}, following);
     } catch (...) {
       join_all();
+      if (cuda_stage_)
+        cuda_stage_->Flush();
       res_out_prefill_ = split_res_[0];
       throw;
     }
@@ -425,6 +442,7 @@ bool Executor::ForwardPipelined(Session& session,
       // (Without a CUDA stage the old behaviour stays: the part is submitted
       // even when its front half failed; the loop ends and sets `stop`.)
       if (ok || !cuda_stage_) {
+        __atomic_store_n(&written[j], 1U, __ATOMIC_RELEASE);
         submitted = j + 1;
         if (!cuda_stage_)
           staged = j + 1;
@@ -443,6 +461,8 @@ bool Executor::ForwardPipelined(Session& session,
   if (stage_worker.joinable())
     stage_worker.join();
   worker.join();
+  if (cuda_stage_)
+    cuda_stage_->Flush();
   res_out_prefill_ = split_res_[0];
   pb->res_in_host_ = split_res_[0];
   if (ok && (!worker_error.empty() || !stage_error.empty()))

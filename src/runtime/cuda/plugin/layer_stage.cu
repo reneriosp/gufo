@@ -46,6 +46,8 @@ constexpr uint32_t kAttnSplits = 8;    // executor_internal.hpp
 constexpr uint32_t kRollbackRows = 7;  // RollbackRows::rows
 constexpr size_t kAlign = 256;         // every region inside an arena starts on this boundary
 constexpr size_t kGranule = size_t{2} << 20;  // cudaMalloc rounds a region up to this
+// Device memory the driver takes for the two copy streams of the wide route (measured: used - planned on sm_120).
+constexpr uint64_t kCopyStreamBytes = 2ULL << 20;
 // Scratch arena of the quantized GEMM tier (decode passes of up to 8 rows): ONE block allocated at create. The largest
 // simultaneous use is read back after the warm-up and logged; the stage fails if a pass would need more.
 constexpr size_t kMmqPoolBytes = size_t{2} << 20;
@@ -325,7 +327,14 @@ struct gufo_cuda_stage {
     int32_t* tiles_host = nullptr;    // pinned
     size_t tiles_capacity = 0;
     cudaEvent_t counts_ready = nullptr;
+    float *res_next = nullptr, *res_out = nullptr;  // overlapped copies: prefetched input, snapshot being downloaded
   } w;
+  cudaStream_t up_stream = nullptr, down_stream = nullptr;
+  cudaEvent_t up_done = nullptr, snap_done = nullptr, down_done[3] = {};
+  const float* pre_in = nullptr;  // host rows now in (or on the way to) w.res_next
+  uint32_t pre_rows = 0;
+  gufo_cuda_status WideWait(uint32_t slot);
+  void WideFlush();
   struct WideState {
     enum Norm { kNone, kF32, kF16 } norm = kNone;
     const void* half_src = nullptr;
@@ -358,7 +367,8 @@ struct gufo_cuda_stage {
   }
   gufo_cuda_status BuildWide(const Config* c);
   gufo_cuda_status ForwardWide(gufo_cuda_stage_session* s, uint32_t n, const uint32_t* positions, const float* in, float* out,
-                               uint32_t flags);
+                               uint32_t flags, const float* next_in = nullptr, uint32_t next_rows = 0,
+                               const uint32_t* next_ready = nullptr, int slot = -1);
   gufo_cuda_status RegisterHost(void* ptr, uint64_t bytes);
   void UnregisterHost(void* ptr);
   bool WPrepHalf(const float* x, uint32_t n, uint32_t cols, bool bf16);
@@ -810,7 +820,8 @@ gufo_cuda_status gufo_cuda_stage::CheckPlan(const char* what, uint64_t extra_pla
   size_t free_b = 0, total_b = 0;
   if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return GUFO_CUDA_OK;
   const uint64_t used_now = free_at_start > free_b ? free_at_start - free_b : 0;
-  const uint64_t own = AlignUp(arena_size, kGranule) + AlignUp(mmq_pool, kGranule) + extra_planned;
+  const uint64_t own = AlignUp(arena_size, kGranule) + AlignUp(mmq_pool, kGranule) + extra_planned +
+                       (wide_rows != 0 ? gufo::cuda::plugin_internal::stage::kCopyStreamBytes : 0);
   char text[256];
   std::snprintf(text, sizeof text, "weights %.1f + scratch %.1f (wide %.1f) + quantized-tier %.1f + state %.1f MiB, 2 MiB rounding included",
                 static_cast<double>(weight_bytes ? weight_bytes : arena_used) / (1 << 20), static_cast<double>(counted) / (1 << 20),
@@ -1086,6 +1097,7 @@ gufo_cuda_status gufo_cuda_stage::SetPosition(gufo_cuda_stage_session* s, uint32
 gufo_cuda_status gufo_cuda_stage::ResetSession(gufo_cuda_stage_session* s) {
   if (poisoned) return Fail(GUFO_CUDA_DEVICE_LOST, "stage poisoned by an earlier CUDA failure: " + error);
   if (s == nullptr || s != session) return Fail(GUFO_CUDA_INVALID_ARGUMENT, "reset_session: unknown session");
+  WideFlush();
   DeviceScope scope(device);
   if (scope.status != cudaSuccess) return FailCuda(scope.status, "cudaSetDevice");
   const size_t conv_elems = size_t{conv_kernel - 1} * channels;
@@ -1227,7 +1239,12 @@ gufo_cuda_status gufo_cuda_stage::Rollback(gufo_cuda_stage_session* s, uint32_t 
 void gufo_cuda_stage::Destroy() {
   DeviceScope scope(device);
   if (stream != nullptr) (void)cudaStreamSynchronize(stream);
+  WideFlush();
   ProfSummary();
+  for (cudaEvent_t* ev : {&up_done, &snap_done, &down_done[0], &down_done[1], &down_done[2]})
+    if (*ev != nullptr) (void)cudaEventDestroy(*ev), *ev = nullptr;
+  for (cudaStream_t* st : {&up_stream, &down_stream})
+    if (*st != nullptr) (void)cudaStreamDestroy(*st), *st = nullptr;
   for (const HostRange& r : registered) (void)cudaHostUnregister(r.p);
   registered.clear();
   if (wpin_in != nullptr) (void)cudaFreeHost(wpin_in);
@@ -1387,6 +1404,19 @@ void OpUnregisterHost(Stage* s, void* ptr) {
   }
 }
 uint32_t OpMaxWideRows(const Stage* s) { return s != nullptr ? s->wide_rows : 0; }
+gufo_cuda_status OpForwardWideOverlap(Stage* s, Session* session, uint32_t n, const uint32_t* positions, const float* in,
+                                      float* out, const float* next_in, uint32_t next_rows, const uint32_t* next_ready, uint32_t slot) {
+  if (s == nullptr || slot > 2) return GUFO_CUDA_INVALID_ARGUMENT;
+  return Guarded(s, [&] { return s->ForwardWide(session, n, positions, in, out, 0, next_in, next_rows, next_ready, static_cast<int>(slot));
+  });
+}
+gufo_cuda_status OpWideWait(Stage* s, uint32_t slot) {
+  if (s == nullptr || slot > 2) return GUFO_CUDA_INVALID_ARGUMENT;
+  return s->WideWait(slot);
+}
+void OpWideFlush(Stage* s) {
+  if (s != nullptr) s->WideFlush();
+}
 const char* OpLastError(const Stage* s) { return s != nullptr ? s->error.c_str() : ""; }
 uint64_t OpResident(const Stage* s) { return s != nullptr ? s->bytes + (s->session != nullptr ? s->session->bytes : 0) : 0; }
 gufo_cuda_status OpStats(const Stage* s, gufo_cuda_stage_stats* out) {
@@ -1426,6 +1456,9 @@ const gufo_cuda_stage_ops kStageOps = {
     /*register_host_buffer*/ &OpRegisterHost,
     /*unregister_host_buffer*/ &OpUnregisterHost,
     /*max_wide_rows*/ &OpMaxWideRows,
+    /*forward_wide_overlap*/ &OpForwardWideOverlap,
+    /*wide_wait*/ &OpWideWait,
+    /*wide_flush*/ &OpWideFlush,
 };
 
 }  // namespace
@@ -1483,7 +1516,7 @@ gufo_cuda_status PlanLayerStage(const void* config, void* out_plan, std::string*
       }
       const uint64_t before = s.counted;
       e = s.WideLayout(c);
-      out->wide_scratch_bytes = s.counted - before;
+      out->wide_scratch_bytes = s.counted - before + gufo::cuda::plugin_internal::stage::kCopyStreamBytes;
     }
     if (e != cudaSuccess) {
       *error = "plan_layer_stage: layout failed";

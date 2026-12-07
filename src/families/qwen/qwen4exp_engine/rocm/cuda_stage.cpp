@@ -566,6 +566,53 @@ void CudaLayerStage::Reset(const void* session) {
   s.spec_pending = false;
 }
 
+bool CudaLayerStage::ForwardOverlapped(const void* session, std::uint32_t start, std::uint32_t n, float* rows,
+                                       const float* next_rows, std::uint32_t next_n,
+                                       const std::uint32_t* next_ready, std::uint32_t slot,
+                                       std::string* error) {
+  {
+    std::lock_guard lock(impl_->mutex);
+    Impl& s = *impl_;
+    static const bool enabled = [] {
+      const char* v = std::getenv("GUFO_CUDA_STAGE_COPY_OVERLAP");
+      return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (enabled && s.bound == session && !s.sticky_error && start == s.position && n > kStageRows && n <= s.wide &&
+        s.ops->size >= offsetof(gufo_cuda_stage_ops, wide_flush) + sizeof(s.ops->wide_flush) &&
+        s.ops->forward_wide_overlap != nullptr) {
+      s.positions.resize(n);
+      for (std::uint32_t i = 0; i < n; ++i)
+        s.positions[i] = start + i;
+      const auto t0 = std::chrono::steady_clock::now();
+      const auto st = s.ops->forward_wide_overlap(s.stage, s.sess, n, s.positions.data(), rows, rows, next_rows, next_n, next_ready, slot);
+      if (st != GUFO_CUDA_OK)
+        return s.Fail("forward_wide_overlap", st, error);
+      ++s.wide_calls;
+      s.wide_rows_done += n;
+      s.wide_wall_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+      s.position = start + n;
+      s.spec_pending = false;
+      s.spec_rows = 0;
+      return true;
+    }
+  }
+  return Forward(session, start, n, false, rows, error);
+}
+
+bool CudaLayerStage::WaitOutput(std::uint32_t slot) {
+  const auto* ops = impl_->ops;
+  if (ops->size < offsetof(gufo_cuda_stage_ops, wide_flush) + sizeof(ops->wide_flush) || ops->wide_wait == nullptr)
+    return true;
+  return ops->wide_wait(impl_->stage, slot) == GUFO_CUDA_OK;
+}
+
+void CudaLayerStage::Flush() {
+  std::lock_guard lock(impl_->mutex);
+  const auto* ops = impl_->ops;
+  if (ops->size >= offsetof(gufo_cuda_stage_ops, wide_flush) + sizeof(ops->wide_flush) && ops->wide_flush != nullptr)
+    ops->wide_flush(impl_->stage);
+}
+
 bool CudaLayerStage::Forward(const void* session, std::uint32_t start, std::uint32_t n, bool speculative, float* rows,
                              std::string* error) {
   std::lock_guard lock(impl_->mutex);
@@ -712,6 +759,12 @@ void CudaLayerStage::Reset(const void*) {}
 bool CudaLayerStage::Forward(const void*, std::uint32_t, std::uint32_t, bool, float*, std::string*) { return false; }
 bool CudaLayerStage::Rollback(const void*, std::uint32_t, std::string*) { return false; }
 bool CudaLayerStage::RegisterHostBuffer(void*, std::size_t, std::string*) { return true; }
+bool CudaLayerStage::ForwardOverlapped(const void*, std::uint32_t, std::uint32_t, float*, const float*, std::uint32_t,
+                                       const std::uint32_t*, std::uint32_t, std::string*) {
+  return false;
+}
+bool CudaLayerStage::WaitOutput(std::uint32_t) { return true; }
+void CudaLayerStage::Flush() {}
 
 #endif
 

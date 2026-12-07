@@ -209,6 +209,17 @@ struct gufo_cuda_stage_ops {
   gufo_cuda_status (*register_host_buffer)(gufo_cuda_stage* s, void* ptr, uint64_t bytes);
   void (*unregister_host_buffer)(gufo_cuda_stage* s, void* ptr);
   uint32_t (*max_wide_rows)(const gufo_cuda_stage* s);  /* 0 = no wide route */
+  /* Added later: forward_wide with the PCIe copies overlapped with the compute. It returns when the kernels are done;
+   * `out` (registered) is complete only after wide_wait(slot), slot 0..2. `next_in` (registered, may be NULL), the rows of
+   * the following call, is uploaded while this one computes, as soon as *next_ready (read with acquire order, between
+   * layers) is non-zero; from then on they must not change until that call or wide_flush().
+   * wide_wait may be called from another thread while the stage runs. wide_flush waits for every copy and drops a
+   * prefetched input: call it when a sequence of calls ends. */
+  gufo_cuda_status (*forward_wide_overlap)(gufo_cuda_stage* s, gufo_cuda_stage_session* session, uint32_t n_rows,
+                                           const uint32_t* positions, const float* in, float* out, const float* next_in,
+                                           uint32_t next_rows, const uint32_t* next_ready, uint32_t slot);
+  gufo_cuda_status (*wide_wait)(gufo_cuda_stage* s, uint32_t slot);
+  void (*wide_flush)(gufo_cuda_stage* s);
 };
 
 #ifdef __cplusplus

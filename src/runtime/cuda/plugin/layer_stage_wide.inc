@@ -17,6 +17,11 @@ const char* const kWideCatName[] = {"copy", "mixer", "gdn-proj", "gdn", "block-o
 }  // namespace
 
 // The wide scratch layout; run in counting mode first (Build), then for real out of the arena by BuildWide.
+static __global__ void PublishWords(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst, uint32_t n) {
+  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) dst[i] = src[i];
+}
+
 cudaError_t gufo_cuda_stage::WideLayout(const Config* c) {
   using namespace gufo::cuda::plugin_internal::stage;
   const uint32_t T = c->max_wide_rows;
@@ -36,6 +41,8 @@ cudaError_t gufo_cuda_stage::WideLayout(const Config* c) {
   } while (0)
   const uint32_t parts = std::max(rk::HcInjectParts(hidden), rk::HcInjectPartsVec4(hidden));
   WIDE_ALLOC(w.res, size_t{T} * hc_dim * 4);
+  WIDE_ALLOC(w.res_next, size_t{T} * hc_dim * 4);
+  WIDE_ALLOC(w.res_out, size_t{T} * hc_dim * 4);
   WIDE_ALLOC(w.xn, size_t{T} * hc_dim * 4);
   WIDE_ALLOC(w.xn_half, size_t{T} * hc_dim * 2);
   WIDE_ALLOC(w.xn_q8t, rk::Q8TiledBytes(T, hc_dim));
@@ -110,6 +117,11 @@ gufo_cuda_status gufo_cuda_stage::BuildWide(const Config* c) {
       (e = cudaHostAlloc(reinterpret_cast<void**>(&w.tiles_host), w.tiles_capacity * 4, cudaHostAllocPortable)) != cudaSuccess ||
       (e = cudaEventCreateWithFlags(&w.counts_ready, cudaEventDisableTiming)) != cudaSuccess)
     return FailCuda(e, "wide pinned buffers");
+  if ((e = cudaStreamCreateWithFlags(&up_stream, cudaStreamNonBlocking)) != cudaSuccess ||
+      (e = cudaStreamCreateWithFlags(&down_stream, cudaStreamNonBlocking)) != cudaSuccess)
+    return FailCuda(e, "wide copy streams");
+  for (cudaEvent_t* ev : {&up_done, &snap_done, &down_done[0], &down_done[1], &down_done[2]})
+    if ((e = cudaEventCreateWithFlags(ev, cudaEventDisableTiming)) != cudaSuccess) return FailCuda(e, "wide copy events");
   const char* prof = std::getenv("GUFO_CUDA_STAGE_WIDE_PROFILE");
   if (prof != nullptr && prof[0] != '\0' && prof[0] != '0') {
     prof_on = true;
@@ -182,6 +194,20 @@ void gufo_cuda_stage::ProfSummary() {
                "[cuda-stage] wide profile (%llu chunks, %llu rows, GPU %.1f ms total = %.2f ms per 1000 rows):%s\n",
                static_cast<unsigned long long>(prof_chunks), static_cast<unsigned long long>(prof_rows), total / 1000.0,
                prof_rows != 0 ? total / 1000.0 / (static_cast<double>(prof_rows) / 1000.0) : 0.0, line.c_str());
+}
+
+// Called from the consumer's thread while the stage may be computing: touches only the slot's event.
+gufo_cuda_status gufo_cuda_stage::WideWait(uint32_t slot) {
+  DeviceScope scope(device);
+  if (scope.status != cudaSuccess) return GUFO_CUDA_INTERNAL;
+  return cudaEventSynchronize(down_done[slot]) == cudaSuccess ? GUFO_CUDA_OK : GUFO_CUDA_INTERNAL;
+}
+
+void gufo_cuda_stage::WideFlush() {
+  DeviceScope scope(device);
+  if (up_stream != nullptr) (void)cudaStreamSynchronize(up_stream);
+  if (down_stream != nullptr) (void)cudaStreamSynchronize(down_stream);
+  pre_in = nullptr;
 }
 
 // ---- helpers --------------------------------------------------------------------------------------------------------
@@ -376,8 +402,10 @@ bool gufo_cuda_stage::WMoe(const LayerDev& l, uint32_t n) {
   rk::RouterTopK(w.router, experts + 1, w.ids, w.weights, n, experts, used, stream);
   rk::ExpertCounts(w.ids, w.counts, n, experts, used, stream);
   cudaError_t e;
-  if ((e = cudaMemcpyAsync(w.counts_host, w.counts, size_t{experts} * 4, cudaMemcpyDeviceToHost, stream)) != cudaSuccess ||
-      (e = cudaEventRecord(w.counts_ready, stream)) != cudaSuccess) {
+  // A kernel store into the pinned host words, not a memcpy: the residual download of the previous chunk is using the
+  // copy engine in this direction.
+  PublishWords<<<(experts + 255) / 256, 256, 0, stream>>>(w.counts, w.counts_host, experts);
+  if ((e = cudaEventRecord(w.counts_ready, stream)) != cudaSuccess) {
     FailCuda(e, "expert counts download");
     return false;
   }
@@ -434,7 +462,8 @@ bool gufo_cuda_stage::WMoe(const LayerDev& l, uint32_t n) {
 // ---- the pass ----------------------------------------------------------------------------------------------------------
 
 gufo_cuda_status gufo_cuda_stage::ForwardWide(gufo_cuda_stage_session* s, uint32_t n, const uint32_t* positions, const float* in,
-                                              float* out, uint32_t flags) {
+                                              float* out, uint32_t flags, const float* next_in, uint32_t next_rows,
+                                              const uint32_t* next_ready, int slot) {
   if (poisoned) return Fail(GUFO_CUDA_DEVICE_LOST, "stage poisoned by an earlier CUDA failure: " + error);
   if (s == nullptr || s != session || in == nullptr || out == nullptr || positions == nullptr)
     return Fail(GUFO_CUDA_INVALID_ARGUMENT, "forward_wide: null or unknown argument");
@@ -490,13 +519,35 @@ gufo_cuda_status gufo_cuda_stage::ForwardWide(gufo_cuda_stage_session* s, uint32
       (e = cudaEventRecord(ev0, stream)) != cudaSuccess)
     return FailCuda(e, "wide control upload");
   Mark(kCatCopy);
-  if ((e = cudaMemcpyAsync(w.res, src, bytes, cudaMemcpyHostToDevice, stream)) != cudaSuccess)
-    return FailCuda(e, "wide input copy");
+  if (pre_in == in && pre_rows == n) {  // uploaded while the previous call computed
+    std::swap(w.res, w.res_next);
+    e = cudaStreamWaitEvent(stream, up_done, 0);
+  } else {
+    if (pre_in != nullptr) (void)cudaStreamSynchronize(up_stream);
+    e = cudaMemcpyAsync(w.res, src, bytes, cudaMemcpyHostToDevice, stream);
+  }
+  pre_in = nullptr;
+  if (e != cudaSuccess) return FailCuda(e, "wide input copy");
+  const size_t next_bytes = size_t{next_rows} * hc_dim * 4;
+  bool want_next = next_in != nullptr && next_ready != nullptr && next_rows >= kWideMin && next_rows <= wide_rows &&
+                   IsRegistered(next_in, next_bytes);
+  // Starts the upload of the following call's rows once the producer says they are written.
+  const auto prefetch = [&]() -> cudaError_t {
+    if (!want_next || __atomic_load_n(next_ready, __ATOMIC_ACQUIRE) == 0) return cudaSuccess;
+    want_next = false;
+    cudaError_t pe = cudaMemcpyAsync(w.res_next, next_in, next_bytes, cudaMemcpyHostToDevice, up_stream);
+    if (pe == cudaSuccess) pe = cudaEventRecord(up_done, up_stream);
+    if (pe != cudaSuccess) return pe;
+    pre_in = next_in;
+    pre_rows = next_rows;
+    return cudaSuccess;
+  };
   Mark(kCatCopy);
   wst = WideState{};
   for (uint32_t il = a; il < b; ++il) {
     const LayerDev& l = layers[il - a];
     const uint32_t dn = std::min(n, kMaxRows);  // debug: the first rows
+    if ((e = prefetch()) != cudaSuccess) return FailCuda(e, "wide input prefetch");
     bool ok = WMix(l.hc_attn, n, false);
     Mark(kCatMixer);
     DebugSub(il, 0, w.mixed, dn, hidden);
@@ -531,9 +582,21 @@ gufo_cuda_status gufo_cuda_stage::ForwardWide(gufo_cuda_stage_session* s, uint32
     (void)cudaStreamSynchronize(stream);
     return FailCuda(e, "wide forward launch");
   }
-  if ((e = cudaEventRecord(ev1, stream)) != cudaSuccess ||
-      (e = cudaMemcpyAsync(dst, w.res, bytes, cudaMemcpyDeviceToHost, stream)) != cudaSuccess)
+  if ((e = cudaEventRecord(ev1, stream)) != cudaSuccess) return FailCuda(e, "wide forward end");
+  if (slot >= 0 && out_registered) {
+    // Snapshot on the card (after any earlier download of the snapshot buffer), download on its own stream.
+    for (cudaEvent_t ev : down_done)
+      if ((e = cudaStreamWaitEvent(stream, ev, 0)) != cudaSuccess) return FailCuda(e, "wide output order");
+    if ((e = cudaMemcpyAsync(w.res_out, w.res, bytes, cudaMemcpyDeviceToDevice, stream)) != cudaSuccess ||
+        (e = cudaEventRecord(snap_done, stream)) != cudaSuccess ||
+        (e = cudaStreamWaitEvent(down_stream, snap_done, 0)) != cudaSuccess)
+      return FailCuda(e, "wide output copy");
+    if ((e = cudaMemcpyAsync(dst, w.res_out, bytes, cudaMemcpyDeviceToHost, down_stream)) != cudaSuccess ||
+        (e = cudaEventRecord(down_done[slot], down_stream)) != cudaSuccess)
+      return FailCuda(e, "wide output copy");
+  } else if ((e = cudaMemcpyAsync(dst, w.res, bytes, cudaMemcpyDeviceToHost, stream)) != cudaSuccess) {
     return FailCuda(e, "wide output copy");
+  }
   Mark(kCatCopy);
   if ((e = cudaStreamSynchronize(stream)) != cudaSuccess) return FailCuda(e, "wide forward");
   if (!out_registered) std::memcpy(out, wpin_out, bytes);

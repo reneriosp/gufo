@@ -78,6 +78,21 @@ public:
   [[nodiscard]] bool Forward(const void* session, std::uint32_t start,
                              std::uint32_t n, bool speculative, float* rows,
                              std::string* error);
+  /// One prompt chunk (97..wide_rows()) with overlapped copies: returns when
+  /// the kernels are done; `rows` is complete after WaitOutput(slot).
+  /// `next_rows`/`next_n` (may be null/0): the following chunk, uploaded
+  /// meanwhile, once *next_ready is non-zero. Falls back to Forward() when the plugin or shape cannot.
+  [[nodiscard]] bool ForwardOverlapped(const void* session, std::uint32_t start,
+                                       std::uint32_t n, float* rows,
+                                       const float* next_rows,
+                                       std::uint32_t next_n,
+                                       const std::uint32_t* next_ready,
+                                       std::uint32_t slot,
+                                       std::string* error);
+  /// Thread-safe against a running ForwardOverlapped.
+  [[nodiscard]] bool WaitOutput(std::uint32_t slot);
+  /// Waits for all copies and drops a prefetched chunk.
+  void Flush();
   /// Widest chunk of one wide call; 0 when the stage has no wide route.
   [[nodiscard]] std::uint32_t wide_rows() const noexcept { return wide_rows_; }
   /// Pins a host buffer (the hand-over residual rows) for the card's DMA; the
