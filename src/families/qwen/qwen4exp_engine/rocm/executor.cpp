@@ -1523,6 +1523,32 @@ bool Executor::SetBack(std::unique_ptr<Executor> back, std::string* error_msg) {
       return false;
     buffer = static_cast<float*>(pinned);
   }
+  if (cuda_stage_) {
+    void* pinned = nullptr;
+    if (!Check(back->host_allocations_.Allocate(
+                   &pinned,
+                   std::size_t{options_.max_batch} * c.HcDim() * sizeof(float),
+                   hipHostMallocPortable | hipHostMallocMapped |
+                       hipHostMallocCoherent),
+               "pinned split residual buffer (stage)", error_msg))
+      return false;
+    split_res_stage_ = static_cast<float*>(pinned);
+    // The card reads and writes these rows by DMA (before they are freed, the
+    // stage unregisters them: it is destroyed first).
+    for (float* buffer : {split_res_[0], split_res_[1], split_res_stage_})
+      (void)cuda_stage_->RegisterHostBuffer(
+          buffer, std::size_t{options_.max_batch} * c.HcDim() * sizeof(float),
+          nullptr);
+    if (const char* rows = std::getenv("GUFO_CUDA_STAGE_PART_ROWS");
+        rows != nullptr && rows[0] != '\0')
+      stage_part_rows_ = static_cast<std::uint32_t>(std::max(0, std::atoi(rows)));
+    else
+      stage_part_rows_ = 1024;
+    if (stage_part_rows_ != 0)
+      stage_part_rows_ = std::max<std::uint32_t>(
+          96, stage_part_rows_ / std::max<std::uint32_t>(c.compress_ratio, 1) *
+                  std::max<std::uint32_t>(c.compress_ratio, 1));
+  }
   back->res_in_host_ = split_res_[2];
   res_out_host_ = split_res_[2];
   res_out_prefill_ = split_res_[0];

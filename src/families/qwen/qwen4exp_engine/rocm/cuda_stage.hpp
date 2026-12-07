@@ -32,6 +32,10 @@ public:
     std::uint64_t scratch{0};
     std::uint64_t reserve{0};
     std::uint64_t planned_total{0};
+    /// Widest prefill chunk the stage takes in one call (GUFO_CUDA_STAGE_WIDE_ROWS, default 1024, 0 = no wide route)
+    /// and the scratch estimate for it (already part of `scratch` / `planned_total`).
+    std::uint32_t wide_rows{0};
+    std::uint64_t wide_scratch{0};
   };
 
   /// `spec` is "auto" (the longest range counted back from the last layer that
@@ -65,11 +69,20 @@ public:
   void Reset(const void* session);
   /// Runs the rows [start, start + n) of the bound session through the stage,
   /// in place: `rows` holds n residual rows of hc_dim floats on entry (leaving
-  /// layer first()-1) and leaving layer end()-1 on return. Slices of at most 8
-  /// rows; `speculative` marks a verification pass (rollback rows kept).
+  /// layer first()-1) and leaving layer end()-1 on return. More than 8 rows
+  /// (a prompt chunk) take the plugin's wide route in slices of wide_rows();
+  /// otherwise slices of at most 8 rows; `speculative` marks a verification
+  /// pass (rollback rows kept). Thread-safe (one call at a time); it blocks
+  /// until the rows are done, so a pipelined prefill calls it from its own
+  /// thread.
   [[nodiscard]] bool Forward(const void* session, std::uint32_t start,
                              std::uint32_t n, bool speculative, float* rows,
                              std::string* error);
+  /// Widest chunk of one wide call; 0 when the stage has no wide route.
+  [[nodiscard]] std::uint32_t wide_rows() const noexcept { return wide_rows_; }
+  /// Pins a host buffer (the hand-over residual rows) for the card's DMA; the
+  /// buffer must be unregistered (or the stage destroyed) before it is freed.
+  [[nodiscard]] bool RegisterHostBuffer(void* ptr, std::size_t bytes, std::string* error);
   /// Keeps the first `keep` rows of the last speculative Forward.
   [[nodiscard]] bool Rollback(const void* session, std::uint32_t keep,
                               std::string* error);
@@ -80,6 +93,7 @@ private:
   std::unique_ptr<Impl> impl_;
   std::uint32_t first_{0};
   std::uint32_t end_{0};
+  std::uint32_t wide_rows_{0};
   std::string card_;
 };
 

@@ -259,6 +259,83 @@ struct gufo_cuda_stage {
     if (!ok) Fail(GUFO_CUDA_INTERNAL, std::string(what) + " failed");
     return ok;
   }
+  // ---- wide (prefill) route; layer_stage_wide.inc ----
+  struct HostRange {
+    char* p;
+    size_t bytes;
+  };
+  enum WideCat {
+    kCatCopy, kCatMixer, kCatGdnProj, kCatGdn, kCatGdnOut, kCatAttnProj, kCatIndexer, kCatAttn, kCatAttnOut, kCatRouter,
+    kCatShared, kCatRouted, kCatCombine, kCatCount
+  };
+  uint32_t wide_rows = 0;
+  uint64_t wide_scratch = 0;
+  std::vector<HostRange> registered;
+  float* wpin_in = nullptr;   // staging for unregistered caller buffers (lazy)
+  float* wpin_out = nullptr;
+  struct Wide {
+    float *res = nullptr, *xn = nullptr, *lo = nullptr, *mixed = nullptr, *inject = nullptr, *block_out = nullptr;
+    __half *xn_half = nullptr, *x_half = nullptr, *shexp_half = nullptr;
+    void *xn_q8t = nullptr, *x_q8t = nullptr;
+    float *stage = nullptr, *hc_gate = nullptr, *qkvz = nullptr, *alpha_beta = nullptr, *conv_scratch = nullptr, *qn = nullptr,
+          *kn = nullptr, *raw = nullptr, *gdn_out = nullptr;
+    float *qg = nullptr, *q = nullptr, *attn_gate = nullptr, *iq = nullptr, *ik = nullptr, *ctx = nullptr;
+    uint32_t* mask = nullptr;
+    float* scores = nullptr;
+    size_t scores_floats = 0;
+    float *router = nullptr, *weights = nullptr, *shexp_a = nullptr, *shexp_b = nullptr, *shexp_out = nullptr;
+    int32_t *ids = nullptr, *bounds = nullptr, *cursors = nullptr, *rows_token = nullptr, *rows_slot = nullptr, *tiles = nullptr;
+    uint32_t* counts = nullptr;
+    __half *up_e = nullptr, *down_e = nullptr;
+    uint32_t* counts_host = nullptr;  // pinned
+    int32_t* tiles_host = nullptr;    // pinned
+    size_t tiles_capacity = 0;
+    cudaEvent_t counts_ready = nullptr;
+  } w;
+  struct WideState {
+    enum Norm { kNone, kF32, kF16 } norm = kNone;
+    const void* half_src = nullptr;
+    uint32_t half_cols = 0;
+    bool half_bf16 = false;
+    const void* q8t_src = nullptr;
+    uint32_t q8t_cols = 0;
+    uint32_t inject_parts = 1;
+  } wst;
+  // profiling (GUFO_CUDA_STAGE_WIDE_PROFILE=1): events between op groups
+  bool prof_on = false;
+  std::vector<cudaEvent_t> prof_ev;
+  std::vector<int> prof_cat;
+  size_t prof_used = 0;
+  double prof_us[kCatCount] = {};
+  uint64_t prof_chunks = 0, prof_rows = 0;
+  double wait_us_chunk = 0;
+  void Mark(int cat) {
+    if (!prof_on || prof_used >= prof_ev.size()) return;
+    (void)cudaEventRecord(prof_ev[prof_used], stream);
+    prof_cat[prof_used++] = cat;
+  }
+  void ProfSettle();
+  void ProfSummary();
+  bool IsRegistered(const void* p, size_t bytes) const {
+    const char* c = static_cast<const char*>(p);
+    for (const HostRange& r : registered)
+      if (c >= r.p && c + bytes <= r.p + r.bytes) return true;
+    return false;
+  }
+  gufo_cuda_status BuildWide(const Config* c);
+  gufo_cuda_status ForwardWide(gufo_cuda_stage_session* s, uint32_t n, const uint32_t* positions, const float* in, float* out,
+                               uint32_t flags);
+  gufo_cuda_status RegisterHost(void* ptr, uint64_t bytes);
+  void UnregisterHost(void* ptr);
+  bool WPrepHalf(const float* x, uint32_t n, uint32_t cols, bool bf16);
+  bool WPrepQ8t(const float* x, uint32_t n, uint32_t cols);
+  bool WDense(const Dev& wt, const float* x, float* out, uint32_t n, const char* what);
+  bool WMix(const MixerDev& m, uint32_t n, bool want_q8);
+  void WCombine(const float* gamma, uint32_t n);
+  bool WLinear(const LayerDev& l, gufo_cuda_stage_session* s, uint32_t il, uint32_t n);
+  bool WAttention(const LayerDev& l, gufo_cuda_stage_session* s, uint32_t il, uint32_t n, uint32_t start, bool sparse,
+                  uint32_t pool_grid);
+  bool WMoe(const LayerDev& l, uint32_t n);
   bool QuantizeTo(const float* x, uint32_t n, uint32_t k, void* slot, const char* what) {
     return Check(qwen4exp_mmq_quantize_q8_1(x, slot, static_cast<int>(n), static_cast<int>(k), stream) == 0, what);
   }
@@ -611,6 +688,8 @@ gufo_cuda_status gufo_cuda_stage::Build(const Config* c) {
       return Fail(GUFO_CUDA_INTERNAL, "stage warm-up kernels failed");
   }
   if ((e = cudaStreamSynchronize(stream)) != cudaSuccess) return FailCuda(e, "stage warm-up sync");
+  if (c->size >= offsetof(Config, max_wide_rows) + sizeof(c->max_wide_rows) && c->max_wide_rows != 0)
+    return BuildWide(c);
   return GUFO_CUDA_OK;
 }
 
@@ -748,7 +827,7 @@ gufo_cuda_status gufo_cuda_stage::CreateSession(uint32_t ctx_cap, gufo_cuda_stag
   auto s = std::make_unique<gufo_cuda_stage_session>();
   s->stage = this;
   s->max_context = ctx_cap;
-  s->capacity = std::bit_ceil(std::min<uint64_t>(ctx_cap, uint64_t{top_k} + kMaxRows));
+  s->capacity = std::bit_ceil(std::min<uint64_t>(ctx_cap, uint64_t{top_k} + std::max<uint32_t>(kMaxRows, wide_rows)));
   s->lin.resize(b - a);
   s->att.resize(b - a);
   const size_t conv_elems = size_t{conv_kernel - 1} * channels;
@@ -1002,6 +1081,20 @@ gufo_cuda_status gufo_cuda_stage::Rollback(gufo_cuda_stage_session* s, uint32_t 
 void gufo_cuda_stage::Destroy() {
   DeviceScope scope(device);
   if (stream != nullptr) (void)cudaStreamSynchronize(stream);
+  ProfSummary();
+  for (const HostRange& r : registered) (void)cudaHostUnregister(r.p);
+  registered.clear();
+  if (wpin_in != nullptr) (void)cudaFreeHost(wpin_in);
+  if (wpin_out != nullptr) (void)cudaFreeHost(wpin_out);
+  wpin_in = wpin_out = nullptr;
+  if (w.counts_host != nullptr) (void)cudaFreeHost(w.counts_host);
+  if (w.tiles_host != nullptr) (void)cudaFreeHost(w.tiles_host);
+  w.counts_host = nullptr;
+  w.tiles_host = nullptr;
+  if (w.counts_ready != nullptr) (void)cudaEventDestroy(w.counts_ready);
+  w.counts_ready = nullptr;
+  for (cudaEvent_t ev : prof_ev) (void)cudaEventDestroy(ev);
+  prof_ev.clear();
   if (session != nullptr) {
     for (void* p : session->allocations) (void)cudaFree(p);
     delete session;
@@ -1131,14 +1224,35 @@ gufo_cuda_status OpSetPosition(Stage* s, Session* session, uint32_t position, ui
   if (s == nullptr) return GUFO_CUDA_INVALID_ARGUMENT;
   return Guarded(s, [&] { return s->SetPosition(session, position, blocks); });
 }
+gufo_cuda_status OpForwardWide(Stage* s, Session* session, uint32_t n, const uint32_t* positions, const float* in, float* out,
+                               uint32_t flags) {
+  if (s == nullptr) return GUFO_CUDA_INVALID_ARGUMENT;
+  return Guarded(s, [&] { return s->ForwardWide(session, n, positions, in, out, flags); });
+}
+gufo_cuda_status OpRegisterHost(Stage* s, void* ptr, uint64_t bytes) {
+  if (s == nullptr) return GUFO_CUDA_INVALID_ARGUMENT;
+  return Guarded(s, [&] { return s->RegisterHost(ptr, bytes); });
+}
+void OpUnregisterHost(Stage* s, void* ptr) {
+  if (s == nullptr) return;
+  try {
+    s->UnregisterHost(ptr);
+  } catch (...) {
+  }
+}
+uint32_t OpMaxWideRows(const Stage* s) { return s != nullptr ? s->wide_rows : 0; }
 const char* OpLastError(const Stage* s) { return s != nullptr ? s->error.c_str() : ""; }
 uint64_t OpResident(const Stage* s) { return s != nullptr ? s->bytes + (s->session != nullptr ? s->session->bytes : 0) : 0; }
 gufo_cuda_status OpStats(const Stage* s, gufo_cuda_stage_stats* out) {
   if (s == nullptr || out == nullptr || out->size < offsetof(gufo_cuda_stage_stats, session_bytes) + sizeof(out->session_bytes))
     return GUFO_CUDA_INVALID_ARGUMENT;
   const uint32_t size = out->size;
-  *out = s->stats;
+  gufo_cuda_stage_stats copy = s->stats;
+  std::memset(out, 0, size);
+  std::memcpy(out, &copy, std::min<size_t>(size, sizeof(copy)));
   out->size = size;
+  if (size >= offsetof(gufo_cuda_stage_stats, wide_scratch_bytes) + sizeof(out->wide_scratch_bytes))
+    out->wide_scratch_bytes = s->wide_scratch;
   out->resident_bytes = s->bytes + (s->session != nullptr ? s->session->bytes : 0);
   out->session_bytes = s->session != nullptr ? s->session->bytes : 0;
   return GUFO_CUDA_OK;
@@ -1162,6 +1276,10 @@ const gufo_cuda_stage_ops kStageOps = {
     /*set_position*/ &OpSetPosition,
     /*set_teacher_layers*/ &OpSetTeacher,
     /*reserved*/ {nullptr, nullptr, nullptr},
+    /*forward_wide*/ &OpForwardWide,
+    /*register_host_buffer*/ &OpRegisterHost,
+    /*unregister_host_buffer*/ &OpUnregisterHost,
+    /*max_wide_rows*/ &OpMaxWideRows,
 };
 
 }  // namespace
@@ -1195,3 +1313,5 @@ gufo_cuda_status CreateLayerStage(const void* config, void** out_stage, std::str
 }
 
 }  // namespace gufo::cuda::plugin_internal
+
+#include "src/runtime/cuda/plugin/layer_stage_wide.inc"

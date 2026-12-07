@@ -87,6 +87,15 @@ std::uint64_t UploadedBytes(const TensorRef& t) {
   }
 }
 
+/// Scratch of the plugin's wide route per row (layer_stage_wide.inc, BuildWide) [measured: 266 KiB per row at 512 rows;
+/// 270 KiB planned here, plus the cache sizes that grow with the context].
+std::uint64_t WideScratchBytes(const Config& c, std::uint32_t rows, std::uint32_t max_context) {
+  const std::uint64_t per_row = std::uint64_t{270} << 10;
+  const std::uint64_t mask_words = (((max_context + std::max<std::uint32_t>(c.compress_ratio, 1) - 1) /
+                                     std::max<std::uint32_t>(c.compress_ratio, 1)) + 31) / 32;
+  return std::uint64_t{rows} * (per_row + mask_words * 4 * 2) + (std::uint64_t{24} << 20);
+}
+
 std::uint64_t PlannedLayerBytes(const LayerWeights& l) {
   std::uint64_t bytes = 0;
   const auto mixer = [&](const HcMixer& m) {
@@ -121,6 +130,9 @@ struct CudaLayerStage::Impl {
   std::uint32_t spec_rows{0};
   // Statistics.
   std::uint64_t calls{0}, rows{0}, rollbacks{0}, resets{0};
+  std::uint32_t wide{0};
+  std::uint64_t wide_calls{0}, wide_rows_done{0};
+  double wide_wall_us{0};
   double wall_us[9]{};
   std::uint64_t wall_n[9]{};
   std::uint32_t log_every{0};
@@ -161,6 +173,14 @@ struct CudaLayerStage::Impl {
         std::snprintf(buf, sizeof buf, " n=%u: %.0f us", r, stats.gpu_us_total[r] / static_cast<double>(stats.timed_forwards[r]));
         gpu += buf;
       }
+    }
+    if (wide_calls != 0) {
+      char wbuf[256];
+      std::snprintf(wbuf, sizeof wbuf, " wide: %llu calls, %llu rows, mean %.1f ms per call (%.1f us per row);",
+                    static_cast<unsigned long long>(wide_calls), static_cast<unsigned long long>(wide_rows_done),
+                    wide_wall_us / static_cast<double>(wide_calls) / 1000.0,
+                    wide_wall_us / static_cast<double>(std::max<std::uint64_t>(wide_rows_done, 1)));
+      line += wbuf;
     }
     Say("summary (%s) layers %u-%u: %llu forward calls, %llu rows, %llu rollbacks, %llu resets; mean wall time per call "
         "(host in -> host out, incl. the two copies):%s; mean GPU time (first to last kernel):%s",
@@ -239,7 +259,13 @@ bool CudaLayerStage::MakePlan(const ModelWeights& w, std::uint32_t max_context, 
   in.free_vram_bytes = free_bytes;
   in.margin_bytes = EnvMiB("GUFO_CUDA_STAGE_RESERVE_MIB", 1536) << 20;
   in.context_overhead_bytes = std::uint64_t{600} << 20;
-  in.scratch_bytes = std::uint64_t{256} << 20;
+  std::uint32_t wide_rows = 1024;
+  if (const char* v = std::getenv("GUFO_CUDA_STAGE_WIDE_ROWS"); v != nullptr && v[0] != '\0')
+    wide_rows = static_cast<std::uint32_t>(std::max(0, std::atoi(v)));
+  if (wide_rows != 0)
+    wide_rows = std::min<std::uint32_t>(16384, std::max<std::uint32_t>(96, wide_rows) / 4 * 4);
+  const std::uint64_t wide_scratch = wide_rows != 0 ? WideScratchBytes(c, wide_rows, max_context) : 0;
+  in.scratch_bytes = (std::uint64_t{256} << 20) + wide_scratch;
   in.sessions = std::max<std::uint32_t>(1, sessions);
   in.max_context_tokens = max_context;
   in.kv_bytes_per_token_per_attention_layer = 2ULL * c.AttentionKvDim() * sizeof(std::uint16_t);
@@ -297,6 +323,8 @@ bool CudaLayerStage::MakePlan(const ModelWeights& w, std::uint32_t max_context, 
   plan->scratch = cost.scratch + cost.context_overhead;
   plan->reserve = cost.margin;
   plan->planned_total = cost.total;
+  plan->wide_rows = wide_rows;
+  plan->wide_scratch = wide_scratch;
   return true;
 }
 
@@ -425,6 +453,7 @@ std::unique_ptr<CudaLayerStage> CudaLayerStage::Create(const DeviceModel& model,
   cfg.max_context = max_context;
   cfg.sessions = 1;
   cfg.layer = layer.data();
+  cfg.max_wide_rows = plan.wide_rows;
   const gufo_cuda_stage_ops* ops = nullptr;
   cfg.out_ops = &ops;
   void* stage = nullptr;
@@ -457,8 +486,17 @@ std::unique_ptr<CudaLayerStage> CudaLayerStage::Create(const DeviceModel& model,
       "for %u tokens",
       a, b, static_cast<double>(copied) / (1 << 30), secs, static_cast<double>(ops->resident_bytes(impl->stage)) / (1 << 30),
       static_cast<double>(stats.session_bytes) / (1 << 30), max_context);
+  std::uint32_t wide = 0;
+  if (ops->size >= offsetof(gufo_cuda_stage_ops, max_wide_rows) + sizeof(ops->max_wide_rows) && ops->max_wide_rows != nullptr &&
+      ops->forward_wide != nullptr)
+    wide = ops->max_wide_rows(impl->stage);
+  impl->wide = wide;
+  if (wide != 0)
+    Say("wide route: up to %u rows per call, %.0f MiB scratch (%.0f MiB planned)", wide,
+        static_cast<double>(stats.wide_scratch_bytes) / (1 << 20), static_cast<double>(plan.wide_scratch) / (1 << 20));
   auto result = std::unique_ptr<CudaLayerStage>(new CudaLayerStage(std::move(impl)));
   result->card_ = plan.card;
+  result->wide_rows_ = wide;
   return result;
 }
 
@@ -529,6 +567,32 @@ bool CudaLayerStage::Forward(const void* session, std::uint32_t start, std::uint
     return false;
   }
   const std::size_t stride = s.hc_dim;
+  if (!speculative && n > kStageRows && s.wide != 0) {
+    // A prompt chunk: the plugin's wide route in slices of at most `wide` rows (it runs a tail below 96 rows through the
+    // 8-row route itself). Residual rows are in place in the pinned hand-over buffer.
+    for (std::uint32_t done = 0; done < n;) {
+      const std::uint32_t m = std::min(s.wide, n - done);
+      s.positions.resize(m);
+      for (std::uint32_t i = 0; i < m; ++i)
+        s.positions[i] = start + done + i;
+      float* chunk = rows + static_cast<std::size_t>(done) * stride;
+      const auto t0 = std::chrono::steady_clock::now();
+      const auto st = s.ops->forward_wide(s.stage, s.sess, m, s.positions.data(), chunk, chunk, 0U);
+      const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+      if (st != GUFO_CUDA_OK) {
+        s.position = start + done;
+        return s.Fail("forward_wide", st, error);
+      }
+      ++s.wide_calls;
+      s.wide_rows_done += m;
+      s.wide_wall_us += us;
+      done += m;
+      s.position = start + done;
+    }
+    s.spec_pending = false;
+    s.spec_rows = 0;
+    return true;
+  }
   for (std::uint32_t done = 0; done < n;) {
     const std::uint32_t m = std::min(kStageRows, n - done);
     s.positions.resize(m);
@@ -555,6 +619,21 @@ bool CudaLayerStage::Forward(const void* session, std::uint32_t start, std::uint
   if (s.log_every != 0 && ++s.pending_log >= s.log_every) {
     s.pending_log = 0;
     s.Summary("periodic");
+  }
+  return true;
+}
+
+bool CudaLayerStage::RegisterHostBuffer(void* ptr, std::size_t bytes, std::string* error) {
+  std::lock_guard lock(impl_->mutex);
+  Impl& s = *impl_;
+  if (s.wide == 0 || s.ops->register_host_buffer == nullptr)
+    return true;  // nothing to speed up
+  const auto st = s.ops->register_host_buffer(s.stage, ptr, bytes);
+  if (st != GUFO_CUDA_OK) {
+    // Not fatal: the plugin stages unregistered buffers through its own pinned memory (one more copy).
+    Say("cannot pin a hand-over buffer for the card (%s); wide chunks will be staged", s.ops->last_error(s.stage));
+    if (error != nullptr)
+      error->clear();
   }
   return true;
 }
@@ -600,6 +679,7 @@ void CudaLayerStage::Forget(const void*) {}
 void CudaLayerStage::Reset(const void*) {}
 bool CudaLayerStage::Forward(const void*, std::uint32_t, std::uint32_t, bool, float*, std::string*) { return false; }
 bool CudaLayerStage::Rollback(const void*, std::uint32_t, std::string*) { return false; }
+bool CudaLayerStage::RegisterHostBuffer(void*, std::size_t, std::string*) { return true; }
 
 #endif
 

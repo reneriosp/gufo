@@ -102,6 +102,11 @@ typedef struct gufo_cuda_stage_config {
   const gufo_cuda_stage_layer* layer;  /* [end_layer - first_layer] */
   uint64_t weight_budget_bytes;   /* 0 = no limit; GUFO_CUDA_OUT_OF_MEMORY if the layers need more */
   const gufo_cuda_stage_ops** out_ops;  /* receives the operations table */
+  /* Added later (read only when `size` covers them): the widest prefill chunk forward_wide() accepts. 0 = no wide route
+   * (forward_wide then returns GUFO_CUDA_UNSUPPORTED_SHAPE); otherwise 96..16384, the plugin allocates its scratch for it
+   * at create (about 0.27 MiB per row, plugin log line "wide scratch"). */
+  uint32_t max_wide_rows;
+  uint32_t reserved_u32;
 } gufo_cuda_stage_config;
 
 #define GUFO_CUDA_STAGE_FORWARD_SPECULATIVE 1u  /* verification pass: keep the rows rollback() needs */
@@ -115,6 +120,13 @@ typedef struct gufo_cuda_stage_stats {
   double gpu_us_total[9];         /* [n] summed microseconds */
   uint64_t resident_bytes;        /* weights + scratch */
   uint64_t session_bytes;         /* state of one session at its capacity */
+  /* Added later (the plugin copies min(size, its own sizeof) bytes): the wide route. */
+  uint64_t wide_forwards;         /* forward_wide() calls that ran the wide kernels */
+  uint64_t wide_rows;             /* rows they processed */
+  double wide_gpu_us_total;       /* GPU time between the first and the last kernel (cudaEvent) */
+  double wide_wall_us_total;      /* host wall time of the calls (input copy .. output copy) */
+  double wide_wait_us_total;      /* host time spent waiting for the expert counts of a layer (a GPU bubble) */
+  uint64_t wide_scratch_bytes;    /* scratch of the wide route */
 } gufo_cuda_stage_stats;
 
 struct gufo_cuda_stage_ops {
@@ -159,6 +171,23 @@ struct gufo_cuda_stage_ops {
    * every layer is judged on the same input as the reference ran it. NULL switches it off. */
   gufo_cuda_status (*set_teacher_layers)(gufo_cuda_stage* s, const float* src);
   void* reserved[3];
+  /* ---- added later; check ops->size >= offsetof(gufo_cuda_stage_ops, max_wide_rows) + sizeof(...) before use ---- */
+  /* Wide (prefill) route: runs layers [first,end) over `n_rows` (1..max_wide_rows) residual rows, the same contract as
+   * forward() (positions[i] == session position + i, state ends exactly where decode / forward() expect it: GDN state and
+   * conv history at the chunk end, K/V and pooled indexer blocks appended, position advanced) but with the engine's wide
+   * kernels (the ROCm prefill route). No rollback rows are kept (not speculative). Rows below 96 run through forward()'s
+   * route in slices of 8. SYNCHRONOUS: returns when `out_residual_host` holds the rows leaving layer end-1; call it from
+   * the host's stage thread. The two buffers may be the same pointer (in place). A buffer inside a range given to
+   * register_host_buffer is copied directly by DMA, any other pointer is staged through plugin-owned pinned memory
+   * (one extra memcpy per direction). At most one forward/forward_wide/rollback call at a time per stage. */
+  gufo_cuda_status (*forward_wide)(gufo_cuda_stage* s, gufo_cuda_stage_session* session, uint32_t n_rows, const uint32_t* positions,
+                                   const float* in_residual_host, float* out_residual_host, uint32_t flags);
+  /* Pins [ptr, ptr+bytes) for the CUDA DMA engine (cudaHostRegister, portable); the range may already be pinned by the
+   * ROCm runtime (hipHostMalloc): that is supported. unregister_host_buffer must precede freeing the memory; destroy()
+   * unregisters whatever is left. */
+  gufo_cuda_status (*register_host_buffer)(gufo_cuda_stage* s, void* ptr, uint64_t bytes);
+  void (*unregister_host_buffer)(gufo_cuda_stage* s, void* ptr);
+  uint32_t (*max_wide_rows)(const gufo_cuda_stage* s);  /* 0 = no wide route */
 };
 
 #ifdef __cplusplus

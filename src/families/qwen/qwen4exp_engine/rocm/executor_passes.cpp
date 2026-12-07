@@ -161,6 +161,13 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   if (tokens.size() > options_.max_batch && checkpoints.empty() &&
       mode == ForwardMode::kPrefill && tokens.size() <= max_batch())
     return ForwardPipelined(session, tokens, n_logits, logits, error_msg, next);
+  // A prompt chunk through the CUDA stage: cut it into parts so the front,
+  // the stage and the back work on different parts at the same time.
+  if (cuda_stage_ && stage_part_rows_ != 0 && tokens.size() > stage_part_rows_ &&
+      tokens.size() >= 192 && checkpoints.empty() &&
+      mode == ForwardMode::kPrefill && tokens.size() <= max_batch() &&
+      session.back_ != nullptr)
+    return ForwardPipelined(session, tokens, n_logits, logits, error_msg, next);
   if (!checkpoints.empty() || session.back_ == nullptr) {
     AssignError(error_msg,
                 "prefill checkpoints are not available when the "
@@ -230,7 +237,10 @@ bool Executor::ForwardPipelined(Session& session,
   const auto& c = config();
   Executor* const pb = PrefillBack();
   const std::size_t n = tokens.size();
-  const std::size_t limit = options_.max_batch;
+  const std::size_t limit =
+      cuda_stage_ && stage_part_rows_ != 0
+          ? std::min<std::size_t>(options_.max_batch, stage_part_rows_)
+          : options_.max_batch;
   const std::size_t ratio = std::max<std::uint32_t>(1, c.compress_ratio);
   const std::size_t parts = (n + limit - 1) / limit;
   const std::size_t base = (n / parts + ratio - 1) / ratio * ratio;
@@ -276,15 +286,19 @@ bool Executor::ForwardPipelined(Session& session,
 
   std::mutex mutex;
   std::condition_variable changed;
-  std::size_t submitted = 0;
-  std::size_t finished = 0;
+  std::size_t submitted = 0;  // parts whose front half has finished
+  std::size_t staged = 0;     // parts the back half may take (stage done; = submitted without a CUDA stage)
+  std::size_t finished = 0;   // parts whose back half has finished
   bool stop = false;
   std::string worker_error;
+  std::string stage_error;
+  const std::size_t buffers = cuda_stage_ ? 3 : 2;
+  const auto start0 = session.position_;
   const auto run_back = [&](std::size_t j) {
     const auto rows = tokens.subspan(first[j], first[j + 1] - first[j]);
     const bool last = j + 1 == parts;
     std::string error;
-    pb->res_in_host_ = split_res_[j & 1];
+    pb->res_in_host_ = cuda_stage_ ? PrefillBuffer(j) : split_res_[j & 1];
     const auto following =
         last ? next
              : tokens.subspan(
@@ -312,7 +326,7 @@ bool Executor::ForwardPipelined(Session& session,
     for (std::size_t j = 0; j < parts; ++j) {
       {
         std::unique_lock lock(mutex);
-        changed.wait(lock, [&] { return submitted > j || stop; });
+        changed.wait(lock, [&] { return staged > j || stop; });
         if (stop)
           break;
       }
@@ -331,18 +345,65 @@ bool Executor::ForwardPipelined(Session& session,
       changed.notify_all();
     }
   });
+  // The CUDA stage runs the parts' rows in place in their hand-over buffers,
+  // in order, on its own thread: while it works on part j the front computes
+  // part j + 1 and the back finishes part j - 1.
+  std::thread stage_worker;
+  if (cuda_stage_) {
+    stage_worker = std::thread([&] {
+      for (std::size_t j = 0; j < parts; ++j) {
+        {
+          std::unique_lock lock(mutex);
+          changed.wait(lock, [&] { return submitted > j || stop; });
+          if (stop)
+            break;
+        }
+        bool ok = false;
+        std::string error;
+        try {
+          ok = cuda_stage_->Forward(
+              &session, start0 + static_cast<std::uint32_t>(first[j]),
+              static_cast<std::uint32_t>(first[j + 1] - first[j]), false,
+              PrefillBuffer(j), &error);
+        } catch (const std::exception& e) {
+          error = e.what();
+        }
+        {
+          const std::lock_guard lock(mutex);
+          if (ok) {
+            staged = j + 1;
+          } else {
+            stop = true;
+            if (stage_error.empty())
+              stage_error = error.empty() ? "CUDA layer stage failed" : error;
+          }
+        }
+        changed.notify_all();
+      }
+    });
+  }
+  const auto join_all = [&] {
+    {
+      const std::lock_guard lock(mutex);
+      stop = true;
+    }
+    changed.notify_all();
+    if (stage_worker.joinable())
+      stage_worker.join();
+    worker.join();
+  };
   bool ok = true;
   for (std::size_t j = 0; j < parts && ok; ++j) {
     {
-      // Buffer j & 1 was last read by pass j - 2's back half.
+      // The buffer of part j was last read by part j - buffers' back half.
       std::unique_lock lock(mutex);
-      changed.wait(lock, [&] { return finished + 2 > j || stop; });
+      changed.wait(lock, [&] { return finished + buffers > j || stop; });
       if (stop) {
         ok = false;
         break;
       }
     }
-    res_out_prefill_ = split_res_[j & 1];
+    res_out_prefill_ = cuda_stage_ ? PrefillBuffer(j) : split_res_[j & 1];
     const auto rows = tokens.subspan(first[j], first[j + 1] - first[j]);
     const auto following =
         j + 1 == parts
@@ -354,23 +415,20 @@ bool Executor::ForwardPipelined(Session& session,
     try {
       ok = ForwardStage(session, rows, 0, nullptr, ForwardMode::kPrefill,
                         error_msg, {}, following);
-      // The CUDA stage runs this part's rows in place, then the worker's back
-      // half takes them (the stage is serial; the back of the previous part
-      // overlaps it).
-      if (ok && cuda_stage_)
-        ok = RunCudaStage(session, static_cast<std::uint32_t>(rows.size()),
-                          ForwardMode::kPrefill, res_out_prefill_, error_msg);
     } catch (...) {
-      const std::lock_guard lock(mutex);
-      stop = true;
-      changed.notify_all();
-      worker.join();
+      join_all();
       res_out_prefill_ = split_res_[0];
       throw;
     }
     {
       const std::lock_guard lock(mutex);
-      submitted = j + 1;
+      // (Without a CUDA stage the old behaviour stays: the part is submitted
+      // even when its front half failed; the loop ends and sets `stop`.)
+      if (ok || !cuda_stage_) {
+        submitted = j + 1;
+        if (!cuda_stage_)
+          staged = j + 1;
+      }
     }
     changed.notify_all();
   }
@@ -382,12 +440,16 @@ bool Executor::ForwardPipelined(Session& session,
       changed.wait(lock, [&] { return finished == parts || stop; });
   }
   changed.notify_all();
+  if (stage_worker.joinable())
+    stage_worker.join();
   worker.join();
   res_out_prefill_ = split_res_[0];
   pb->res_in_host_ = split_res_[0];
-  if (ok && !worker_error.empty())
+  if (ok && (!worker_error.empty() || !stage_error.empty()))
     ok = false;
-  if (!worker_error.empty())
+  if (!stage_error.empty())
+    AssignError(error_msg, stage_error);
+  else if (!worker_error.empty())
     AssignError(error_msg, worker_error);
   return ok;
 }

@@ -84,6 +84,7 @@ struct StageObserver::Impl {
   gufo_cuda_stage* stage{nullptr};
   const gufo_cuda_stage_ops* ops{nullptr};
   gufo_cuda_stage_session* sess{nullptr};
+  std::uint32_t wide{0};  ///< widest chunk of forward_wide (0 = none)
   std::uint32_t first{0}, end{0}, hc_dim{0};
   std::uint32_t log_every{32};
   std::uint32_t kv_dim{0}, idx_dim{0}, ratio{0}, conv_elems{0}, state_elems{0};
@@ -413,6 +414,13 @@ std::unique_ptr<StageObserver> StageObserver::MaybeCreate(const DeviceModel& mod
   cfg.max_context = max_context;
   cfg.sessions = 1;
   cfg.layer = layer.data();
+  // GUFO_CUDA_STAGE_OBSERVE_WIDE=rows (default 1024, 0 = off): prompt chunks run through the wide route.
+  std::uint32_t wide_rows = 1024;
+  if (const char* v = std::getenv("GUFO_CUDA_STAGE_OBSERVE_WIDE"); v != nullptr && v[0] != '\0')
+    wide_rows = static_cast<std::uint32_t>(std::max(0, std::atoi(v)));
+  if (wide_rows != 0)
+    wide_rows = std::min<std::uint32_t>(16384, std::max<std::uint32_t>(96, wide_rows) / 4 * 4);
+  cfg.max_wide_rows = wide_rows;
   const gufo_cuda_stage_ops* ops = nullptr;
   cfg.out_ops = &ops;
   void* stage = nullptr;
@@ -430,6 +438,8 @@ std::unique_ptr<StageObserver> StageObserver::MaybeCreate(const DeviceModel& mod
   impl->first = a;
   impl->end = b;
   impl->hc_dim = c.HcDim();
+  if (ops->size >= offsetof(gufo_cuda_stage_ops, max_wide_rows) + sizeof(ops->max_wide_rows) && ops->max_wide_rows != nullptr)
+    impl->wide = ops->max_wide_rows(impl->stage);
   impl->kv_dim = c.AttentionKvDim();
   impl->idx_dim = c.indexer_head_dim;
   impl->ratio = c.compress_ratio;
@@ -739,14 +749,18 @@ void StageObserver::End(const Session& session) {
   float ms = 0.0F;
   const bool timed = s.ev_ok && eager_ && hipEventElapsedTime(&ms, s.ev_a, s.ev_b) == hipSuccess;
   // The stage consumes the rows in slices of at most eight; state advances sequentially.
-  std::uint32_t positions[kStageRows];
+  // A prompt chunk takes the plugin's wide route (the ROCm prefill route's counterpart) unless a per-layer / sub-layer /
+  // teacher comparison is on (those buffers hold eight rows).
+  const bool use_wide = s.wide != 0 && s.prefill && !s.spec && s.n >= 96 && !s.dbg_pass && !s.sub_pass && !s.teacher;
+  std::vector<std::uint32_t> positions(std::max<std::uint32_t>(kStageRows, s.wide));
   std::vector<double> layer_d, layer_r;
   if (s.dbg_pass) {
     layer_d.assign(s.end - s.first, 0.0);
     layer_r.assign(s.end - s.first, 0.0);
   }
-  for (std::uint32_t off = 0; off < s.n; off += kStageRows) {
-    const std::uint32_t k = std::min(kStageRows, s.n - off);
+  for (std::uint32_t off = 0, step = 0; off < s.n; off += step) {
+    const std::uint32_t k = std::min(use_wide ? s.wide : kStageRows, s.n - off);
+    step = k;
     for (std::uint32_t i = 0; i < k; ++i)
       positions[i] = s.start + off + i;
     const std::uint32_t flags = s.spec ? GUFO_CUDA_STAGE_FORWARD_SPECULATIVE : 0U;
@@ -758,9 +772,12 @@ void StageObserver::End(const Session& session) {
       }
       (void)s.ops->set_teacher_layers(s.stage, s.dbg_pass ? s.teach.data() : nullptr);
     }
-    if (const auto st = s.ops->forward(s.stage, s.sess, k, positions, s.In(s.n) + off * dim, s.stage_out.data() + off * dim, flags);
+    if (const auto st = use_wide ? s.ops->forward_wide(s.stage, s.sess, k, positions.data(), s.In(s.n) + off * dim,
+                                                       s.stage_out.data() + off * dim, 0U)
+                                 : s.ops->forward(s.stage, s.sess, k, positions.data(), s.In(s.n) + off * dim,
+                                                  s.stage_out.data() + off * dim, flags);
         st != GUFO_CUDA_OK) {
-      s.Fail("forward", st);
+      s.Fail(use_wide ? "forward_wide" : "forward", st);
       return;
     }
     if (s.sub_pass) {

@@ -908,6 +908,19 @@ private:
   /// [2] serves decode graphs (a decode inside a prefill's layer hook must
   /// not touch the prefill's).
   float* split_res_[3]{nullptr, nullptr, nullptr};
+  /// With a CUDA layer stage a pipelined prefill has three parts in flight
+  /// (front, stage, back), so a third prefill buffer rotates with [0] and [1]
+  /// (allocated by SetBack only then; null otherwise).
+  float* split_res_stage_{nullptr};
+  /// Rows of one part of a prefill pipelined across front, CUDA stage and back
+  /// (GUFO_CUDA_STAGE_PART_ROWS, default 1024; 0 = no pipelining of a chunk).
+  std::uint32_t stage_part_rows_{0};
+  [[nodiscard]] float* PrefillBuffer(std::size_t part) const noexcept {
+    if (cuda_stage_ == nullptr || split_res_stage_ == nullptr)
+      return split_res_[part & 1];
+    const std::size_t k = part % 3;
+    return k == 2 ? split_res_stage_ : split_res_[k];
+  }
   mutable float* res_out_prefill_{nullptr};
   /// A second back executor, on the same device and weights, for prefill
   /// passes: prefill runs on a worker thread while decode (through the layer
