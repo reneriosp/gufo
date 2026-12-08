@@ -413,6 +413,11 @@ public:
       // State that does not fit on the device may spill to pinned host memory.
       if (const char* v = std::getenv("GUFO_STATE_HOST_MIB"))
         *capacity += std::strtoull(v, nullptr, 10) << 20;
+      // A configured ceiling on all sessions' state. Sessions that do not fit
+      // under it together share it, and the overflow is preempted to disk.
+      if (const char* v = std::getenv("GUFO_STATE_CAP_MIB"))
+        if (const std::size_t cap = std::strtoull(v, nullptr, 10) << 20; cap != 0)
+          *capacity = std::min<std::size_t>(*capacity, cap);
       gufo::hip::LogStateCapacity(*memory, *capacity, session_bytes, deferred);
     }
     // Admission charges complete snapshot payloads. Flash-Next can retain

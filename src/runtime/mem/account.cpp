@@ -44,8 +44,13 @@ SessionFit FitSessions(std::size_t sessions, std::size_t session_bytes,
   if (demand_bytes == 0 || fit.full_sessions == 0 ||
       (fixed != 0 && sessions > capacity / fixed))
     return fit;
-  const std::size_t held = fit.full_sessions * session_bytes;
+  std::size_t held = fit.full_sessions * session_bytes;
   const std::size_t fixed_all = sessions * fixed;
+  // Whole sessions' worth first. Where that leaves less than one session can
+  // grow to (two sessions, one fitting), take the whole capacity: sharing is
+  // sound as long as one session can still reach its full context.
+  if (held < fixed_all || held - fixed_all < demand_bytes)
+    held = capacity;
   if (held < fixed_all || held - fixed_all < demand_bytes)
     return fit;
   fit.kind = SessionFit::Kind::kShared;

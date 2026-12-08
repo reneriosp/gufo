@@ -145,6 +145,12 @@ void Fit() {
   // Fixed state of 9 sessions (18) leaves 2 of 20 held: less than one
   // full session's demand-mapped state.
   assert(FitSessions(9, 10, 8, 25).kind == Kind::kRefused);
+  // Two sessions, one fitting: they share the capacity less their fixed
+  // state, while that still holds one session at full context.
+  auto two = FitSessions(2, 33, 30, 38);
+  assert(two.kind == Kind::kShared && two.full_sessions == 1 &&
+         two.cap_bytes == 32);
+  assert(FitSessions(2, 33, 30, 35).kind == Kind::kRefused);
 }
 
 void CapAndAccounts() {

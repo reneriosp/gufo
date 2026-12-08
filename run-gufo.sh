@@ -173,6 +173,8 @@
 #
 # SHARED SESSION STATE  (the server's --paged-kv-* flags; K/V is demand-mapped and shared by the sessions that do not all
 # fit at full context, a request waits for state, idle sessions give it back: upstream's session-state model)
+#   ADMISSION_MARGIN_MIB RAM the iGPU leaves out of the session state capacity                              default 4096
+#   STATE_CAP_MIB        ceiling on the state of all sessions together; beyond it they share and spill to disk   default none
 #   PAGED_HOST_MARGIN_MIB host RAM the state pool keeps beyond its background floor before it makes pages  default 4096
 #   PRESSURE_RELEASE_MIB when host RAM available falls below this, the longest-idle conversation is saved to the disk cache and
 #                        released, even while the server is busy (needs IDLE_SPILL_S)          default 12288, 0 = off
@@ -661,6 +663,8 @@ if [ -n "$CUDA_MODE" ]; then
 fi
 if [ $DETACH = 1 ]; then set -- "$@" -d; else set -- "$@" --rm; fi
 [ "${KV_BITS:-16}" = 8 ] && set -- "$@" -e GUFO_KV_BITS=8
+[ -n "${STATE_CAP_MIB:-}" ] && set -- "$@" -e "GUFO_STATE_CAP_MIB=$STATE_CAP_MIB"
+set -- "$@" -e "GUFO_ADMISSION_MARGIN_MIB=${ADMISSION_MARGIN_MIB:-4096}"
 for v in GUFO_STATE_HOST_MIB GUFO_STATE_DEVICE_RESERVE_MIB; do eval "x=\${$v:-}"; [ -n "$x" ] && set -- "$@" -e "$v=$x"; done
 [ -n "${CACHE_DISK_BACKING_MIB:-}" ] && set -- "$@" -e "GUFO_CACHE_DISK_BACKING_MIB=$CACHE_DISK_BACKING_MIB"
 [ -n "${PREFILL_LAYER_GROUPS:-}" ] && set -- "$@" -e "GUFO_PREFILL_LAYER_GROUPS=$PREFILL_LAYER_GROUPS"

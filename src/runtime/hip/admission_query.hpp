@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <string>
@@ -19,6 +20,14 @@
 #include "src/runtime/logging/logging.hpp"
 
 namespace gufo::hip {
+
+/// The host RAM kept out of the state capacity: GUFO_ADMISSION_MARGIN_MIB,
+/// else kAdmissionHostMarginBytes.
+inline std::uint64_t AdmissionHostMarginBytes() {
+  if (const char* v = std::getenv("GUFO_ADMISSION_MARGIN_MIB"); v != nullptr && v[0] != '\0')
+    return std::strtoull(v, nullptr, 10) << 20;
+  return kAdmissionHostMarginBytes;
+}
 
 /// The readings behind one state-capacity check, kept for LogStateCapacity().
 struct AdmissionMemory {
@@ -92,7 +101,7 @@ QueryDeviceLocalBudget() {
   }
   memory.free_bytes = AdmissionFreeBytes(memory.hip_free_bytes, memory.local,
                                          memory.host_available_bytes,
-                                         kAdmissionHostMarginBytes);
+                                         AdmissionHostMarginBytes());
   return memory;
 }
 
@@ -114,7 +123,7 @@ inline void LogStateCapacity(const AdmissionMemory& memory,
           (memory.host_available_bytes.has_value()
                ? std::to_string(*memory.host_available_bytes)
                : std::string("unknown")) +
-          " host_margin_bytes=" + std::to_string(kAdmissionHostMarginBytes) +
+          " host_margin_bytes=" + std::to_string(AdmissionHostMarginBytes()) +
           " admission_free_bytes=" + std::to_string(memory.free_bytes) +
           " capacity_bytes=" + std::to_string(capacity) +
           " per_request_bytes=" + std::to_string(per_request) +
