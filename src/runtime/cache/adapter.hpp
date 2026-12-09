@@ -2,6 +2,7 @@
 #define GUFO_CACHE_ADAPTER_HPP_
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -157,6 +158,22 @@ public:
                                                Rows first, Rows end,
                                                std::span<std::byte>,
                                                Stream&) = 0;
+  // A completed append range whose stored bytes need converting on the way out
+  // (cached keys held in a scaled rotary frame, say). `copy` writes the
+  // converted rows for any row-aligned piece of `view` it is given, so a
+  // writer streams them through its own staging instead of staging them all.
+  // Bytes outside `view` (rows already preserved) are converted, and it only
+  // copies them.
+  struct ConvertedRows {
+    std::span<const std::byte> view;
+    std::function<Completion(std::span<const std::byte>, std::span<std::byte>,
+                             Stream&)>
+        copy;
+  };
+  [[nodiscard]] virtual std::optional<ConvertedRows> ConvertedRowsView(
+      const Slot&, ComponentId, Rows, Rows) const {
+    return std::nullopt;
+  }
   // Optional immutable view of a completed append range. Obtain it only
   // during exclusive execution; retain a RowPin for every later transfer.
   // The address must remain stable until the mutation/release guard drains

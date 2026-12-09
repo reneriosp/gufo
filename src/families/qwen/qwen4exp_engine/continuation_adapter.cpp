@@ -15,6 +15,7 @@
 
 #include "src/families/qwen/qwen4exp_engine/qwen4exp_continuation_hooks.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
+#include "src/runtime/hip/snapshot_copy.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
@@ -1072,6 +1073,85 @@ void ContinuationAdapter::CopyNativeKeys(
   if (settled != TransferResult::kSucceeded)
     throw std::runtime_error("qwen4exp key capture synchronization failed");
 }
+std::optional<cache::Adapter::ConvertedRows>
+ContinuationAdapter::ConvertedRowsView(const cache::Slot& slot,
+                                       cache::ComponentId id, Rows first,
+                                       Rows end) const {
+  const auto& state = As(slot);
+  const auto& component = Component(id);
+  // Only cached keys of a session in a scaled (YaRN) frame need converting.
+  if (!state.IsValid() || !RotatedKeys(component.part) ||
+      state.CaptureState().yarn_factor_ == 1.0F ||
+      model_->executor_->has_cuda_stage())
+    return std::nullopt;
+  const auto& native = state.CaptureState();
+  const bool draft = Draft(component.part);
+  const rocm::Session* const holder =
+      draft ? &native.Draft() : &native.Holder(component.layer);
+  const auto* const rope =
+      draft ? native.Draft().vision_input_.rope()
+            : holder->attention_[component.layer].rope;
+  const auto* const base = static_cast<const std::byte*>(
+      RowData(const_cast<State&>(state), component));
+  const auto row = component.descriptor.row_bytes;
+  if (const int where = DeviceOf(base);
+      !row || first >= end || (where >= 0 && where != PrimaryDevice()))
+    return std::nullopt;
+  const std::span<const std::byte> view{base + first * row,
+                                        (end - first) * row};
+  const bool pooled = Pool(component.part);
+  auto copy = [this, holder, rope, base, row, view, pooled](
+                  std::span<const std::byte> source,
+                  std::span<std::byte> destination,
+                  cache::Stream& stream) -> cache::Completion {
+    class Settled final : public cache::CompletionSignal {
+    public:
+      bool Ready() const noexcept override { return true; }
+      cache::TransferResult Wait() noexcept override {
+        return cache::TransferResult::kSucceeded;
+      }
+    };
+    const auto native_stream =
+        dynamic_cast<gufo::hip::TransferStream&>(stream).Native();
+    const bool live = source.data() >= view.data() &&
+                      source.data() < view.data() + view.size();
+    if (!live) {
+      // Preserved rows: already converted.
+      Check(hipMemcpyAsync(destination.data(), source.data(),
+                           destination.size(), hipMemcpyDefault,
+                           native_stream));
+      Check(hipStreamSynchronize(native_stream));
+      return cache::Completion(std::make_unique<Settled>());
+    }
+    const auto offset = static_cast<std::size_t>(source.data() - base);
+    if (offset % row != 0 || destination.size() % row != 0)
+      throw std::logic_error("converted rows must be copied whole");
+    const auto at = static_cast<std::uint32_t>(offset / row);
+    const auto count = static_cast<std::uint32_t>(destination.size() / row);
+    const auto* const rows = reinterpret_cast<const __half*>(base);
+    void* mapped{};
+    void* staging{};
+    if (hipHostGetDevicePointer(&mapped, destination.data(), 0) != hipSuccess ||
+        mapped == nullptr) {
+      (void)hipGetLastError();
+      Check(hipMalloc(&staging, destination.size()));
+    }
+    model_->executor_->CopyNativeKeys(
+        *holder, rows, at, count, pooled, rope,
+        static_cast<__half*>(staging != nullptr ? staging : mapped),
+        native_stream);
+    if (staging != nullptr)
+      Check(hipMemcpyAsync(destination.data(), staging, destination.size(),
+                           hipMemcpyDeviceToHost, native_stream));
+    const auto done = hipStreamSynchronize(native_stream);
+    if (staging != nullptr)
+      (void)hipFree(staging);
+    Check(done);
+    return cache::Completion(std::make_unique<Settled>());
+  };
+  return ConvertedRows{view, std::move(copy)};
+}
+
 std::span<const std::byte> ContinuationAdapter::BorrowRowsView(
     const cache::Slot& slot, cache::ComponentId id, Rows first,
     Rows end) const {

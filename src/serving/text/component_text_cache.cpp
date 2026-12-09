@@ -2431,10 +2431,21 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
       }
     }
     std::shared_ptr<cache::BorrowedRows> rows;
+    auto copy_rows = cache->resources->copy_observed_rows;
     if (completed > start) {
       if (inherited != completed) {
         auto view = cache->resources->adapter->BorrowRowsView(
             slot.Execution(), d.id, inherited, completed);
+        // Rows that must be converted are streamed through a converting copy.
+        // Only for a forced capture (idle spill, preemption): its session does
+        // not run until the write is done, so its scaling cannot change.
+        if (view.empty() && force_persist) {
+          if (auto converted = cache->resources->adapter->ConvertedRowsView(
+                  slot.Execution(), d.id, inherited, completed)) {
+            view = converted->view;
+            copy_rows = std::move(converted->copy);
+          }
+        }
         if (!view.empty()) {
           rows = slot.Observe(d.id, inherited, completed, view);
           observed.push_back(rows);
@@ -2452,7 +2463,7 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
       if (rows && !private_file) {
         durable->sources.emplace_back(false, file, bytes, d.row_bytes, rows,
                                       (first - inherited) * d.row_bytes,
-                                      cache->resources->copy_observed_rows);
+                                      copy_rows);
       } else {
         const cache::PayloadRequest request{
             d.id,
